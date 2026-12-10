@@ -13,6 +13,7 @@ use bevy_seedling::prelude::*;
 
 #[allow(dead_code)] // pub API consumed by game/render agents post-merge
 mod audio;
+mod fsr1;
 mod game;
 mod hud;
 mod menu;
@@ -200,6 +201,7 @@ fn main() {
     game::install(&mut app);
     hud::install(&mut app);
     audio::install(&mut app);
+    app.add_plugins(fsr1::Fsr1Plugin);
     install_bench(&mut app);
     menu::install(&mut app);
     if let Ok(path) = std::env::var("BR_SCREENSHOT") {

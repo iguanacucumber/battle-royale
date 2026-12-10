@@ -100,38 +100,48 @@ Working, in the current build:
   server position, shield-then-health damage from the weapons table.
 - Match loop basics server-side: spawn spread, zone shrink and damage,
   death, winner declaration.
-- Economy primitives: token balances behind a `Store` trait, daily
-  6-slot shop rotation by server day, purchase validation, and a SQLite
-  implementation (`SqliteStore`) with an append-only transaction audit.
-  The live server still uses an in-memory wallet stub; wiring the SQLite
-  store into `ServerSim` is a small, listed next step.
+- Economy: token balances behind a `Store` trait, daily 6-slot shop
+  rotation by server day, purchase validation, and a SQLite store
+  (`SqliteStore`, append-only audit) wired into the live server — the
+  UDP server persists wallets to `battle.db` (`BR_DB` env to relocate);
+  bots/tests use an in-memory store. Joining grants 1000 tokens.
+- Lobby flow: main menu (Play/Settings/Credits) → Ready → server lobby
+  countdown (inputs frozen) → match start. Credits screen renders the
+  generated `assets/CREDITS.md`.
 - Rendering: greedy meshing per 32³ chunk with baked per-vertex ambient
   occlusion, one shared material, distance culling. Quality presets
   (Low/Medium/High) pick render scale, shadow size/distance, view
   distance, texture cap and voice limits; integrated GPUs start on Low.
-  Anti-aliasing offers SMAA, TAA, FXAA and contrast-adaptive sharpening,
+  Anti-aliasing offers SMAA, TAA, FXAA, an FSR1 EASU spatial upscaler
+  (AMD MIT port, gated mode) and contrast-adaptive sharpening,
   switchable live with F3/F4. Only one temporal mode runs at a time.
-- Audio (manager only): full SFX taxonomy from the design doc, spatial
-  attenuation ranges, voxel-DDA occlusion with smoothed low-pass and gain
-  drop, voice caps with priority stealing, bus volumes and ducking,
-  backed by `bevy_seedling` 0.9 (which supports Bevy 0.20). No sounds
-  play yet because no audio assets exist — see Assets below.
+  Render scale is a real internal resolution override upscaled by the
+  active resolve. The viewmodel gun renders on its own camera/FOV.
+- Audio: spatial manager (attenuation, voxel-DDA occlusion, voice caps
+  with stealing, buses/ducking) on `bevy_seedling` 0.9, with playback
+  wired to downloaded CC0/CC-BY sounds: footsteps, impacts, UI, hits,
+  jingles, and real gunshots (Tabasco, CC-BY 3.0 — see Assets). The
+  game emits cues for local/remote footsteps, land/jump/slide, fire,
+  impacts, hitmarkers, grapple attach, death and purchases. Grapple,
+  whiz-by and ambience sounds are still missing packs (silent).
 - Tools: `.vox` (MagicaVoxel) importer, deterministic replay digest,
   jitter/loss queue, asset fetch + credits scripts.
 
 Not there yet, honestly:
 
-- No downloaded art or audio. Characters, weapons and sounds are
-  placeholders (`PLACEHOLDER_*` in `assets/MISSING.md`).
-- No FSR upscaler or CMAA2. Built-in SMAA/TAA are wired; FSR compute and
-  frame generation are future work. The frame-generation feasibility
-  report (`docs/FRAME_GEN_FEASIBILITY.md`) recommends against it for v1.
+- Downloaded art is partial: Blocky Characters GLBs are the remote
+  player models and the Kenney Voxel Kit is in `assets/models/`, but
+  skin-specific archetypes and a weapon viewmodel model are still
+  placeholders (`assets/MISSING.md`).
+- FSR2 temporal upscaling and CMAA2 are not ported (sized in
+  `docs/FSR_SPIKE.md`); FSR1 spatial is in. Frame generation remains
+  NO-GO for v1 per `docs/FRAME_GEN_FEASIBILITY.md`.
 - The big 400 m map doesn't exist. The 64 m test map is the whole world
   right now, and the zone start radius is overridden to 40 m in the
   server to suit it.
-- Viewmodel weapon shares the world FOV (no separate pass yet), there is
-  no lobby/menus flow yet, and per-weapon reload/ammo is only partly
-  simulated.
+- Weapon handling is rifle-only client-side (one-hot weapon), reload is
+  server-enforced for mag/reserve-less play via AmmoUpdate, but there is
+  no weapon-switching or floor-loot pickup flow yet.
 
 ## How it's put together
 
@@ -224,9 +234,15 @@ down. Shipped builds should target `x86-64-v2`, never `target-cpu=native`.
 ## Assets
 
 Everything artistic is fetched, not created (see the policy in
-`plan.md`). `assets/MANIFEST.csv` is the ledger: source URL, author,
-license, attribution flag, whether we modified it. `tools/gen_credits.py`
-turns it into `assets/CREDITS.md` for the eventual on-screen credits.
+`plan.md`). Downloaded so far (324 files, hashes in
+`assets/SHA256SUMS.txt`, evidence in `docs/ASSETS_DOWNLOADED.md`):
+Kenney Voxel Kit + Blocky Characters (CC0), Kenney Impact/Interface
+Sounds + Music Jingles (CC0, converted via `tools/convert_sfx.sh`), and
+Tabasco gunshots from OpenGameArt (CC-BY 3.0 by the in-zip license —
+attribution required, recorded). `assets/MANIFEST.csv` is the ledger:
+source URL, author, license, attribution flag, whether we modified it.
+`tools/gen_credits.py` turns it into `assets/CREDITS.md`, shown on the
+in-game credits screen.
 
 `tools/fetch_assets.py` downloads only rows already in the manifest,
 verifies SHA-256 when a hash column is present, and refuses to overwrite

@@ -199,6 +199,8 @@ pub struct ChunkMaterial(pub Handle<StandardMaterial>);
 pub enum AaMode {
     #[default]
     Off,
+    /// AMD FSR1 EASU spatial upscale (fsr1.rs; gated, non-temporal).
+    Fsr1,
     Smaa,
     Taa,
     Fxaa,
@@ -207,7 +209,8 @@ pub enum AaMode {
 impl AaMode {
     pub fn next(self) -> Self {
         match self {
-            AaMode::Off => AaMode::Smaa,
+            AaMode::Off => AaMode::Fsr1,
+            AaMode::Fsr1 => AaMode::Smaa,
             AaMode::Smaa => AaMode::Taa,
             AaMode::Taa => AaMode::Fxaa,
             AaMode::Fxaa => AaMode::Off,
@@ -216,6 +219,7 @@ impl AaMode {
     pub fn name(self) -> &'static str {
         match self {
             AaMode::Off => "Off",
+            AaMode::Fsr1 => "Fsr1",
             AaMode::Smaa => "Smaa",
             AaMode::Taa => "Taa",
             AaMode::Fxaa => "Fxaa",
@@ -1348,6 +1352,17 @@ fn probe_adapter(mut settings: ResMut<QualitySettings>, adapter: Option<Res<Rend
         };
         settings.preset = preset;
         settings.aa_mode = default_aa_for_preset(preset);
+        // BR_AA=fsr1|smaa|taa|fxaa|off overrides the preset default
+        // (screenshot/bench verification of AA modes).
+        if let Ok(v) = std::env::var("BR_AA") {
+            settings.aa_mode = match v.to_ascii_lowercase().as_str() {
+                "fsr1" => AaMode::Fsr1,
+                "smaa" => AaMode::Smaa,
+                "taa" => AaMode::Taa,
+                "fxaa" => AaMode::Fxaa,
+                _ => AaMode::Off,
+            };
+        }
         settings.render_scale = shared::quality_preset(preset).render_scale;
         settings.adapter_resolved = true;
         info!(
@@ -1433,6 +1448,7 @@ fn apply_preset_side_effects(
     mut commands: Commands,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut cameras: Query<(Entity, &Camera), With<Camera3d>>,
+    mut fsr1s: Query<&mut crate::fsr1::Fsr1Easu>,
 ) {
     let preset_changed = settings.applied_preset != Some(settings.preset);
     let scale_changed =
@@ -1494,6 +1510,9 @@ fn apply_preset_side_effects(
                     .insert(MainPassResolutionOverride(scaled));
             }
         }
+        for mut f in fsr1s.iter_mut() {
+            f.scale = settings.render_scale.clamp(0.5, 1.0);
+        }
         info!(
             "render scale -> {:.2} via MainPassResolutionOverride ({}x{} -> {}x{}); upscaled by {} resolve",
             settings.render_scale,
@@ -1531,6 +1550,7 @@ fn apply_quality_to_cameras(
             Option<&Fxaa>,
             Option<&Smaa>,
             Option<&TemporalAntiAliasing>,
+            Option<&crate::fsr1::Fsr1Easu>,
             Option<&mut ContrastAdaptiveSharpening>,
         ),
         With<Camera3d>,
@@ -1540,7 +1560,7 @@ fn apply_quality_to_cameras(
     let fog = FogFalloff::Exponential {
         density: settings.fog_density(),
     };
-    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, cas) in cameras.iter_mut() {
+    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, fsr1, cas) in cameras.iter_mut() {
         if let Some(mut m) = msaa {
             if *m != Msaa::Off {
                 *m = Msaa::Off;
@@ -1565,16 +1585,18 @@ fn apply_quality_to_cameras(
         }
 
         let aa_ok = match settings.aa_mode {
-            AaMode::Off => fxaa.is_none() && smaa.is_none() && taa.is_none(),
-            AaMode::Smaa => smaa.is_some() && fxaa.is_none() && taa.is_none(),
-            AaMode::Taa => taa.is_some() && fxaa.is_none() && smaa.is_none(),
-            AaMode::Fxaa => fxaa.is_some() && smaa.is_none() && taa.is_none(),
+            AaMode::Off => fxaa.is_none() && smaa.is_none() && taa.is_none() && fsr1.is_none(),
+            AaMode::Fsr1 => fsr1.is_some() && fxaa.is_none() && smaa.is_none() && taa.is_none(),
+            AaMode::Smaa => smaa.is_some() && fxaa.is_none() && taa.is_none() && fsr1.is_none(),
+            AaMode::Taa => taa.is_some() && fxaa.is_none() && smaa.is_none() && fsr1.is_none(),
+            AaMode::Fxaa => fxaa.is_some() && smaa.is_none() && taa.is_none() && fsr1.is_none(),
         };
         if !aa_ok {
             let mut ent = commands.entity(entity);
             ent.remove::<(
                 Fxaa,
                 Smaa,
+                crate::fsr1::Fsr1Easu,
                 TemporalAntiAliasing,
                 TemporalJitter,
                 MipBias,
@@ -1584,6 +1606,11 @@ fn apply_quality_to_cameras(
             .insert(Msaa::Off);
             match settings.aa_mode {
                 AaMode::Off => {}
+                AaMode::Fsr1 => {
+                    ent.insert(crate::fsr1::Fsr1Easu {
+                        scale: settings.render_scale.clamp(0.5, 1.0),
+                    });
+                }
                 AaMode::Smaa => {
                     ent.insert(Smaa::default());
                 }
@@ -1706,7 +1733,8 @@ mod tests {
         assert_eq!(default_aa_for_preset(QualityPreset::Low), AaMode::Smaa);
         assert_eq!(default_aa_for_preset(QualityPreset::Medium), AaMode::Taa);
         assert_eq!(default_aa_for_preset(QualityPreset::High), AaMode::Taa);
-        assert_eq!(AaMode::Off.next(), AaMode::Smaa);
+        assert_eq!(AaMode::Off.next(), AaMode::Fsr1);
+        assert_eq!(AaMode::Fsr1.next(), AaMode::Smaa);
         assert_eq!(AaMode::Fxaa.next(), AaMode::Off);
         // quality_preset table sanity (shared contract).
         assert!(shared::quality_preset(QualityPreset::Low).view_distance_m >= 150.0);

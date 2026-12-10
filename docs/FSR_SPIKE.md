@@ -17,16 +17,22 @@ Verified 2026-12-10 against upstream sources (fetched, not from memory).
   (see `bevy_anti_alias::dlss::node`). Render scale comes from
   `MainPassResolutionOverride` (already wired for presets; TAA currently
   consumes it as temporal upscale).
-- Plan: fork minimal effect-stack plugin with one `Fsr1Easu` component +
-  WGSL port of the `FsrEasuF` core (AF = f32 variant; WGSL
-  `textureGather` covers the RGBA gathers), constants populated on CPU
-  with the documented formula, AA mode `Fsr1` in the F3 cycle, default
-  off. Verify by screenshot diff (AA_TEST scene) before enabling by
-  default on Low.
-- Honest sizing: the HLSL core is ~600 lines with macros; the WGSL port
-  plus render-world plumbing is a focused half-day with compile-fix
-  iterations. It is NOT a config flag. Until it passes the screenshot
-  check it does not ship enabled.
+- DONE (gated): `crates/client/src/fsr1.rs` + `fsr1_post.wesl` — trimmed
+  fork of Bevy's effect-stack plugin, WGSL port of the AF EASU core,
+  constants computed in-shader from source size + scale uniform.
+  AaMode::Fsr1 in the F3 cycle (BR_AA=fsr1 to force). Two integration
+  traps found by screenshot diff: (1) node must be ordered into
+  Core3dSystems::PostProcess after bloom/before tonemapping or it reads
+  a pre-main-pass buffer; (2) WGSL `textureGather(component, tex, samp,
+  uv)` takes component FIRST, and Bevy's fullscreen `in.position` is
+  not a usable pixel index here — pixel index derived from
+  `in.uv * output_size`.
+  Verification: passthrough diff vs SMAA 0.02 (plumbing), center-tap
+  diff 0.35 (coordinates), full EASU vs Off: 0.29% of center pixels
+  differ >10 (max 89), means equal — edge-localized, sane.
+  Bench (dev 780M, 2 cores, Low): FSR1 6.68ms avg/9.14 p95 vs SMAA
+  6.08/6.54 — Low default stays SMAA (plan: pick by measurement).
+  RCAS sharpening pass not included (CAS component covers sharpening).
 
 ## FSR 2/3 temporal — not feasible this milestone
 - Needs motion vectors + jitter + history reactants, distributed as the
@@ -58,8 +64,8 @@ Verified 2026-12-10 against upstream sources (fetched, not from memory).
 
 ## Decision
 Ship now: TAA temporal upscale via resolution override (Low/Medium),
-SMAA/FXAA/CAS modes, AA test scene. Attempt next, gated and
-screenshot-verified: FSR1 EASU effect. FSR2 temporal and CMAA2 ports are
-scheduled work with their own acceptance tests (docs/AA_TEST_PLAN.md),
-not silent drops — GPU-ms table in AA_TEST_PLAN.md stays TO MEASURE
-until each lands.
+SMAA/FXAA/CAS modes, FSR1 EASU spatial upscale (gated, measured slower
+than SMAA on dev hardware), AA test scene. FSR2 temporal and CMAA2 ports
+are scheduled work with their own acceptance tests
+(docs/AA_TEST_PLAN.md), not silent drops — scene GPU-ms cells in
+AA_TEST_PLAN.md stay TO MEASURE on target hardware until each lands.

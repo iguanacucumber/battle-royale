@@ -30,12 +30,15 @@
   into vertex colours on ONE shared `StandardMaterial`, not a custom
   packed-vertex shader. Plan asks ≤8 B/vertex unpacked in shader; vertex
   colour path is the safer compile-first step. Revisit if profiling demands.
-- FSR compute port, CMAA2 port, frame generation: **not in skeleton**.
-  AA subagent delivers built-in SMAA/TAA/FXAA/CAS wiring + test map +
-  frame-gen feasibility report (plan 7B: no FG code before approval).
-- No downloaded assets yet (plan ASSETS: download, never create). Everything
-  in-game that lacks a real asset is named `PLACEHOLDER_*` and listed in
-  `assets/MISSING.md` with search queries. No fabricated URLs anywhere.
+- FSR1 EASU spatial upscale: implemented gated (`fsr1.rs`, AMD MIT port;
+  measured slower than SMAA on dev 780M, Low default stays SMAA).
+  FSR2 temporal + CMAA2 ports: sized in FSR_SPIKE.md, not implemented.
+  Frame generation: NO-GO (FRAME_GEN_FEASIBILITY.md).
+- Downloaded assets (plan ASSETS: download, never create): 324 files
+  with manifest+hashes (Kenney CC0 packs; Tabasco gunshots CC-BY 3.0 per
+  in-zip license over the page's CC0 tag). Remaining gaps (grapple/
+  whiz/ambience sounds, skin archetypes, weapon viewmodel) stay
+  `PLACEHOLDER_*` in `assets/MISSING.md`. No fabricated URLs anywhere.
 - Performance targets (60 FPS @720p Low on UHD 620 class) are **targets to
   measure**, not claims. Each PR reports frame time before/after where it
   can measure; the 400×400 m map test needs real target hardware.

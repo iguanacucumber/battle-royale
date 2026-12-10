@@ -70,6 +70,14 @@ particles, tracers, muzzle flash.
 
 ## GPU-ms table — TO MEASURE on UHD 620-class (all cells empty)
 
+Dev-machine frame-time spot check (NOT GPU-ms, NOT target hardware;
+BR_BENCH_SECONDS=8, taskset 2 cores, Low 0.70x, spawn view, debug build,
+Radeon 780M): Off 6.07ms avg / 6.51 p95 · SMAA 6.08 / 6.54 · TAA 6.08 /
+6.59 · FSR1-EASU 6.68 / 9.14 (1124 vs ~1235 frames in 8 s). FSR1 works
+(edge-localized pixel diffs vs Off, screenshot-verified) but costs more
+than SMAA here, so Low default stays SMAA per "pick by measurement".
+Scene-specific GPU-ms cells below remain TO MEASURE on target hardware.
+
 Hardware line to fill once measured: GPU ________ · driver ________ ·
 CPU ________ · resolution 1280×720 · preset ____. **Status: NOT
 MEASURED — no numbers may be quoted from this table until a run on
