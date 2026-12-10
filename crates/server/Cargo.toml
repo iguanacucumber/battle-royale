@@ -17,3 +17,5 @@ glam.workspace = true
 tools = { path = "../tools" }
 # Parse data/weapons.ron (+ skins/config) with hardcoded fallbacks in sim.rs.
 ron.workspace = true
+# Economy persistence (SqliteStore in src/store.rs), bundled SQLite.
+rusqlite = { version = "0.43", features = ["bundled"] }
