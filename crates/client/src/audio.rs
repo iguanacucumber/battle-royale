@@ -8,8 +8,8 @@
 //!   [`AudioStats`] counters for the debug overlay.
 //! - NOT wired to audible playback by default: no audio assets exist yet
 //!   (plan ASSETS: sounds are downloaded, never created; see
-//!   `assets/MISSING.md`). [`AudioSettings::playback_enabled`] defaults to
-//!   `false`; when assets land, flipping it makes `flush_playback` spawn real
+//!   `assets/MISSING.md` for the gaps). [`AudioSettings::playback_enabled`]
+//!   defaults to `true` for mapped events (unmapped events are silent); when assets land, flipping it makes `flush_playback` spawn real
 //!   seedling `SamplePlayer`s (`audio/sfx/<slug>.ogg` etc.) from processed
 //!   cues. Until then processed cues are recorded in [`ProcessedCues`] only,
 //!   so no broken/missing players are ever spawned.
@@ -549,7 +549,7 @@ impl AudioSettings {
             voice_limit: shared::quality_preset(QualityPreset::High).voice_limit,
             hrtf_enabled: true,
             muted: false,
-            playback_enabled: false,
+            playback_enabled: true,
         }
     }
 
@@ -1262,14 +1262,77 @@ impl ProcessedCue {
         lowpass_hz(self.lowpass_norm)
     }
 
-    /// Asset path for the (future) playback path; files do not exist yet.
-    pub fn asset_path(&self) -> String {
-        let dir = match self.bus {
-            AudioBus::Music => "audio/music",
-            AudioBus::Ambience => "audio/ambience",
-            _ => "audio/sfx",
+    /// Asset path (relative to the Bevy assets dir) for playback, mapped
+    /// to the downloaded CC0/CC-BY files in `assets/sfx/` (see
+    /// docs/ASSETS_DOWNLOADED.md). Events with no suitable downloaded
+    /// sound return `None` and stay silent rather than faking audio:
+    /// jump/slide/mantle, grapple, bullet whiz, ambience/music loops.
+    /// Surface/weapon candidates are the nearest honest neighbours
+    /// (stone/dirt footsteps = concrete pack files, metal = light metal
+    /// impacts); audition against the real thing when better packs land.
+    pub fn asset_path(&self) -> Option<String> {
+        let v = self.variant;
+        let n5 = |prefix: &str| format!("sfx/{}_{:03}.ogg", prefix, v % 5);
+        let n4 = |prefix: &str| format!("sfx/{}_{:03}.ogg", prefix, v % 4 + 1);
+        let tick = ["sfx/tick_001.ogg", "sfx/tick_002.ogg", "sfx/tick_004.ogg"][v as usize % 3];
+        let file: String = match self.event {
+            SfxEvent::Footstep { surface, .. } => match surface {
+                Surface::Grass => n5("footstep_grass"),
+                Surface::Wood => n5("footstep_wood"),
+                Surface::Stone | Surface::Dirt => n5("footstep_concrete"),
+                Surface::Metal => n5("impactMetal_light"),
+            },
+            SfxEvent::LandSoft => n5("impactSoft_medium"),
+            SfxEvent::LandHard => n5("impactSoft_heavy"),
+            SfxEvent::Jump
+            | SfxEvent::SlideStart
+            | SfxEvent::SlideLoop
+            | SfxEvent::SlideEnd
+            | SfxEvent::Mantle
+            | SfxEvent::GrappleFire
+            | SfxEvent::GrappleRopeTravel
+            | SfxEvent::GrappleAttach
+            | SfxEvent::GrapplePullLoop
+            | SfxEvent::GrappleRelease
+            | SfxEvent::GrappleCooldownReady
+            | SfxEvent::BulletWhiz
+            | SfxEvent::ZoneShrinkLoop
+            | SfxEvent::AmbienceLoop { .. }
+            | SfxEvent::MenuMusicLoop => return None,
+            SfxEvent::WeaponFire { weapon, .. } => match weapon {
+                WeaponKind::Rifle | WeaponKind::Smg => n5("gunshot_rifle_sks"),
+                WeaponKind::Shotgun => n5("gunshot_shotgun"),
+                WeaponKind::Sniper => n5("gunshot_sniper_mosin"),
+                WeaponKind::Sidearm => n5("gunshot_sidearm_cz52"),
+            },
+            SfxEvent::DryFire => "sfx/click_001.ogg".into(),
+            SfxEvent::ReloadStart => "sfx/tick_001.ogg".into(),
+            SfxEvent::ReloadEnd => "sfx/click_002.ogg".into(),
+            SfxEvent::Equip => "sfx/pluck_001.ogg".into(),
+            SfxEvent::Impact => n5("impactWood_medium"),
+            SfxEvent::HitMarker => tick.into(),
+            SfxEvent::Headshot => "sfx/tick_004.ogg".into(),
+            SfxEvent::ShieldDamage => n5("impactGlass_light"),
+            SfxEvent::ShieldBreak => "sfx/glass_001.ogg".into(),
+            SfxEvent::HealthDamage => n5("impactPunch_medium"),
+            SfxEvent::LowHealth => "sfx/bong_001.ogg".into(),
+            SfxEvent::KillConfirm => n4("confirmation"),
+            SfxEvent::Death => "sfx/jingles_HIT15.ogg".into(),
+            SfxEvent::ZoneWarning => "sfx/bong_001.ogg".into(),
+            SfxEvent::Countdown => "sfx/tick_002.ogg".into(),
+            SfxEvent::VictoryStinger => "sfx/jingles_STEEL07.ogg".into(),
+            SfxEvent::DefeatStinger => "sfx/jingles_NES00.ogg".into(),
+            SfxEvent::Pickup { .. } => format!("sfx/pluck_{:03}.ogg", v % 2 + 1),
+            SfxEvent::LootDrop => n4("drop"),
+            SfxEvent::UiClick => n5("click"),
+            SfxEvent::UiHover => tick.into(),
+            SfxEvent::TokenGain => "sfx/pluck_002.ogg".into(),
+            SfxEvent::PurchaseSuccess => n4("confirmation"),
+            SfxEvent::PurchaseFail => n4("error"),
+            SfxEvent::ShopRotate => format!("sfx/switch_{:03}.ogg", v % 2 + 1),
+            SfxEvent::SkinUnlock { .. } => "sfx/confirmation_001.ogg".into(),
         };
-        format!("{}/{}.ogg", dir, self.event.slug())
+        Some(file)
     }
 }
 
@@ -1689,12 +1752,28 @@ fn flush_playback(
         if cue.gain <= 0.0 {
             continue;
         }
-        let handle = server.load::<AudioSample>(cue.asset_path());
+        let Some(path) = cue.asset_path() else {
+            continue;
+        };
+        let handle = server.load::<AudioSample>(path);
         let mut player = SamplePlayer::new(handle);
         if cue.event.is_looping() {
             player = player.looping();
         }
-        let settings_component = PlaybackSettings::default().with_speed(cue.pitch_mult as f64);
+        // SMG reuses rifle recordings pitched up (no dedicated SMG pack).
+        let smg_pitch = if matches!(
+            cue.event,
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Smg,
+                ..
+            }
+        ) {
+            1.35
+        } else {
+            1.0
+        };
+        let settings_component =
+            PlaybackSettings::default().with_speed((cue.pitch_mult * smg_pitch) as f64);
         let positional_volume = if cue.pos.is_some() && cue.distance_gain > 0.0 {
             (cue.gain / cue.distance_gain).clamp(0.0, 1.0)
         } else {
@@ -2174,7 +2253,7 @@ mod tests {
         let comp = AudioSettings::competitive();
         assert!(comp.ambience < 1.0 && comp.music < comp.ambience + 0.01);
         assert!(comp.hrtf_enabled);
-        assert!(!comp.playback_enabled);
+        assert!(comp.playback_enabled); // CC0/CC-BY sfx downloaded; missing events map to None
         let mut s = AudioSettings::default();
         s.set_master(2.0);
         assert_eq!(s.master, 1.0);
@@ -2279,7 +2358,7 @@ mod tests {
             .find(|c| matches!(c.event, SfxEvent::WeaponFire { .. }))
             .unwrap();
         assert!(matches!(fire.event, SfxEvent::WeaponFire { far: true, .. }));
-        assert!(fire.asset_path().contains("fire_rifle_far"));
+        assert!(fire.asset_path().unwrap().contains("gunshot_rifle_sks"));
     }
 
     #[test]

@@ -13,6 +13,9 @@
 //! so a minimal median-of-last-5 offset (from Ping/Pong) is implemented
 //! locally in [`NetClient`]; replace with shared ClockSync post-merge.
 
+use crate::audio::{
+    AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind, footstep,
+};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::MouseMotion;
 use bevy::light::PointLight;
@@ -23,10 +26,10 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
+use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
 use shared::protocol::{
-    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
-    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
+    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
+    decode_server, dequantize_cm, dequantize_vel, encode_client,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -118,10 +121,18 @@ pub struct LocalPlayer {
     pub tentative_hitmarker: bool,
     pub grapple_rejected_timer: f32,
     pub death_cause: Option<String>,
+    pub lobby_ready: Vec<u16>,
+    pub lobby_total: u16,
+    pub lobby_state: u8,
+    pub match_seed: u32,
     pub need_snap: bool,
     pub last_ack_pos: Vec3,
     pub pending_tracers: Vec<(Vec3, Vec3)>,
     pub bob_phase: f32,
+    pub step_sched: FootstepScheduler,
+    pub prev_grounded: bool,
+    pub prev_vy: f32,
+    pub prev_move_state: shared::movement::MoveState,
     pub weapon: WeaponDef,
 }
 
@@ -210,6 +221,7 @@ pub struct RemotePlayers {
     pub health: HashMap<u16, u8>,
     pub last_seen: HashMap<u16, f32>,
     pub entities: HashMap<u16, RemoteVisual>,
+    pub step_scheds: HashMap<u16, FootstepScheduler>,
 }
 
 /// Shared handles created once at Startup. Materials are shared per palette
@@ -311,10 +323,18 @@ pub fn install(app: &mut App) {
             tentative_hitmarker: false,
             grapple_rejected_timer: 0.0,
             death_cause: None,
+            lobby_ready: Vec::new(),
+            lobby_total: 0,
+            lobby_state: 2,
+            match_seed: 0,
             need_snap: false,
             last_ack_pos: LOCAL_SPAWN,
             pending_tracers: Vec::new(),
             bob_phase: 0.0,
+            step_sched: FootstepScheduler::new(),
+            prev_grounded: false,
+            prev_vy: 0.0,
+            prev_move_state: shared::movement::MoveState::Walk,
             weapon,
         })
         .insert_resource(CameraState::default())
@@ -500,6 +520,18 @@ fn deadzone(v: f32) -> f32 {
     }
 }
 
+/// Ground surface under a position from the test-map palette id
+/// (1 floor, 2 plateau, 3 cover, 4 stairs, 5/6 towers, 7 ruins, 8 pillars).
+fn surface_at(grid: &VoxelGrid, pos: Vec3) -> Surface {
+    let v = VoxelGrid::world_to_voxel(Vec3::new(pos.x, pos.y - 0.3, pos.z));
+    match grid.palette_at(v) {
+        2 => Surface::Grass,
+        4 => Surface::Wood,
+        5 | 6 => Surface::Metal,
+        _ => Surface::Stone,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fixed_tick(
     keys: Res<ButtonInput<KeyCode>>,
@@ -511,6 +543,7 @@ fn fixed_tick(
     remotes: Res<RemotePlayers>,
     mut local: ResMut<LocalPlayer>,
     mut net: ResMut<NetClient>,
+    mut audio_q: ResMut<AudioEventQueue>,
 ) {
     let dt = world.cfg.tick_dt();
     if !net.hello_sent && net.socket.is_some() {
@@ -537,6 +570,7 @@ fn fixed_tick(
         && local.reloading <= 0.0
     {
         local.reloading = local.weapon.reload_s;
+        net.send(&ClientMsg::Reliable(ReliableClientEvent::Reload));
     }
 
     // Sample input.
@@ -583,6 +617,9 @@ fn fixed_tick(
         aim_dir: aim_dir(cam.yaw, cam.pitch),
     };
 
+    let was_grounded = local.state.grounded;
+    let was_vy = local.state.vel.y;
+    let was_move_state = local.state.move_state;
     // Predict with the exact shared step used by the server.
     local.state.yaw = cam.yaw;
     local.state.pitch = cam.pitch;
@@ -599,6 +636,43 @@ fn fixed_tick(
         eprintln!("client: pending buffer overflow, RequestResync sent");
     }
     local.bob_phase += Vec3::new(predicted.vel.x, 0.0, predicted.vel.z).length() * dt * 1.6;
+    // Local audio (plan AUDIO network rules: own sounds are 2D/centred,
+    // played instantly on prediction): strides from predicted state,
+    // landing/jump/slide transitions.
+    {
+        let surface = surface_at(&world.grid, predicted.pos);
+        if let Some(mut cue) = local
+            .step_sched
+            .update_from_state(&predicted, surface, seq as u64)
+        {
+            cue.pos = None;
+            audio_q.push(cue);
+        }
+        if !was_grounded && predicted.grounded && was_vy < -2.0 {
+            let ev = if was_vy < -6.0 {
+                SfxEvent::LandHard
+            } else {
+                SfxEvent::LandSoft
+            };
+            audio_q.push_event(ev);
+        }
+        if input.jump && was_grounded {
+            audio_q.push_event(SfxEvent::Jump);
+        }
+        if was_move_state != shared::movement::MoveState::Sliding
+            && predicted.move_state == shared::movement::MoveState::Sliding
+        {
+            audio_q.push_event(SfxEvent::SlideStart);
+        }
+        if predicted.grapple.phase == GrapplePhase::Attached
+            && local.state.grapple.phase == GrapplePhase::Attached
+        {
+            // attach edge handled by GrappleConfirm arm; nothing here
+        }
+    }
+    local.prev_grounded = predicted.grounded;
+    local.prev_vy = predicted.vel.y;
+    local.prev_move_state = predicted.move_state;
 
     // Fire: click edge (mouse left / gamepad RT), fire-interval + ammo gated.
     // NOTE: edge-only per spec even though WeaponDef::rifle is automatic;
@@ -665,6 +739,13 @@ fn fixed_tick(
             local.hitmarker_timer = HITMARKER_S;
         }
         local.pending_tracers.push((origin + dir * 0.6, end));
+        audio_q.push_event(SfxEvent::WeaponFire {
+            weapon: WeaponKind::Rifle,
+            far: false,
+        });
+        if world_end.is_some() {
+            audio_q.push(AudioCue::at(SfxEvent::Impact, end));
+        }
         let server_t_est = net.server_now_estimate();
         net.send(&ClientMsg::Fire {
             seq: input.seq,
@@ -695,6 +776,7 @@ fn net_recv(
     mut local: ResMut<LocalPlayer>,
     mut net: ResMut<NetClient>,
     mut remotes: ResMut<RemotePlayers>,
+    mut audio_q: ResMut<AudioEventQueue>,
 ) {
     // Drain socket first so the borrow ends before processing mutates net.
     let mut packets: Vec<Vec<u8>> = Vec::new();
@@ -842,10 +924,47 @@ fn net_recv(
                     seq,
                     damage,
                     killed,
+                    ammo_left,
                 } => {
                     local.hitmarker_timer = HITMARKER_S;
                     local.tentative_hitmarker = false;
+                    local.ammo = ammo_left;
+                    audio_q.push_event(if killed {
+                        SfxEvent::KillConfirm
+                    } else {
+                        SfxEvent::HitMarker
+                    });
                     eprintln!("client: HitConfirm seq={seq} dmg={damage:.0} killed={killed}");
+                }
+                ReliableServerEvent::LobbyUpdate {
+                    ready,
+                    total,
+                    state,
+                } => {
+                    local.lobby_ready = ready;
+                    local.lobby_total = total;
+                    local.lobby_state = state;
+                    eprintln!(
+                        "client: LobbyUpdate ready={} total={total} state={state}",
+                        local.lobby_ready.len()
+                    );
+                }
+                ReliableServerEvent::MatchStart { seed } => {
+                    local.match_seed = seed;
+                    eprintln!("client: MatchStart seed={seed}");
+                }
+                ReliableServerEvent::AmmoUpdate {
+                    ammo_left,
+                    reloading,
+                } => {
+                    local.ammo = ammo_left;
+                    if reloading {
+                        if local.reloading <= 0.0 {
+                            local.reloading = local.weapon.reload_s;
+                        }
+                    } else {
+                        local.reloading = 0.0;
+                    }
                 }
                 ReliableServerEvent::HitRetract { seq } => {
                     if local.tentative_hitmarker {
@@ -857,6 +976,7 @@ fn net_recv(
                 ReliableServerEvent::GrappleConfirm { anchor } => {
                     local.state.grapple.phase = GrapplePhase::Attached;
                     local.state.grapple.anchor = anchor;
+                    audio_q.push_event(SfxEvent::GrappleAttach);
                 }
                 ReliableServerEvent::GrappleReject => {
                     local.grapple_rejected_timer = 0.6;
@@ -864,6 +984,7 @@ fn net_recv(
                     local.state.grapple.cooldown_timer = world.cfg.grapple_cooldown;
                 }
                 ReliableServerEvent::Death { cause } => {
+                    audio_q.push_event(SfxEvent::Death);
                     local.state.alive = false;
                     local.state.vel = Vec3::ZERO;
                     local.death_cause = Some(cause);
@@ -890,6 +1011,11 @@ fn net_recv(
                     ok,
                     reason,
                 } => {
+                    audio_q.push_event(if ok {
+                        SfxEvent::PurchaseSuccess
+                    } else {
+                        SfxEvent::PurchaseFail
+                    });
                     eprintln!("client: ShopResult {skin_id} ok={ok} ({reason})");
                 }
             },
@@ -1011,6 +1137,8 @@ fn update_remotes(
     mut commands: Commands,
     time: Res<Time>,
     net: Res<NetClient>,
+    world: Res<LocalWorld>,
+    mut audio_q: ResMut<AudioEventQueue>,
     mut remotes: ResMut<RemotePlayers>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
@@ -1030,6 +1158,7 @@ fn update_remotes(
             remotes.yaw.remove(&id);
             remotes.health.remove(&id);
             remotes.last_seen.remove(&id);
+            remotes.step_scheds.remove(&id);
             continue;
         }
         let Some(buf) = remotes.buffers.get(&id) else {
@@ -1040,6 +1169,26 @@ fn update_remotes(
         };
         // Velocity for facing/anim: last sample velocity.
         let vel = buf.samples.last().map(|s| s.2).unwrap_or(Vec3::ZERO);
+        // Remote footsteps derived locally from replicated state (plan
+        // AUDIO network rules), aligned to the interpolated position.
+        {
+            let sched = remotes
+                .step_scheds
+                .entry(id)
+                .or_insert_with(FootstepScheduler::new);
+            let grounded = vel.y.abs() < 1.0;
+            let sprint = Vec3::new(vel.x, 0.0, vel.z).length() > 6.0;
+            if let Some(cue) = sched.update(
+                pos,
+                vel,
+                grounded,
+                surface_at(&world.grid, pos),
+                sprint,
+                (time.elapsed_secs() * 60.0) as u64,
+            ) {
+                audio_q.push(cue.with_priority(crate::audio::Priority::Low));
+            }
+        }
         let hspeed = Vec3::new(vel.x, 0.0, vel.z).length();
         let yaw = if hspeed > 0.1 {
             vel.x.atan2(vel.z) + std::f32::consts::PI

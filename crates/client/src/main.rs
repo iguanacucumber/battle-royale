@@ -151,7 +151,9 @@ fn install_bench(app: &mut App) {
     let Ok(secs) = std::env::var("BR_BENCH_SECONDS") else {
         return;
     };
-    let Ok(secs) = secs.parse::<f32>() else { return };
+    let Ok(secs) = secs.parse::<f32>() else {
+        return;
+    };
     if secs <= 0.0 {
         return;
     }
@@ -164,11 +166,7 @@ fn install_bench(app: &mut App) {
     .add_systems(Update, bench_tick);
 }
 
-fn bench_tick(
-    time: Res<Time>,
-    mut bench: ResMut<BenchState>,
-    mut exit: MessageWriter<AppExit>,
-) {
+fn bench_tick(time: Res<Time>, mut bench: ResMut<BenchState>, mut exit: MessageWriter<AppExit>) {
     let dt_ms = time.delta_secs() * 1000.0;
     bench.elapsed_s += time.delta_secs();
     // Skip warm-up first 0.5 s (pipeline compile, world spawn).

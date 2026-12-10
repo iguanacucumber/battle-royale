@@ -56,7 +56,7 @@ use bevy::render::renderer::RenderAdapterInfo;
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
-use shared::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
+use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
 
 // ---------------------------------------------------------------------------
 // Palette (32 entries, index 0 = empty). Code constants, not assets.
