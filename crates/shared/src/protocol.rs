@@ -1,11 +1,36 @@
 //! Wire messages (plan NETCODE). Versioned, postcard-encoded, every packet
 //! < 1200 bytes. Quantized snapshots. Pure data — no sockets live here.
+//!
+//! Validation contract (server side, plan "Never trust network input"):
+//! call [`validate_client_msg`] on every decoded client packet and reject
+//! on `Err`. Inputs that pass validation are still run through
+//! [`PlayerInput::sanitized`] (see [`sanitize_client_msg`] and
+//! `netcode::InputQueue`) before simulation: validation rejects
+//! non-finite / zero aim data outright, while `sanitized()` clamps
+//! `move_vec` to [-1, 1] and normalises `aim_dir`. Cross-packet seq
+//! sanity (duplicates, jumps > 60, rate) is stateful and lives in
+//! `netcode::InputQueue`, not here.
 
 use crate::movement::{GrapplePhase, MoveState, PlayerInput};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_PACKET_BYTES: usize = 1200;
+
+/// ASSUMPTION (plan gives no limits): display-name cap, in chars.
+pub const MAX_CLIENT_NAME_LEN: usize = 32;
+/// ASSUMPTION: cap for ids carried as strings (weapon / skin).
+pub const MAX_ID_LEN: usize = 32;
+/// ASSUMPTION: one `InputBatch` carries at most this many inputs.
+/// A well-behaved client sends the last 3 unacked inputs every 2 ticks;
+/// 60 matches the server seq-jump limit in `netcode::InputQueue`, so a
+/// larger batch is treated as flooding rather than redundancy.
+pub const MAX_INPUT_BATCH_LEN: usize = 60;
+
+/// Version gate checked at connect (and on every `Hello`).
+pub fn check_version(version: u16) -> bool {
+    version == PROTOCOL_VERSION
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -55,14 +80,7 @@ pub struct SnapshotPlayer {
 
 impl SnapshotPlayer {
     pub fn move_state(&self) -> MoveState {
-        match self.move_state {
-            1 => MoveState::Sprint,
-            2 => MoveState::Airborne,
-            3 => MoveState::Sliding,
-            4 => MoveState::Mantling,
-            5 => MoveState::Dead,
-            _ => MoveState::Walk,
-        }
+        move_state_from_id(self.move_state)
     }
 }
 
@@ -148,6 +166,10 @@ pub fn quantize_yaw(yaw: f32) -> u16 {
     let t = if t < 0.0 { t + 1.0 } else { t };
     (t * 65536.0) as u16
 }
+/// Inverse of [`quantize_yaw`]; result is in `[0, TAU)`.
+pub fn dequantize_yaw(q: u16) -> f32 {
+    q as f32 / 65536.0 * std::f32::consts::TAU
+}
 pub fn grapple_phase_id(p: GrapplePhase) -> u8 {
     match p {
         GrapplePhase::Ready => 0,
@@ -155,12 +177,167 @@ pub fn grapple_phase_id(p: GrapplePhase) -> u8 {
         GrapplePhase::Cooldown => 2,
     }
 }
+pub fn grapple_phase_from_id(id: u8) -> GrapplePhase {
+    match id {
+        1 => GrapplePhase::Attached,
+        2 => GrapplePhase::Cooldown,
+        _ => GrapplePhase::Ready,
+    }
+}
+pub fn move_state_id(s: MoveState) -> u8 {
+    match s {
+        MoveState::Walk => 0,
+        MoveState::Sprint => 1,
+        MoveState::Airborne => 2,
+        MoveState::Sliding => 3,
+        MoveState::Mantling => 4,
+        MoveState::Dead => 5,
+    }
+}
+pub fn move_state_from_id(id: u8) -> MoveState {
+    match id {
+        1 => MoveState::Sprint,
+        2 => MoveState::Airborne,
+        3 => MoveState::Sliding,
+        4 => MoveState::Mantling,
+        5 => MoveState::Dead,
+        _ => MoveState::Walk,
+    }
+}
+
+// ---------------------------------------------------------------- validation
+
+fn check_id(s: &str, field: &str, max: usize) -> Result<(), String> {
+    let n = s.chars().count();
+    if n == 0 || n > max {
+        return Err(format!("{field} must be 1..={max} chars, got {n}"));
+    }
+    Ok(())
+}
+
+fn check_finite_vec3(v: glam::Vec3, field: &str) -> Result<(), String> {
+    if !v.is_finite() {
+        return Err(format!("{field} must be finite, got {v:?}"));
+    }
+    Ok(())
+}
+
+fn validate_input(input: &PlayerInput) -> Result<(), String> {
+    if !input.move_vec.is_finite() {
+        return Err(format!(
+            "input seq {}: move_vec must be finite, got {:?}",
+            input.seq, input.move_vec
+        ));
+    }
+    check_finite_vec3(input.aim_dir, "aim_dir")?;
+    if input.aim_dir.length_squared() < 1e-6 {
+        // Stricter than PlayerInput::sanitized (which substitutes NEG_Z):
+        // a zero/non-finite aim on the wire is a broken or hostile client.
+        return Err(format!("input seq {}: aim_dir must be non-zero", input.seq));
+    }
+    // move_vec components outside [-1, 1] are NOT rejected here;
+    // PlayerInput::sanitized clamps them server-side before simulation.
+    Ok(())
+}
+
+/// Range/stateless sanity checks for one decoded client packet.
+/// Stateful checks (seq duplicates/jumps/rate across packets) belong to
+/// `netcode::InputQueue`. Returns `Err(reason)` — the server should drop
+/// the packet (and may count the violation) rather than simulate it.
+pub fn validate_client_msg(msg: &ClientMsg) -> Result<(), String> {
+    match msg {
+        ClientMsg::Hello { version, name } => {
+            if !check_version(*version) {
+                return Err(format!(
+                    "unsupported protocol version {version}, expected {PROTOCOL_VERSION}"
+                ));
+            }
+            check_id(name, "client name", MAX_CLIENT_NAME_LEN)
+        }
+        ClientMsg::InputBatch { inputs } => {
+            if inputs.is_empty() {
+                return Err("input batch must not be empty".to_string());
+            }
+            if inputs.len() > MAX_INPUT_BATCH_LEN {
+                return Err(format!(
+                    "input batch of {} exceeds cap {MAX_INPUT_BATCH_LEN}",
+                    inputs.len()
+                ));
+            }
+            for w in inputs.windows(2) {
+                if w[1].seq <= w[0].seq {
+                    return Err(format!(
+                        "input seqs must strictly increase within a batch ({} then {})",
+                        w[0].seq, w[1].seq
+                    ));
+                }
+            }
+            for input in inputs {
+                validate_input(input)?;
+            }
+            Ok(())
+        }
+        ClientMsg::Fire {
+            server_time_estimate,
+            origin,
+            dir,
+            weapon_id,
+            seq: _,
+        } => {
+            if !server_time_estimate.is_finite() || *server_time_estimate < 0.0 {
+                return Err(format!(
+                    "server_time_estimate must be finite and >= 0, got {server_time_estimate}"
+                ));
+            }
+            check_finite_vec3(*origin, "fire origin")?;
+            check_finite_vec3(*dir, "fire dir")?;
+            if dir.length_squared() < 1e-6 {
+                return Err("fire dir must be non-zero".to_string());
+            }
+            check_id(weapon_id, "weapon_id", MAX_ID_LEN)
+        }
+        ClientMsg::Ping { t } => {
+            if !t.is_finite() {
+                return Err(format!("ping t must be finite, got {t}"));
+            }
+            Ok(())
+        }
+        ClientMsg::Reliable(event) => match event {
+            ReliableClientEvent::RequestResync | ReliableClientEvent::Ready => Ok(()),
+            ReliableClientEvent::ShopPurchase { skin_id } => {
+                check_id(skin_id, "skin_id", MAX_ID_LEN)
+            }
+        },
+    }
+}
+
+/// Clone with every input run through [`PlayerInput::sanitized`]
+/// (move_vec clamped, aim_dir normalised). Non-input messages are
+/// returned unchanged. Server order: validate first, then sanitize.
+pub fn sanitize_client_msg(msg: &ClientMsg) -> ClientMsg {
+    match msg {
+        ClientMsg::InputBatch { inputs } => ClientMsg::InputBatch {
+            inputs: inputs.iter().map(PlayerInput::sanitized).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+// ------------------------------------------------------------------- encoding
 
 fn encode<T: Serialize>(tag: u8, msg: &T) -> Vec<u8> {
     let mut body = postcard::to_allocvec(msg).expect("postcard encode infallible for our types");
     let mut out = Vec::with_capacity(body.len() + 1);
     out.push(tag);
     out.append(&mut body);
+    // Debug builds catch oversized packets (e.g. an unfiltered snapshot)
+    // at the source; release builds return the Vec unchanged, as before,
+    // so callers must size packets themselves (interest management).
+    debug_assert!(
+        out.len() <= MAX_PACKET_BYTES,
+        "packet of {} bytes exceeds MAX_PACKET_BYTES {MAX_PACKET_BYTES}",
+        out.len()
+    );
     out
 }
 fn decode<'a, T: serde::Deserialize<'a>>(tag: u8, bytes: &'a [u8]) -> Result<T, postcard::Error> {
@@ -186,6 +363,14 @@ pub fn decode_server(b: &[u8]) -> Result<ServerMsg, postcard::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Vec2, Vec3};
+
+    fn good_input(seq: u32) -> PlayerInput {
+        let mut i = PlayerInput::neutral(seq);
+        i.move_vec = Vec2::new(0.0, 1.0);
+        i
+    }
+
     #[test]
     fn packet_size_budget() {
         let snap = ServerMsg::Snapshot {
@@ -211,8 +396,250 @@ mod tests {
         );
         assert_eq!(decode_server(&bytes).unwrap(), snap);
     }
+
     #[test]
     fn quantization_round_trip() {
         assert!((dequantize_cm(quantize_cm(12.345)) - 12.35).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cm_negative_coords() {
+        assert_eq!(quantize_cm(-1.234), -123);
+        assert!((dequantize_cm(-123) + 1.23).abs() < 1e-6);
+        assert_eq!(quantize_cm(-0.004), 0);
+        assert_eq!(quantize_cm(-0.006), -1);
+        assert!((dequantize_cm(quantize_cm(-45.678)) + 45.68).abs() < 1e-4);
+    }
+
+    #[test]
+    fn vel_clamp() {
+        assert_eq!(quantize_vel(100_000.0), i16::MAX);
+        assert_eq!(quantize_vel(-100_000.0), i16::MIN);
+        assert!((dequantize_vel(i16::MAX) - 1638.35).abs() < 1e-3);
+        assert!((dequantize_vel(i16::MIN) + 1638.4).abs() < 1e-3);
+        assert_eq!(quantize_vel(0.024), 0);
+        assert_eq!(quantize_vel(0.026), 1);
+    }
+
+    #[test]
+    fn yaw_wrap() {
+        use std::f32::consts::{PI, TAU};
+        assert_eq!(quantize_yaw(0.0), 0);
+        assert_eq!(quantize_yaw(TAU), 0);
+        assert_eq!(quantize_yaw(2.0 * TAU), 0);
+        assert_eq!(quantize_yaw(PI), 32768);
+        assert_eq!(quantize_yaw(-PI / 2.0), 49152);
+        // 3*pi wraps to pi.
+        assert_eq!(quantize_yaw(3.0 * PI), quantize_yaw(PI));
+        assert!((dequantize_yaw(quantize_yaw(PI)) - PI).abs() < 1e-4);
+        assert!((dequantize_yaw(49152) - 1.5 * PI).abs() < 1e-5);
+        assert!(dequantize_yaw(u16::MAX) < TAU);
+    }
+
+    #[test]
+    fn check_version_gate() {
+        assert!(check_version(PROTOCOL_VERSION));
+        assert!(!check_version(0));
+        assert!(!check_version(PROTOCOL_VERSION + 1));
+    }
+
+    #[test]
+    fn validate_hello() {
+        let ok = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "ada".to_string(),
+        };
+        assert!(validate_client_msg(&ok).is_ok());
+        let bad_v = ClientMsg::Hello {
+            version: 99,
+            name: "ada".to_string(),
+        };
+        assert!(validate_client_msg(&bad_v).unwrap_err().contains("version"));
+        let empty = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: String::new(),
+        };
+        assert!(validate_client_msg(&empty).is_err());
+        let long = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "x".repeat(MAX_CLIENT_NAME_LEN + 1),
+        };
+        assert!(validate_client_msg(&long).is_err());
+        let at_cap = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "x".repeat(MAX_CLIENT_NAME_LEN),
+        };
+        assert!(validate_client_msg(&at_cap).is_ok());
+    }
+
+    #[test]
+    fn validate_input_batch() {
+        let ok = ClientMsg::InputBatch {
+            inputs: vec![good_input(1), good_input(2), good_input(3)],
+        };
+        assert!(validate_client_msg(&ok).is_ok());
+
+        let empty = ClientMsg::InputBatch { inputs: vec![] };
+        assert!(validate_client_msg(&empty).is_err());
+
+        let dup = ClientMsg::InputBatch {
+            inputs: vec![good_input(2), good_input(2)],
+        };
+        assert!(validate_client_msg(&dup).unwrap_err().contains("strictly"));
+
+        let backwards = ClientMsg::InputBatch {
+            inputs: vec![good_input(3), good_input(2)],
+        };
+        assert!(validate_client_msg(&backwards).is_err());
+
+        let over_cap = ClientMsg::InputBatch {
+            inputs: (0..(MAX_INPUT_BATCH_LEN as u32 + 1))
+                .map(good_input)
+                .collect(),
+        };
+        assert!(validate_client_msg(&over_cap).is_err());
+
+        let at_cap = ClientMsg::InputBatch {
+            inputs: (0..MAX_INPUT_BATCH_LEN as u32).map(good_input).collect(),
+        };
+        assert!(validate_client_msg(&at_cap).is_ok());
+    }
+
+    #[test]
+    fn validate_input_ranges_and_sanitize() {
+        // Non-finite / zero aim data is rejected outright.
+        let mut nan_aim = good_input(1);
+        nan_aim.aim_dir = Vec3::new(f32::NAN, 0.0, 0.0);
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![nan_aim]
+            })
+            .is_err()
+        );
+        let mut zero_aim = good_input(1);
+        zero_aim.aim_dir = Vec3::ZERO;
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![zero_aim]
+            })
+            .is_err()
+        );
+        let mut nan_move = good_input(1);
+        nan_move.move_vec = Vec2::new(f32::INFINITY, 0.0);
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![nan_move]
+            })
+            .is_err()
+        );
+
+        // Out-of-range but finite move_vec passes validation and is
+        // clamped by PlayerInput::sanitized (via sanitize_client_msg).
+        let mut wild = good_input(1);
+        wild.move_vec = Vec2::new(5.0, -5.0);
+        wild.aim_dir = Vec3::new(0.0, 0.0, -2.0);
+        let msg = ClientMsg::InputBatch { inputs: vec![wild] };
+        assert!(validate_client_msg(&msg).is_ok());
+        match sanitize_client_msg(&msg) {
+            ClientMsg::InputBatch { inputs } => {
+                assert_eq!(inputs[0].move_vec, Vec2::new(1.0, -1.0));
+                assert!((inputs[0].aim_dir - Vec3::NEG_Z).length() < 1e-6);
+            }
+            other => panic!("expected InputBatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_fire_ping_reliable() {
+        let ok = ClientMsg::Fire {
+            seq: 7,
+            server_time_estimate: 12.5,
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            dir: Vec3::NEG_Z,
+            weapon_id: "rifle".to_string(),
+        };
+        assert!(validate_client_msg(&ok).is_ok());
+
+        let mut bad = ok.clone();
+        if let ClientMsg::Fire { origin, .. } = &mut bad {
+            *origin = Vec3::new(f32::NAN, 0.0, 0.0);
+        }
+        assert!(validate_client_msg(&bad).is_err());
+
+        let fire = |seq, t, origin, dir, weapon_id: String| ClientMsg::Fire {
+            seq,
+            server_time_estimate: t,
+            origin,
+            dir,
+            weapon_id,
+        };
+        let zero_dir = fire(
+            7,
+            12.5,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::ZERO,
+            "rifle".into(),
+        );
+        assert!(validate_client_msg(&zero_dir).is_err());
+
+        let neg_time = fire(
+            7,
+            -1.0,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::NEG_Z,
+            "rifle".into(),
+        );
+        assert!(validate_client_msg(&neg_time).is_err());
+
+        let long_weapon = fire(
+            7,
+            12.5,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::NEG_Z,
+            "w".repeat(MAX_ID_LEN + 1),
+        );
+        assert!(validate_client_msg(&long_weapon).is_err());
+
+        assert!(validate_client_msg(&ClientMsg::Ping { t: 3.0 }).is_ok());
+        assert!(validate_client_msg(&ClientMsg::Ping { t: f32::NAN }).is_err());
+
+        assert!(
+            validate_client_msg(&ClientMsg::Reliable(ReliableClientEvent::RequestResync)).is_ok()
+        );
+        assert!(validate_client_msg(&ClientMsg::Reliable(ReliableClientEvent::Ready)).is_ok());
+        assert!(
+            validate_client_msg(&ClientMsg::Reliable(ReliableClientEvent::ShopPurchase {
+                skin_id: String::new()
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn client_round_trip_and_move_state_ids() {
+        let msg = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "ada".to_string(),
+        };
+        let bytes = encode_client(&msg);
+        assert!(bytes.len() <= MAX_PACKET_BYTES);
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+
+        for s in [
+            MoveState::Walk,
+            MoveState::Sprint,
+            MoveState::Airborne,
+            MoveState::Sliding,
+            MoveState::Mantling,
+            MoveState::Dead,
+        ] {
+            assert_eq!(move_state_from_id(move_state_id(s)), s);
+        }
+        assert_eq!(move_state_from_id(200), MoveState::Walk);
+        assert_eq!(grapple_phase_from_id(200), GrapplePhase::Ready);
+        assert_eq!(
+            grapple_phase_from_id(grapple_phase_id(GrapplePhase::Attached)),
+            GrapplePhase::Attached
+        );
     }
 }
