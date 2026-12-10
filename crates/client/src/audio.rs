@@ -1279,21 +1279,27 @@ impl ProcessedCue {
             SfxEvent::Footstep { surface, .. } => match surface {
                 Surface::Grass => n5("footstep_grass"),
                 Surface::Wood => n5("footstep_wood"),
-                Surface::Stone | Surface::Dirt => n5("footstep_concrete"),
+                Surface::Stone => n5("footstep_concrete"),
+                // Dirt: Kenney RPG Audio footsteps (unlabelled surface in
+                // source; closest soft-ground candidate, audition pending).
+                Surface::Dirt => format!("sfx/rpg_footstep{:02}.ogg", v % 10),
                 Surface::Metal => n5("impactMetal_light"),
             },
+            // RPG Audio candidates (cloth/weapon foley, not dedicated
+            // grapple recordings): whoosh = knife slice, attach = metal
+            // click, slide/mantle = cloth. Audition pending.
+            SfxEvent::Jump => "sfx/rpg_cloth3.ogg".into(),
+            SfxEvent::SlideStart => format!("sfx/rpg_cloth{}.ogg", v % 4 + 1),
+            SfxEvent::Mantle => "sfx/rpg_clothBelt.ogg".into(),
+            SfxEvent::GrappleFire => format!("sfx/rpg_knifeSlice{}.ogg", v % 2 + 1),
+            SfxEvent::GrappleAttach => "sfx/rpg_metalClick.ogg".into(),
+            SfxEvent::GrappleRelease => "sfx/rpg_dropLeather.ogg".into(),
             SfxEvent::LandSoft => n5("impactSoft_medium"),
             SfxEvent::LandHard => n5("impactSoft_heavy"),
-            SfxEvent::Jump
-            | SfxEvent::SlideStart
-            | SfxEvent::SlideLoop
+            SfxEvent::SlideLoop
             | SfxEvent::SlideEnd
-            | SfxEvent::Mantle
-            | SfxEvent::GrappleFire
             | SfxEvent::GrappleRopeTravel
-            | SfxEvent::GrappleAttach
             | SfxEvent::GrapplePullLoop
-            | SfxEvent::GrappleRelease
             | SfxEvent::GrappleCooldownReady
             | SfxEvent::BulletWhiz
             | SfxEvent::ZoneShrinkLoop
@@ -1306,9 +1312,9 @@ impl ProcessedCue {
                 WeaponKind::Sidearm => n5("gunshot_sidearm_cz52"),
             },
             SfxEvent::DryFire => "sfx/click_001.ogg".into(),
-            SfxEvent::ReloadStart => "sfx/tick_001.ogg".into(),
-            SfxEvent::ReloadEnd => "sfx/click_002.ogg".into(),
-            SfxEvent::Equip => "sfx/pluck_001.ogg".into(),
+            SfxEvent::ReloadStart => "sfx/rpg_metalLatch.ogg".into(),
+            SfxEvent::ReloadEnd => "sfx/rpg_metalClick.ogg".into(),
+            SfxEvent::Equip => format!("sfx/rpg_drawKnife{}.ogg", v % 3 + 1),
             SfxEvent::Impact => n5("impactWood_medium"),
             SfxEvent::HitMarker => tick.into(),
             SfxEvent::Headshot => "sfx/tick_004.ogg".into(),
@@ -1326,7 +1332,7 @@ impl ProcessedCue {
             SfxEvent::LootDrop => n4("drop"),
             SfxEvent::UiClick => n5("click"),
             SfxEvent::UiHover => tick.into(),
-            SfxEvent::TokenGain => "sfx/pluck_002.ogg".into(),
+            SfxEvent::TokenGain => format!("sfx/rpg_handleCoins{}.ogg", v % 2 + 1),
             SfxEvent::PurchaseSuccess => n4("confirmation"),
             SfxEvent::PurchaseFail => n4("error"),
             SfxEvent::ShopRotate => format!("sfx/switch_{:03}.ogg", v % 2 + 1),

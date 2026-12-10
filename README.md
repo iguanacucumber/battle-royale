@@ -122,8 +122,8 @@ Working, in the current build:
   wired to downloaded CC0/CC-BY sounds: footsteps, impacts, UI, hits,
   jingles, and real gunshots (Tabasco, CC-BY 3.0 — see Assets). The
   game emits cues for local/remote footsteps, land/jump/slide, fire,
-  impacts, hitmarkers, grapple attach, death and purchases. Grapple,
-  whiz-by and ambience sounds are still missing packs (silent).
+  impacts, hitmarkers, grapple attach, death and purchases. Grapple sounds are generic RPG-audio candidates; whiz-by and
+  ambience loops are still missing (silent).
 - Tools: `.vox` (MagicaVoxel) importer, deterministic replay digest,
   jitter/loss queue, asset fetch + credits scripts.
 
@@ -234,7 +234,7 @@ down. Shipped builds should target `x86-64-v2`, never `target-cpu=native`.
 ## Assets
 
 Everything artistic is fetched, not created (see the policy in
-`plan.md`). Downloaded so far (324 files, hashes in
+`plan.md`). Downloaded so far (353 files, hashes in
 `assets/SHA256SUMS.txt`, evidence in `docs/ASSETS_DOWNLOADED.md`):
 Kenney Voxel Kit + Blocky Characters (CC0), Kenney Impact/Interface
 Sounds + Music Jingles (CC0, converted via `tools/convert_sfx.sh`), and

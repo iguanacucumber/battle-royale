@@ -203,3 +203,20 @@ original search queries.
 slugs derived from file names; every row's `source_url` is its pack
 page; `license=CC0`, `license_url=https://creativecommons.org/publicdomain/zero/1.0/`,
 `author=Kenney`, `attribution_required=false`.
+
+## Round 2 (2026-12-10): RPG Audio + Tabasco gunshots
+
+- Kenney RPG Audio (https://kenney.nl/assets/rpg-audio, CC0 verified on page
+  and in-zip License.txt): zip sha256
+  `6dbeaf8544da958d8f2adcb4a4a4b76c1ade34a05f8ab9edccd327da7375f38b`,
+  29 files converted (footsteps, cloth, knife slices/draws, metal
+  click/latch, coins, belt handles) → `assets/sfx/rpg_*.ogg`, used as
+  grapple/reload/equip/dirt-footstep candidates in audio.rs (audition
+  pending; source files are unlabelled by surface/event).
+- Tabasco Gunshot Sounds (https://opengameart.org/content/gunshot-sounds):
+  page metadata said CC0 but the in-zip `creativecommons.txt` says
+  CC-BY 3.0 — committed under the stricter CC-BY terms (author Vincent
+  Sevedge, attribution required). Zip sha256
+  `5b3960083a94e18ee47bc84376615a476debc884b18f25b93ea4b6ab3f278e4f`;
+  multi-shot recordings split by onset detection into 16 single shots
+  (SKS→rifle, Mosin→sniper, CZ-52→sidearm, shotgun), loudnorm mono ogg.

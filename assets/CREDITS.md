@@ -321,6 +321,35 @@ Policy: CC0 / public domain first, then commercial-use licenses with attribution
 - `assets/sfx/open_002.ogg` (id `sfx_open_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/pluck_001.ogg` (id `sfx_pluck_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/pluck_002.ogg` (id `sfx_pluck_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
+- `assets/sfx/rpg_beltHandle1.ogg` (id `rpg_beltHandle1`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_beltHandle2.ogg` (id `rpg_beltHandle2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_chop.ogg` (id `rpg_chop`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_cloth1.ogg` (id `rpg_cloth1`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_cloth2.ogg` (id `rpg_cloth2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_cloth3.ogg` (id `rpg_cloth3`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_cloth4.ogg` (id `rpg_cloth4`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_clothBelt.ogg` (id `rpg_clothBelt`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_clothBelt2.ogg` (id `rpg_clothBelt2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_drawKnife1.ogg` (id `rpg_drawKnife1`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_drawKnife2.ogg` (id `rpg_drawKnife2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_drawKnife3.ogg` (id `rpg_drawKnife3`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_dropLeather.ogg` (id `rpg_dropLeather`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep00.ogg` (id `rpg_footstep00`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep01.ogg` (id `rpg_footstep01`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep02.ogg` (id `rpg_footstep02`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep03.ogg` (id `rpg_footstep03`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep04.ogg` (id `rpg_footstep04`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep05.ogg` (id `rpg_footstep05`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep06.ogg` (id `rpg_footstep06`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep07.ogg` (id `rpg_footstep07`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep08.ogg` (id `rpg_footstep08`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_footstep09.ogg` (id `rpg_footstep09`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_handleCoins.ogg` (id `rpg_handleCoins`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_handleCoins2.ogg` (id `rpg_handleCoins2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_knifeSlice.ogg` (id `rpg_knifeSlice`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_knifeSlice2.ogg` (id `rpg_knifeSlice2`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_metalClick.ogg` (id `rpg_metalClick`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
+- `assets/sfx/rpg_metalLatch.ogg` (id `rpg_metalLatch`) — Kenney; modified: yes; used in: grapple/reload/equip/footstep candidates (audio.rs mapping); source: https://kenney.nl/assets/rpg-audio
 - `assets/sfx/select_001.ogg` (id `sfx_select_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/select_002.ogg` (id `sfx_select_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/select_003.ogg` (id `sfx_select_003`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
