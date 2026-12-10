@@ -29,12 +29,12 @@
 //! scale-factor override, bevy_pbr `wireframe::{WireframePlugin,
 //! WireframeConfig}`, `fog::{DistanceFog, FogFalloff}`).
 //!
-//! Limits (plan 7B follow-ups, DECISIONS.md): FSR upscaling, CMAA2 and
-//! frame generation are NOT implemented — built-in SMAA/TAA/FXAA/CAS only.
-//! True render-scale (separate render target + upscale pass) is not wired:
-//! the window physical-size fallback is used instead (see
-//! `apply_preset_side_effects`). TAA history reset is internal to Bevy
-//! (`TemporalAntiAliasing::reset`, auto-cleared each frame).
+//! Limits (plan 7B follow-ups, DECISIONS.md + docs/FSR_SPIKE.md): FSR
+//! temporal upscaling, CMAA2 and frame generation are NOT implemented —
+//! built-in SMAA/TAA/FXAA/CAS only. Render scale uses
+//! `MainPassResolutionOverride` with the TAA resolve as the temporal
+//! upscaler (see `apply_preset_side_effects`). TAA history reset is
+//! internal to Bevy (`TemporalAntiAliasing::reset`, auto-cleared).
 
 use std::sync::Arc;
 
@@ -43,6 +43,7 @@ use bevy::anti_alias::fxaa::Fxaa;
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
 use bevy::log::{info, warn};
@@ -55,7 +56,7 @@ use bevy::render::renderer::RenderAdapterInfo;
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
-use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
+use shared::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
 
 // ---------------------------------------------------------------------------
 // Palette (32 entries, index 0 = empty). Code constants, not assets.
@@ -1419,19 +1420,19 @@ fn handle_keys(
 /// resource), cascade distances, window render-scale fallback, and
 /// (indirectly) camera far plane via `apply_quality_to_cameras`.
 ///
-/// Render-scale limitation: Bevy 0.20 has no simple "render at scale X,
-/// upscale" knob on a window camera (a separate RenderTarget + upscale
-/// pass would be needed; TAA does its own internal history). Fallback
-/// used here: shrink the window's *physical* resolution via
-/// `WindowResolution::set_scale_factor_override(base * render_scale)`
-/// + `set(logical)` so physical = logical * override. The window gets
-/// physically smaller on screen — documented limitation.
+/// Render scale: `MainPassResolutionOverride` renders the main pass at
+/// `window_physical * render_scale`; the TAA resolve (or the final
+/// composite blit for non-temporal modes) upscales into the full-size
+/// destination. Low preset therefore gets temporal upscaling at 0.70x
+/// without shrinking the window. FSR-style spatial upscaling would slot
+/// into the same override (see docs/FSR_SPIKE.md).
 fn apply_preset_side_effects(
     mut settings: ResMut<QualitySettings>,
     mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
     mut lights: Query<Entity, With<DirectionalLight>>,
     mut commands: Commands,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut cameras: Query<(Entity, &Camera), With<Camera3d>>,
 ) {
     let preset_changed = settings.applied_preset != Some(settings.preset);
     let scale_changed =
@@ -1469,27 +1470,41 @@ fn apply_preset_side_effects(
     }
 
     if scale_changed {
+        // Undo the old window-shrink fallback if it was ever applied.
         for mut window in windows.iter_mut() {
-            if settings.base_logical_size.is_none() {
-                settings.base_logical_size = Some(window.resolution.size());
-            }
-            let logical = settings
-                .base_logical_size
-                .unwrap_or_else(|| window.resolution.size());
-            let base_sf = window.resolution.base_scale_factor();
+            window.resolution.set_scale_factor_override(None);
+        }
+        let physical = windows
+            .iter()
+            .next()
+            .map(|w| w.resolution.physical_size())
+            .unwrap_or(UVec2::new(1280, 720));
+        for (entity, _camera) in cameras.iter_mut() {
             if settings.render_scale >= 0.999 {
-                window.resolution.set_scale_factor_override(None);
+                commands
+                    .entity(entity)
+                    .remove::<MainPassResolutionOverride>();
             } else {
-                let sf = (base_sf * settings.render_scale).max(0.05);
-                window.resolution.set_scale_factor_override(Some(sf));
+                let scaled = UVec2::new(
+                    ((physical.x as f32 * settings.render_scale) as u32).max(1),
+                    ((physical.y as f32 * settings.render_scale) as u32).max(1),
+                );
+                commands
+                    .entity(entity)
+                    .insert(MainPassResolutionOverride(scaled));
             }
-            // With an override in effect, set() recomputes physical size.
-            let (w, h) = (logical.x, logical.y);
-            window.resolution.set(w, h);
         }
         info!(
-            "render scale -> {:.2} (window physical-size fallback; see render-scale limitation in module docs)",
-            settings.render_scale
+            "render scale -> {:.2} via MainPassResolutionOverride ({}x{} -> {}x{}); upscaled by {} resolve",
+            settings.render_scale,
+            physical.x,
+            physical.y,
+            (physical.x as f32 * settings.render_scale) as u32,
+            (physical.y as f32 * settings.render_scale) as u32,
+            match settings.aa_mode {
+                AaMode::Taa => "TAA temporal",
+                _ => "composite blit (non-temporal AA; TAA recommended below 1.0x)",
+            }
         );
     }
 

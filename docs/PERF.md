@@ -48,6 +48,31 @@ debug names on passes/buffers. Frame-time graphs exist in Bevy 0.17+
 (see FRAME_GEN_FEASIBILITY sources) — wiring them is runtime work, not
 claimed here.
 
+## Measured (dev machine — NOT target-class hardware)
+
+Method: `BR_BENCH_SECONDS=10 taskset -c 0,1 ./target/debug/client`
+(dev profile, not release), Ryzen 7 7840HS + Radeon 780M (RADV, Vulkan),
+Low preset auto-picked (render scale 0.70 via
+`MainPassResolutionOverride`, SMAA, 1-cascade shadows), spawn view on the
+64 m test map, no server connected (bots not in scene).
+
+| Metric | Value |
+|---|---|
+| Frames sampled (after 0.5 s warm-up) | 1538 in 9.5 s |
+| Mean frame time | 6.18 ms |
+| p50 / p95 | 6.10 ms / 6.91 ms |
+| Worst spike | 15.68 ms |
+| Mean FPS (of sampled frames) | 161.7 |
+
+Caveats, plainly: the 780M is far stronger than a UHD 620, this is a
+debug build at spawn view with an empty server, and the window's physical
+size reported by Bevy on this desktop was 955×1163 (not exactly 720p).
+Treat this as "the loop is not CPU-bound at 2 cores on this scene", not
+as target-spec evidence. UHD 620 numbers remain UNKNOWN below.
+
+Bench mode: `BR_BENCH_SECONDS=<n>` in the client collects frame times,
+prints `[bench] frames=… avg_ms=… p95_ms=… max_ms=… avg_fps=…`, exits.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |

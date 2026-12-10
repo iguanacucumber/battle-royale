@@ -133,5 +133,67 @@ fn main() {
     game::install(&mut app);
     hud::install(&mut app);
     audio::install(&mut app);
+    install_bench(&mut app);
     app.run();
+}
+
+/// `BR_BENCH_SECONDS=20` — collect frame-time samples for N seconds, print
+/// avg/p50/p95/max + FPS to stderr, then exit. Used by docs/PERF.md
+/// low-end simulation runs (`taskset -c 0,1`, 720p window).
+#[derive(Resource)]
+struct BenchState {
+    deadline_s: f32,
+    elapsed_s: f32,
+    samples_ms: Vec<f32>,
+}
+
+fn install_bench(app: &mut App) {
+    let Ok(secs) = std::env::var("BR_BENCH_SECONDS") else {
+        return;
+    };
+    let Ok(secs) = secs.parse::<f32>() else { return };
+    if secs <= 0.0 {
+        return;
+    }
+    eprintln!("[bench] running {secs}s, collecting frame times...");
+    app.insert_resource(BenchState {
+        deadline_s: secs,
+        elapsed_s: 0.0,
+        samples_ms: Vec::new(),
+    })
+    .add_systems(Update, bench_tick);
+}
+
+fn bench_tick(
+    time: Res<Time>,
+    mut bench: ResMut<BenchState>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let dt_ms = time.delta_secs() * 1000.0;
+    bench.elapsed_s += time.delta_secs();
+    // Skip warm-up first 0.5 s (pipeline compile, world spawn).
+    if bench.elapsed_s > 0.5 {
+        bench.samples_ms.push(dt_ms);
+    }
+    if bench.elapsed_s >= bench.deadline_s {
+        let mut s = bench.samples_ms.clone();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = s.len();
+        if n > 0 {
+            let avg = s.iter().sum::<f32>() / n as f32;
+            let pct = |p: f32| s[((p * n as f32) as usize).min(n - 1)];
+            eprintln!(
+                "[bench] frames={} avg_ms={:.3} p50_ms={:.3} p95_ms={:.3} max_ms={:.3} avg_fps={:.1}",
+                n,
+                avg,
+                pct(0.50),
+                pct(0.95),
+                s[n - 1],
+                1000.0 / avg.max(0.001)
+            );
+        } else {
+            eprintln!("[bench] no samples collected");
+        }
+        exit.write(AppExit::Success);
+    }
 }
