@@ -234,12 +234,14 @@ down. Shipped builds should target `x86-64-v2`, never `target-cpu=native`.
 ## Assets
 
 Everything artistic is fetched, not created (see the policy in
-`plan.md`). Downloaded so far (353 files, hashes in
+`plan.md`). Downloaded so far (395 files, hashes in
 `assets/SHA256SUMS.txt`, evidence in `docs/ASSETS_DOWNLOADED.md`):
 Kenney Voxel Kit + Blocky Characters (CC0), Kenney Impact/Interface
-Sounds + Music Jingles (CC0, converted via `tools/convert_sfx.sh`), and
+Sounds + Music Jingles (CC0, converted via `tools/convert_sfx.sh`),
 Tabasco gunshots from OpenGameArt (CC-BY 3.0 by the in-zip license —
-attribution required, recorded). `assets/MANIFEST.csv` is the ledger:
+attribution required, recorded), and round-3 ambience/whiz-by/
+footstep/viewmodel/archetype candidates (CC0/CC-BY, per-file in the
+manifest; see Round 3 in `docs/ASSETS_DOWNLOADED.md`). `assets/MANIFEST.csv` is the ledger:
 source URL, author, license, attribution flag, whether we modified it.
 `tools/gen_credits.py` turns it into `assets/CREDITS.md`, shown on the
 in-game credits screen.

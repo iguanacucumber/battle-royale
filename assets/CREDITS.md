@@ -6,6 +6,15 @@ Policy: CC0 / public domain first, then commercial-use licenses with attribution
 
 ## CC-BY-3.0
 
+- `assets/sfx/ambience_wind_loop.ogg` (id `ambience_wind_loop`) — InspectorJ via AntumDeluge — **attribution required**; modified: yes; used in: outdoor wind ambience loop candidate (round3; not yet wired - audition loop seam); source: https://opengameart.org/content/wind-loop
+- `assets/sfx/bullet_whizby_kmoon_002.ogg` (id `bullet_whizby_kmoon_002`) — kMoon — **attribution required**; modified: yes; used in: bullet whiz-by near-miss (round3; not yet wired); source: https://freesound.org/people/kMoon/sounds/90782/
+- `assets/sfx/bullet_whizby_kmoon_003.ogg` (id `bullet_whizby_kmoon_003`) — kMoon — **attribution required**; modified: yes; used in: bullet whiz-by near-miss (round3; not yet wired); source: https://freesound.org/people/kMoon/sounds/90783/
+- `assets/sfx/bullet_whizby_kmoon_004.ogg` (id `bullet_whizby_kmoon_004`) — kMoon — **attribution required**; modified: yes; used in: bullet whiz-by near-miss (round3; not yet wired); source: https://freesound.org/people/kMoon/sounds/90784/
+- `assets/sfx/footstep_gravel_000.ogg` (id `footstep_gravel_000`) — Ali_6868 via congusbongus — **attribution required**; modified: yes; used in: footstep dirt candidate - gravel steps (round3; not yet wired); source: https://opengameart.org/content/footsteps-on-different-surfaces
+- `assets/sfx/footstep_gravel_001.ogg` (id `footstep_gravel_001`) — Ali_6868 via congusbongus — **attribution required**; modified: yes; used in: footstep dirt candidate - gravel steps (round3; not yet wired); source: https://opengameart.org/content/footsteps-on-different-surfaces
+- `assets/sfx/footstep_gravel_002.ogg` (id `footstep_gravel_002`) — Ali_6868 via congusbongus — **attribution required**; modified: yes; used in: footstep dirt candidate - gravel steps (round3; not yet wired); source: https://opengameart.org/content/footsteps-on-different-surfaces
+- `assets/sfx/footstep_gravel_003.ogg` (id `footstep_gravel_003`) — Ali_6868 via congusbongus — **attribution required**; modified: yes; used in: footstep dirt candidate - gravel steps (round3; not yet wired); source: https://opengameart.org/content/footsteps-on-different-surfaces
+- `assets/sfx/footstep_gravel_004.ogg` (id `footstep_gravel_004`) — Ali_6868 via congusbongus — **attribution required**; modified: yes; used in: footstep dirt candidate - gravel steps (round3; not yet wired); source: https://opengameart.org/content/footsteps-on-different-surfaces
 - `assets/sfx/gunshot_rifle_sks_000.ogg` (id `gunshot_rifle_sks_000`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
 - `assets/sfx/gunshot_rifle_sks_001.ogg` (id `gunshot_rifle_sks_001`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
 - `assets/sfx/gunshot_rifle_sks_002.ogg` (id `gunshot_rifle_sks_002`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
@@ -22,9 +31,23 @@ Policy: CC0 / public domain first, then commercial-use licenses with attribution
 - `assets/sfx/gunshot_sniper_mosin_002.ogg` (id `gunshot_sniper_mosin_002`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
 - `assets/sfx/gunshot_sniper_mosin_003.ogg` (id `gunshot_sniper_mosin_003`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
 - `assets/sfx/gunshot_sniper_mosin_004.ogg` (id `gunshot_sniper_mosin_004`) — Vincent Sevedge (Tabasco) — **attribution required**; modified: yes; used in: WeaponFire close sounds (audio.rs mapping); source: https://opengameart.org/content/gunshot-sounds
+- `assets/sfx/music_menu_loop.ogg` (id `music_menu_loop`) — HorrorPen — **attribution required**; modified: yes; used in: menu music loop candidate (round3; not yet wired - audition loop seam); source: https://opengameart.org/content/menu-music-loop
+
+## CC-BY-4.0
+
+- `assets/sfx/bullet_whizby_cgeffex_000.ogg` (id `bullet_whizby_cgeffex_000`) — CGEffex — **attribution required**; modified: yes; used in: bullet whiz-by candidate (round3; not yet wired); source: https://freesound.org/people/CGEffex/sounds/123222/
 
 ## CC0
 
+- `assets/models/archetypes/quaternius-ninja.glb` (id `quaternius_ninja_glb`) — Quaternius; modified: no; used in: ninja archetype candidate - skinned low-poly not voxel (round3; not yet wired); source: https://poly.pizza/m/xGYmeDpfTu
+- `assets/models/archetypes/quaternius-robot.glb` (id `quaternius_robot_glb`) — Quaternius; modified: no; used in: mecha_pilot archetype candidate - skinned low-poly not voxel (round3; not yet wired); source: https://poly.pizza/m/QCm7qe9uNJ
+- `assets/models/archetypes/quaternius-soldier.glb` (id `quaternius_soldier_glb`) — Quaternius; modified: no; used in: space_marine archetype candidate - skinned low-poly not voxel (round3; not yet wired); source: https://poly.pizza/m/PpLF4rt4ah
+- `assets/models/blaster-kit/Textures/colormap.png` (id `blaster_kit_colormap_png`) — Kenney; modified: no; used in: blaster-kit shared colormap texture (round3); source: https://kenney.nl/assets/blaster-kit
+- `assets/models/blaster-kit/blaster-b.glb` (id `blaster_kit_blaster_b_glb`) — Kenney; modified: no; used in: weapon viewmodel smg candidate (round3; not yet wired - visual check pending); source: https://kenney.nl/assets/blaster-kit
+- `assets/models/blaster-kit/blaster-e.glb` (id `blaster_kit_blaster_e_glb`) — Kenney; modified: no; used in: weapon viewmodel sniper candidate (round3; not yet wired - visual check pending); source: https://kenney.nl/assets/blaster-kit
+- `assets/models/blaster-kit/blaster-f.glb` (id `blaster_kit_blaster_f_glb`) — Kenney; modified: no; used in: weapon viewmodel rifle candidate (round3; not yet wired - visual check pending); source: https://kenney.nl/assets/blaster-kit
+- `assets/models/blaster-kit/blaster-h.glb` (id `blaster_kit_blaster_h_glb`) — Kenney; modified: no; used in: weapon viewmodel grapple candidate (round3; not yet wired - visual check pending); source: https://kenney.nl/assets/blaster-kit
+- `assets/models/blaster-kit/blaster-o.glb` (id `blaster_kit_blaster_o_glb`) — Kenney; modified: no; used in: weapon viewmodel shotgun candidate (round3; not yet wired - visual check pending); source: https://kenney.nl/assets/blaster-kit
 - `assets/models/blocky-characters/Textures/texture-a.png` (id `blocky_texture_a_png`) — Kenney; modified: no; used in: remote player models planned; source: https://kenney.nl/assets/blocky-characters
 - `assets/models/blocky-characters/Textures/texture-b.png` (id `blocky_texture_b_png`) — Kenney; modified: no; used in: remote player models planned; source: https://kenney.nl/assets/blocky-characters
 - `assets/models/blocky-characters/Textures/texture-c.png` (id `blocky_texture_c_png`) — Kenney; modified: no; used in: remote player models planned; source: https://kenney.nl/assets/blocky-characters
@@ -157,11 +180,15 @@ Policy: CC0 / public domain first, then commercial-use licenses with attribution
 - `assets/models/voxel-kit/block 9.gltf` (id `voxel_kit_block_9_gltf`) — Kenney; modified: no; used in: voxel map kit planned; source: https://kenney.nl/assets/voxel-kit
 - `assets/models/voxel-kit/block.bin` (id `voxel_kit_block_bin`) — Kenney; modified: no; used in: voxel map kit planned; source: https://kenney.nl/assets/voxel-kit
 - `assets/models/voxel-kit/block.gltf` (id `voxel_kit_block_gltf`) — Kenney; modified: no; used in: voxel map kit planned; source: https://kenney.nl/assets/voxel-kit
+- `assets/sfx/ambience_crickets_loop.ogg` (id `ambience_crickets_loop`) — Wolfgang_; modified: yes; used in: distant outdoor ambience loop candidate (round3; not yet wired - audition loop seam); source: https://opengameart.org/content/crickets-ambient-noise-loopable
+- `assets/sfx/ambience_cyber_city_loop.ogg` (id `ambience_cyber_city_loop`) — TinyWorlds; modified: yes; used in: distant outdoor urban ambience loop candidate (round3; not yet wired - audition loop seam); source: https://opengameart.org/content/scifi-city-ambient-loop
 - `assets/sfx/back_001.ogg` (id `sfx_back_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/back_002.ogg` (id `sfx_back_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/back_003.ogg` (id `sfx_back_003`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/back_004.ogg` (id `sfx_back_004`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/bong_001.ogg` (id `sfx_bong_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
+- `assets/sfx/bullet_whizby_real_000.ogg` (id `bullet_whizby_real_000`) — qubodup; modified: yes; used in: bullet whiz-by near-miss (round3; not yet wired); source: https://freesound.org/people/qubodup/sounds/855248/
+- `assets/sfx/bullet_whizby_subsonic_000.ogg` (id `bullet_whizby_subsonic_000`) — modusmogulus; modified: yes; used in: bullet whiz-by near-miss (round3; not yet wired); source: https://freesound.org/people/modusmogulus/sounds/789222/
 - `assets/sfx/click_001.ogg` (id `sfx_click_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/click_002.ogg` (id `sfx_click_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
 - `assets/sfx/click_003.ogg` (id `sfx_click_003`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/interface-sounds
@@ -196,11 +223,29 @@ Policy: CC0 / public domain first, then commercial-use licenses with attribution
 - `assets/sfx/footstep_grass_002.ogg` (id `sfx_footstep_grass_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_grass_003.ogg` (id `sfx_footstep_grass_003`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_grass_004.ogg` (id `sfx_footstep_grass_004`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
+- `assets/sfx/footstep_metal_000.ogg` (id `footstep_metal_000`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_metal_001.ogg` (id `footstep_metal_001`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_metal_002.ogg` (id `footstep_metal_002`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_metal_003.ogg` (id `footstep_metal_003`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_metal_004.ogg` (id `footstep_metal_004`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_metal_005.ogg` (id `footstep_metal_005`) — Thimras; modified: yes; used in: footstep metal walk/sprint candidate (round3; not yet wired); source: https://opengameart.org/content/metal-footsteps-on-concrete
+- `assets/sfx/footstep_sand_000.ogg` (id `footstep_sand_000`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_sand_001.ogg` (id `footstep_sand_001`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_sand_002.ogg` (id `footstep_sand_002`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_sand_003.ogg` (id `footstep_sand_003`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_sand_004.ogg` (id `footstep_sand_004`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_sand_005.ogg` (id `footstep_sand_005`) — Fantozzi; modified: yes; used in: footstep dirt alternate candidate - sand steps (round3; not yet wired); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
 - `assets/sfx/footstep_snow_000.ogg` (id `sfx_footstep_snow_000`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_snow_001.ogg` (id `sfx_footstep_snow_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_snow_002.ogg` (id `sfx_footstep_snow_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_snow_003.ogg` (id `sfx_footstep_snow_003`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_snow_004.ogg` (id `sfx_footstep_snow_004`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
+- `assets/sfx/footstep_stone_000.ogg` (id `footstep_stone_000`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_stone_001.ogg` (id `footstep_stone_001`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_stone_002.ogg` (id `footstep_stone_002`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_stone_003.ogg` (id `footstep_stone_003`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_stone_004.ogg` (id `footstep_stone_004`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
+- `assets/sfx/footstep_stone_005.ogg` (id `footstep_stone_005`) — Fantozzi; modified: yes; used in: footstep stone walk/sprint candidate (round3; not yet wired - see docs/ASSETS_DOWNLOADED.md); source: https://opengameart.org/content/fantozzis-footsteps-grasssand-stone
 - `assets/sfx/footstep_wood_000.ogg` (id `sfx_footstep_wood_000`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_wood_001.ogg` (id `sfx_footstep_wood_001`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds
 - `assets/sfx/footstep_wood_002.ogg` (id `sfx_footstep_wood_002`) — Kenney; modified: yes; used in: audio.rs planned wiring; source: https://kenney.nl/assets/impact-sounds

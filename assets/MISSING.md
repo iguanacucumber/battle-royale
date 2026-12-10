@@ -49,11 +49,14 @@ auditioning, or a genuinely different asset stay below.
   `assets/sfx/`: footsteps carpet/concrete/grass/snow/wood (x5 each)
   and impact sets Bell/Generic/Glass/Metal/Mining/Plank/Plate/Punch/
   Soft/Tin/Wood. Grass and wood footsteps are satisfied (walk and
-  sprint derived in code from the same set); stone/metal/dirt
-  footsteps, stone/dirt/grass surface impacts, land, jump/slide/
-  mantle, grapple, weapon fire and whiz-by remain gaps below —
-  concrete footsteps and soft impacts are only nearest/generic
-  candidates, **not** relabelled as stone/dirt.
+  sprint derived in code from the same set); stone/dirt/grass
+  surface impacts, land, jump/slide/mantle, grapple and weapon fire
+  remain gaps below — concrete footsteps and soft impacts are only
+  nearest/generic candidates, **not** relabelled as stone/dirt.
+  Round 3 downloaded genuine labelled stone (Fantozzi CC0) and metal
+  (Thimras CC0) footstep sets plus gravel/sand loose-ground candidates
+  for dirt (no dedicated dirt set found); rows below stay until wired
+  and auditioned.
 - **UI**: Kenney Interface Sounds (41 of 100 converted) at
   `assets/sfx/`: click (x5, UI click satisfied), tick/select/
   confirmation/error/back/open/close/drop/switch/toggle/bong/glass/
@@ -63,6 +66,9 @@ auditioning, or a genuinely different asset stay below.
   committed (stereo) as victory/defeat stinger *candidates*. The
   source jingles are numbered with no win/lose semantics, they are
   not loops (no menu music), and no ambience loops were in any pack.
+  Round 3 downloaded author-looped wind/crickets/cyber-city ambience
+  and a menu-music loop (see Round 3 in `docs/ASSETS_DOWNLOADED.md`);
+  small-room/large-hall loops remain missing.
 
 ## Code placeholder (not an asset)
 
@@ -84,6 +90,10 @@ code along coordinate regions (no new art; record `modified: yes`).
 Max 32 colors per skin, shared palette material/atlas, no per-skin material.
 Kenney Blocky Characters base rigs are downloaded (see `docs/ASSETS_DOWNLOADED.md`); skin-specific archetype looks below
 are still missing and are not claimed satisfied by the generic rig.
+Round 3 also downloaded Quaternius ninja/robot/soldier GLBs (CC0 via
+Poly Pizza) as low-poly **skinned** candidates for ninja/mecha_pilot/
+space_marine — not voxel rigid-part models, so the rows below stay
+open. No verified CC0 magical_girl or cyber_samurai model was found.
 
 | Placeholder name | Needed for (data/skins.ron id) | Spec (format/license) | Search queries |
 |---|---|---|---|
@@ -97,6 +107,9 @@ are still missing and are not claimed satisfied by the generic rig.
 ## Weapon viewmodels (first-person, own pass/FOV/depth)
 
 Weapon ids are exact from `data/weapons.ron`; placeholder names are MISSING-only until client code wires them.
+Round 3 downloaded Kenney Blaster Kit GLBs (CC0) as provisional
+low-poly viewmodel candidates (blaster-f/o/e/b/h for rifle/shotgun/
+sniper/smg/grapple) — not voxel models, visual check pending, rows stay.
 
 | Placeholder name | Needed for (weapon id) | Spec (format/license) | Search queries |
 |---|---|---|---|
@@ -118,12 +131,12 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 
 | Placeholder name | Event | Spec (format/license) | Search queries |
 |---|---|---|---|
-| `PLACEHOLDER_sfx_footstep_stone_walk` | Footstep walk on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 stone footstep`, `Kenney CC0 stone footstep sound pack`, `site:pixabay.com sound effects stone footstep` |
-| `PLACEHOLDER_sfx_footstep_stone_sprint` | Footstep sprint on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 stone run footstep sprint`, `Kenney CC0 stone run footstep sprint sound pack`, `site:pixabay.com sound effects stone run footstep sprint` |
-| `PLACEHOLDER_sfx_footstep_metal_walk` | Footstep walk on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 metal footstep`, `Kenney CC0 metal footstep sound pack`, `site:pixabay.com sound effects metal footstep` |
-| `PLACEHOLDER_sfx_footstep_metal_sprint` | Footstep sprint on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 metal run footstep sprint`, `Kenney CC0 metal run footstep sprint sound pack`, `site:pixabay.com sound effects metal run footstep sprint` |
-| `PLACEHOLDER_sfx_footstep_dirt_walk` | Footstep walk on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt footstep`, `Kenney CC0 dirt footstep sound pack`, `site:pixabay.com sound effects dirt footstep` |
-| `PLACEHOLDER_sfx_footstep_dirt_sprint` | Footstep sprint on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt run footstep sprint`, `Kenney CC0 dirt run footstep sprint sound pack`, `site:pixabay.com sound effects dirt run footstep sprint` |
+| `PLACEHOLDER_sfx_footstep_stone_walk` | Footstep walk on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 stone footstep`, `Kenney CC0 stone footstep sound pack`, `site:pixabay.com sound effects stone footstep` **Round 3:** Fantozzi stone CC0 downloaded (`footstep_stone_000`–`005.ogg`), audition+wiring pending |
+| `PLACEHOLDER_sfx_footstep_stone_sprint` | Footstep sprint on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 stone run footstep sprint`, `Kenney CC0 stone run footstep sprint sound pack`, `site:pixabay.com sound effects stone run footstep sprint` **Round 3:** sprint derived in code from the stone walk set above (round-1 precedent) |
+| `PLACEHOLDER_sfx_footstep_metal_walk` | Footstep walk on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 metal footstep`, `Kenney CC0 metal footstep sound pack`, `site:pixabay.com sound effects metal footstep` **Round 3:** Thimras metal-on-concrete CC0 downloaded (`footstep_metal_000`–`005.ogg`), audition+wiring pending |
+| `PLACEHOLDER_sfx_footstep_metal_sprint` | Footstep sprint on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 metal run footstep sprint`, `Kenney CC0 metal run footstep sprint sound pack`, `site:pixabay.com sound effects metal run footstep sprint` **Round 3:** sprint derived in code from the metal walk set above |
+| `PLACEHOLDER_sfx_footstep_dirt_walk` | Footstep walk on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt footstep`, `Kenney CC0 dirt footstep sound pack`, `site:pixabay.com sound effects dirt footstep` **Round 3:** no dedicated dirt set found; gravel CC-BY 3.0 (`footstep_gravel_000`–`004`, stricter terms) + sand CC0 (`footstep_sand_000`–`005`) candidates downloaded, audition pending — keep source labelling if wired |
+| `PLACEHOLDER_sfx_footstep_dirt_sprint` | Footstep sprint on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt run footstep sprint`, `Kenney CC0 dirt run footstep sprint sound pack`, `site:pixabay.com sound effects dirt run footstep sprint` **Round 3:** sprint derived in code from whichever dirt candidate (gravel/sand) is chosen |
 | `PLACEHOLDER_sfx_land_soft` | Land soft (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 soft landing thud`, `Kenney CC0 soft landing thud sound pack`, `site:pixabay.com sound effects soft landing thud` |
 | `PLACEHOLDER_sfx_land_hard` | Land hard (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 hard landing impact`, `Kenney CC0 hard landing impact sound pack`, `site:pixabay.com sound effects hard landing impact` |
 | `PLACEHOLDER_sfx_jump` | Jump (takeoff) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 jump whoosh takeoff`, `Kenney CC0 jump whoosh takeoff sound pack`, `site:pixabay.com sound effects jump whoosh takeoff` |
@@ -162,7 +175,7 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 | `PLACEHOLDER_sfx_impact_stone` | Bullet surface impact on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact stone`, `Kenney CC0 bullet impact stone sound pack`, `site:pixabay.com sound effects bullet impact stone` |
 | `PLACEHOLDER_sfx_impact_dirt` | Bullet surface impact on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact dirt`, `Kenney CC0 bullet impact dirt sound pack`, `site:pixabay.com sound effects bullet impact dirt` |
 | `PLACEHOLDER_sfx_impact_grass` | Bullet surface impact on grass (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact grass`, `Kenney CC0 bullet impact grass sound pack`, `site:pixabay.com sound effects bullet impact grass` |
-| `PLACEHOLDER_sfx_bullet_whizby` | Bullet whiz-by (near miss) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 bullet whizby near miss`, `Kenney CC0 bullet whizby near miss sound pack`, `site:pixabay.com sound effects bullet whizby near miss` |
+| `PLACEHOLDER_sfx_bullet_whizby` | Bullet whiz-by (near miss) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 bullet whizby near miss`, `Kenney CC0 bullet whizby near miss sound pack`, `site:pixabay.com sound effects bullet whizby near miss` **Round 3:** 6 labelled flybys downloaded (`bullet_whizby_*`, Freesound CC0×2 + CC-BY×4, HQ previews), audition+wiring pending |
 
 ### Combat feedback
 
@@ -215,16 +228,16 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 
 | Placeholder name | Event | Spec (format/license) | Search queries |
 |---|---|---|---|
-| `PLACEHOLDER_sfx_ambience_outdoor_wind_loop` | Outdoor wind ambience loop | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 outdoor wind ambience loop`, `Kenney CC0 outdoor wind ambience loop sound pack`, `site:pixabay.com sound effects outdoor wind ambience loop` |
-| `PLACEHOLDER_sfx_ambience_distant_outdoor_loop` | Distant outdoor ambience loop (per exterior area) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 distant outdoor ambience`, `Kenney CC0 distant outdoor ambience sound pack`, `site:pixabay.com sound effects distant outdoor ambience` |
-| `PLACEHOLDER_sfx_ambience_small_room_loop` | Small-room interior ambience loop (reverb zone: small room) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 small room interior ambience`, `Kenney CC0 small room interior ambience sound pack`, `site:pixabay.com sound effects small room interior ambience` |
-| `PLACEHOLDER_sfx_ambience_large_hall_loop` | Large-hall ambience loop (reverb zone: large hall) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 large hall ambience reverb`, `Kenney CC0 large hall ambience reverb sound pack`, `site:pixabay.com sound effects large hall ambience reverb` |
+| `PLACEHOLDER_sfx_ambience_outdoor_wind_loop` | Outdoor wind ambience loop | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 outdoor wind ambience loop`, `Kenney CC0 outdoor wind ambience loop sound pack`, `site:pixabay.com sound effects outdoor wind ambience loop` **Round 3:** InspectorJ/AntumDeluge author-looped wind CC-BY 3.0 downloaded (`ambience_wind_loop.ogg`, 48.9 s), seam audition pending |
+| `PLACEHOLDER_sfx_ambience_distant_outdoor_loop` | Distant outdoor ambience loop (per exterior area) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 distant outdoor ambience`, `Kenney CC0 distant outdoor ambience sound pack`, `site:pixabay.com sound effects distant outdoor ambience` **Round 3:** crickets CC0 (`ambience_crickets_loop.ogg`) + cyber-city CC0 (`ambience_cyber_city_loop.ogg`) downloaded, seam audition pending |
+| `PLACEHOLDER_sfx_ambience_small_room_loop` | Small-room interior ambience loop (reverb zone: small room) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 small room interior ambience`, `Kenney CC0 small room interior ambience sound pack`, `site:pixabay.com sound effects small room interior ambience` **Round 3:** still missing — inspected candidates were music pieces without loop claims (see ASSETS_DOWNLOADED Round 3) |
+| `PLACEHOLDER_sfx_ambience_large_hall_loop` | Large-hall ambience loop (reverb zone: large hall) | Seamless loop, 48 kHz -> OGG streamed; CC0 pref. | `site:freesound.org CC0 large hall ambience reverb`, `Kenney CC0 large hall ambience reverb sound pack`, `site:pixabay.com sound effects large hall ambience reverb` **Round 3:** still missing — same as small-room row above |
 
 ### Music
 
 | Placeholder name | Event | Spec (format/license) | Search queries |
 |---|---|---|---|
-| `PLACEHOLDER_sfx_music_menu_loop` | Menu music loop (no music during matches by default) | OGG 48 kHz stereo, streamed from disk; CC0 pref. | `site:freesound.org CC0 menu music loop game`, `Kenney CC0 menu music loop game sound pack`, `site:pixabay.com sound effects menu music loop game` |
+| `PLACEHOLDER_sfx_music_menu_loop` | Menu music loop (no music during matches by default) | OGG 48 kHz stereo, streamed from disk; CC0 pref. | `site:freesound.org CC0 menu music loop game`, `Kenney CC0 menu music loop game sound pack`, `site:pixabay.com sound effects menu music loop game` **Round 3:** HorrorPen CC-BY 3.0 author-stated loop downloaded (`music_menu_loop.ogg`, 35.6 s), seam audition pending |
 | `PLACEHOLDER_sfx_music_win_stinger` | Win stinger (music bus; may reuse match victory file if licensed) | OGG 48 kHz stereo, streamed from disk; CC0 pref. | `site:freesound.org CC0 win stinger jingle`, `Kenney CC0 win stinger jingle sound pack`, `site:pixabay.com sound effects win stinger jingle` |
 | `PLACEHOLDER_sfx_music_lose_stinger` | Lose stinger (music bus; may reuse match defeat file if licensed) | OGG 48 kHz stereo, streamed from disk; CC0 pref. | `site:freesound.org CC0 lose stinger jingle`, `Kenney CC0 lose stinger jingle sound pack`, `site:pixabay.com sound effects lose stinger jingle` |
 
