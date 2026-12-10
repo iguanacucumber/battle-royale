@@ -1,4 +1,4 @@
-//! Tools binary: `vox`, `replay`, `credits`, `bots` subcommands.
+//! Tools binary: `vox`, `mapcheck`, `replay`, `credits`, `bots` subcommands.
 //! See docs/TOOLS.md. Errors are reported on stderr with a nonzero exit
 //! code; nothing here panics on bad input.
 
@@ -6,11 +6,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use tools::mapcheck;
 use tools::{builtin_replay_scenario, parse_vox_file, replay_digest, vox_stats};
 
 const HELP: &str = "\
 battle-royale tools
-  vox <file.vox>       import a MagicaVoxel .vox model and print stats
+  vox <file.vox> [out.dump] import a MagicaVoxel .vox model, print stats (+ optional dump for mapcheck)
+  mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
   replay --selftest    run the built-in replay scenario, print its digest
   credits [MANIFEST]   print credits grouped by license (default assets/MANIFEST.csv)
   bots                 headless server+bots harness (server crate, see crates/server)
@@ -27,7 +29,12 @@ fn main() -> ExitCode {
             println!("bots: see crates/server --bots (in-process harness, server crate)");
             ExitCode::SUCCESS
         }
-        Some("vox") => cmd_vox(args.get(2).map(|s| s.as_str())),
+        Some("vox") => cmd_vox(
+            args.get(2).map(|s| s.as_str()),
+            args.get(3).map(|s| s.as_str()),
+            args.get(4).is_some(),
+        ),
+        Some("mapcheck") => cmd_mapcheck(&args[2..]),
         Some("replay") => cmd_replay(&args[2..]),
         Some("credits") => cmd_credits(args.get(2)),
         Some(other) => {
@@ -37,9 +44,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn cmd_vox(path: Option<&str>) -> ExitCode {
-    let Some(path) = path else {
-        eprintln!("usage: tools vox <file.vox>");
+fn cmd_mapcheck(args: &[String]) -> ExitCode {
+    // run_cli returns 0 (pass), 1 (validation errors) or 2 (usage/IO/format).
+    ExitCode::from(mapcheck::run_cli(args) as u8)
+}
+
+fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
+    let Some(path) = path.filter(|_| !extra) else {
+        eprintln!("usage: tools vox <file.vox> [out.dump]");
         return ExitCode::from(2);
     };
     match parse_vox_file(Path::new(path)) {
@@ -65,6 +77,18 @@ fn cmd_vox(path: Option<&str>) -> ExitCode {
                 .collect();
             if !used.is_empty() {
                 println!("palette counts (index:count): {}", used.join(" "));
+            }
+            if let Some(out) = out {
+                match mapcheck::write_dump(&import.grid, Path::new(out)) {
+                    Ok(len) => {
+                        println!("wrote dump: {out} ({len} bytes)");
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("vox: cannot write dump {out}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             ExitCode::SUCCESS
         }

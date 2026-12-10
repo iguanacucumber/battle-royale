@@ -1,0 +1,131 @@
+# Map validation & pipeline gaps (milestone 0B)
+
+Scope: what this PR adds on top of current `main`, and the map-pipeline
+gaps that remain. Other tools subcommands (fake lag, `replay`, `credits`,
+asset scripts) are documented in `docs/TOOLS.md` and are not duplicated
+here. Performance claims live in `docs/PERF.md`; nothing here claims the
+0B 400 m / 60 FPS / <1500-draw-call test has been measured.
+
+## What already exists on main (not changed here, except where noted)
+
+| Piece | Where | Notes |
+|---|---|---|
+| `VoxelGrid` + `WorldQuery` | `crates/shared/src/{voxel,world}.rs` | Palette-indexed grid (`0` = empty), parallel `no_grapple`, row-major `x + y*dims.x + z*dims.x*dims.y`; `VOXEL_SIZE = 0.25 m`, `CHUNK_SIZE = 32` (32³ chunk = 8 m cube, 32,768 cells) |
+| Unified test map | `shared::build_test_map(TEST_MAP_SEED)` (seed 1337) | 256×40×256 voxels (64×10×64 m), fixed features + seeded cover scatter; server sim, client meshing and prediction all build this identical grid (c33be63) |
+| Test-map spawns | server `spawn_position_for` golden-angle spiral; client `LOCAL_SPAWN` | Index 0 == (32, 1, 32) m on the spawn plateau for both sides |
+| `.vox` import | `tools::parse_vox` / `parse_vox_file` (lib.rs, e819d82) | First SIZE/XYZI model; typed `VoxError`, never panics. Axis mapping: `grid.x = vox.x`, `grid.y = vox.z`, `grid.z = (size_y − 1) − vox.y` (flip keeps the model unmirrored in a right-handed y-up frame); dims `(size_x, size_z, size_y)`. Palette: RGBA file entry `i` → `palette_rgba[i+1]`, entry 255 padding dropped, index 0 unused |
+| Mesher | client `render.rs` | Greedy per-chunk meshing with baked AO exists upstream |
+| Downloaded assets | `assets/MANIFEST.csv`, `docs/ASSETS_DOWNLOADED.md` (a7916d6) | CC0 voxel kit et al. are downloaded with a manifest; workflow in `docs/TOOLS.md` |
+
+An absorbed Agent-5 `.vox` importer (branch `feat/map-vox-import`,
+commit `03755b1`) was **dropped as a duplicate** of the upstream importer
+above — its naive `grid.z = vox.y` mapping and verbatim palette are both
+superseded by upstream's flipped mapping and `+1` palette rule. The one
+concrete gap it pointed at is real, though: upstream `vox` prints stats
+only and writes nothing `mapcheck` can read. This PR fills exactly that
+gap (below) using upstream's import, not Agent 5's code.
+
+## What this PR adds
+
+- **Validator** (`crates/tools/src/mapcheck.rs`, `pub mod mapcheck` in the
+  tools lib): pure `validate_map(&VoxelGrid, spawns, &MapValidationConfig)
+  -> Vec<MapIssue>`. Upstream had no map validation at all.
+- **Dump writer** (`mapcheck::dump_bytes` / `write_dump`) + `vox
+  <file.vox> [out.dump]` optional output, so `.vox -> dump -> mapcheck`
+  works end-to-end through the CLIs.
+- **`mapcheck` CLI** over that dump format.
+- Tests: validator unit tests in `mapcheck.rs` (synthetic arenas per rule,
+  plus the real `build_test_map`), standalone invariants in
+  `crates/shared/tests/map_validation.rs` (shared cannot import tools).
+
+### Validation rules
+
+Defaults: `spawn_headroom_voxels = 8`, `max_no_grapple_ratio = 0.5`,
+`check_border = true`. A spawn `Vec3` is a **feet position** in metres
+(matching `PlayerState::pos`); its cell is `VoxelGrid::world_to_voxel`.
+
+| Kind | Severity | Rule |
+|---|---|---|
+| `EmptyMap` | Error | Non-positive dims, inconsistent storage lengths, or zero solids (returned alone) |
+| `SpawnOutOfBounds` | Error | Feet cell outside `[0, dims)` |
+| `SpawnInsideSolid` | Error | Feet cell is solid (ground/headroom skipped for that spawn) |
+| `SpawnNoGround` | Error | No in-grid solid within 4 voxels (1 m) below the feet cell; the implicit `y < 0` world floor does not count, so maps validate standalone |
+| `SpawnLowHeadroom` | Error | Solid within the first 8 voxels (2 m; capsule is 1.8 m) from the feet cell upward; cells above the grid top are open sky |
+| `BorderOpen` | Error | Every perimeter column solid for all `y in [0, min(8, dims.y))` — continuous 2 m wall stack from `y=0`; one summarised issue |
+| `ExcessNoGrapple` | Warning | No-grapple solids / all solids > 0.5 (global ratio only; no within-25 m anchor-density metric yet) |
+| `UnreachableVoid` | Warning | Non-solid cells reached by neither the 6-neighbourhood BFS from the first spawn nor a BFS from boundary cells (fully enclosed air); one summarised issue. Skipped with a warning above 64M cells |
+| `FloatingVoxel` | Warning | Columns whose lowest solid is above `y=0`; one summarised issue (heuristic — intended floating platforms false-positive) |
+
+Complexity `O(N)` scans/floods over `N` cells, `O(S)` spawn checks.
+Reachability is voxel-air connectivity, **not** capsule pathing: a
+1-voxel gap floods as connected even if the 0.4 m-radius capsule cannot
+pass, and mantle/jump limits are not modelled. The validator does not
+generate spawns or judge their spread (server spiral / BR random spread
+is the caller's job); it checks each supplied spawn.
+
+### The upstream test map under these rules
+
+`build_test_map` deliberately fails **only** `BorderOpen`: its perimeter
+is a 3-voxel lip (`y=4..6`) on the `y=0..3` floor, so `y=7` is open on
+every perimeter column. That is correct for a match map (the lip is
+jumpable; containment there comes from the zone and the implicit floor),
+and a unit test pins it: default config → exactly `[BorderOpen]`;
+`check_border: false` → clean, including spawn #0 ground/headroom. Dev
+maps should either accept that one error or disable the border check
+consciously; battle-royale maps must close the border.
+
+## CLI
+
+```
+cargo run -p tools -- vox <file.vox> [out.dump]        # stats; dump optional
+cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
+```
+
+- `mapcheck` exit codes: `0` no errors (warnings allowed), `1` any
+  error, `2` usage/IO/format. Issues are grouped `== Errors ==` /
+  `== Warnings ==`. Without a spawnfile it validates structure only
+  (border/no-grapple/floating) and says so; spawn checks and
+  reachability are skipped.
+- Dump format (tools-internal interim, written by `vox`, read by
+  `mapcheck`): LE i32 `dims.x/y/z`, then `N` voxel bytes row-major
+  (`0` = empty), then `N` no-grapple bytes (`0/1`); total `12 + 2N`
+  bytes, exact length enforced. The palette is **not** stored (grid ids
+  only; keep `VoxImport::palette_rgba` alongside), and `.vox` imports
+  start all-grappleable because `.vox` has no no-grapple tags.
+- Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
+  text, one `x y z` feet position (finite floats) per non-blank,
+  non-`#` line. In-process callers should prefer passing the server's
+  spawn list directly to `validate_map`.
+
+## Remaining gaps (milestone 0B)
+
+1. **No BRMP yet** (no BRMP/mapgen anywhere upstream): the dump above is
+   an interim tools-only interchange. When BRMP lands, swap the
+   reader/writer behind `parse_dump_bytes`/`dump_bytes`; `validate_map`
+   itself is format-agnostic.
+2. **No battle-royale mapgen**: `build_test_map` is a deterministic dev
+   arena (fixed features + seeded scatter), not a 400 m match map
+   assembled from the downloaded kit. Whatever generates/loads the real
+   map must pass `validate_map` (all 20 spawns, closed border) before
+   meshing; the mesher already exists upstream.
+3. **Grapple coverage is a global ratio** — a real check would measure
+   anchorable surface within the 25 m grapple range of actual spawns.
+4. **Border rule vs. test-map-style maps**: retune `BORDER_WALL_VOXELS`
+   or disable per-map if a future map intentionally relies on zone-only
+   containment.
+5. **0B acceptance** (400×400 m, 60 FPS Low on target iGPU, <1500 draw
+   calls, no LOD cracks/light leaks) still needs a real map + target
+   hardware measurement (`docs/PERF.md`); this PR only supplies the
+   playability gate that runs before it.
+
+## Integrator checklist
+
+1. Wire `validate_map` into map loading (in-process, with the real spawn
+   list) so invalid maps fail before meshing; keep the CLI dump path as a
+   CI/debug aid.
+2. Decide the spawnfile format (or drop the CLI argument and require
+   in-process spawns).
+3. Replace the interim dump with BRMP when it lands; keep exact-length
+   validation so format drift fails loudly.
+4. Decide whether `build_test_map` should grow a validator-closed border
+   or stay a dev arena with the border check off.
