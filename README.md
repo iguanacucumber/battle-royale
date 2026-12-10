@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 152 tests across the workspace
+cargo test                       # 161 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
