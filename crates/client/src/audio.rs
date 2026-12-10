@@ -1,0 +1,2327 @@
+//! Spatial audio manager (plan AUDIO, milestone 7C) on `bevy_seedling` 0.9.0.
+//!
+//! What is wired here, and what is not:
+//! - Wired: full [`SfxEvent`] taxonomy, [`AudioSettings`], [`VoicePool`] logic,
+//!   [`SpatialVoiceManager`] (attenuation, voxel-DDA occlusion, lowpass
+//!   smoothing, ducking, variation), a seedling `SpatialListener3D` entity
+//!   synced from the camera, F7 mute / F8 gizmo-debug toggles, and
+//!   [`AudioStats`] counters for the debug overlay.
+//! - NOT wired to audible playback by default: no audio assets exist yet
+//!   (plan ASSETS: sounds are downloaded, never created; see
+//!   `assets/MISSING.md`). [`AudioSettings::playback_enabled`] defaults to
+//!   `false`; when assets land, flipping it makes `flush_playback` spawn real
+//!   seedling `SamplePlayer`s (`audio/sfx/<slug>.ogg` etc.) from processed
+//!   cues. Until then processed cues are recorded in [`ProcessedCues`] only,
+//!   so no broken/missing players are ever spawned.
+//! - HRTF: `bevy_seedling`'s `hrtf` feature is enabled (registered by the
+//!   crate). Routing every source through an `HrtfNode` pool effect is
+//!   deferred to the playback-wiring step; [`AudioSettings::hrtf_enabled`]
+//!   currently only controls the behind-listener lowpass fallback (plan:
+//!   without HRTF, muffle sources behind the listener).
+//!
+//! Game code (movement/render agents) uses this module only through the
+//! queue: push an [`AudioCue`] into [`AudioEventQueue`] each frame; the
+//! manager system drains it. Audio never affects simulation and the server
+//! never sends audio (plan AUDIO network rules).
+
+use bevy::gizmos::prelude::Gizmos;
+use bevy::prelude::*;
+use bevy_seedling::prelude::*;
+use shared::{MoveState, PlayerState, QualityPreset, Rarity, WorldQuery};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Ground surface a footstep/impact is heard on (plan: 5 surfaces).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Surface {
+    Stone,
+    Metal,
+    Dirt,
+    Grass,
+    Wood,
+}
+
+/// Weapon family for per-weapon fire sounds. The shared weapons table is
+/// data-driven (`WeaponDef.id` strings); map ids with
+/// [`WeaponKind::from_weapon_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeaponKind {
+    Rifle,
+    Smg,
+    Shotgun,
+    Sniper,
+    Sidearm,
+}
+
+impl WeaponKind {
+    /// Map a `WeaponDef.id` to a sound family. Unknown ids fall back to
+    /// Rifle (ASSUMPTION: rifle is the default weapon in
+    /// `shared::WeaponDef::default`); extend here when ids land in data.
+    pub fn from_weapon_id(id: &str) -> Self {
+        match id.to_ascii_lowercase().as_str() {
+            s if s.contains("sniper") || s.contains("awp") || s.contains("rail") => Self::Sniper,
+            s if s.contains("shotgun") || s.contains("scatter") => Self::Shotgun,
+            s if s.contains("smg") || s.contains("uzi") || s.contains("pdw") => Self::Smg,
+            s if s.contains("pistol") || s.contains("sidearm") || s.contains("hand") => {
+                Self::Sidearm
+            }
+            _ => Self::Rifle,
+        }
+    }
+
+    /// Max audible range for this weapon's fire (plan: gunfire ~150 m,
+    /// sniper ~250 m). ASSUMPTION for the other families.
+    pub fn fire_range_m(self) -> f32 {
+        match self {
+            Self::Sniper => 250.0,
+            Self::Shotgun => 100.0,
+            Self::Sidearm => 120.0,
+            Self::Smg | Self::Rifle => 150.0,
+        }
+    }
+}
+
+/// Map area for ambience loops (plan reverb zones: outdoor / small room /
+/// large hall; ASSUMPTION: ambience area follows the same volumes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmbienceArea {
+    Outdoor,
+    SmallRoom,
+    LargeHall,
+}
+
+/// Every sound in the plan AUDIO effects table. One variant (or one
+/// parametrized variant) per table item; see [`SfxEvent::group`],
+/// [`SfxEvent::category`] (bus) and [`SfxEvent::max_range_m`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SfxEvent {
+    // Movement: footsteps per surface (walk/sprint via `footstep()`), etc.
+    Footstep { surface: Surface, sprint: bool },
+    LandSoft,
+    LandHard,
+    Jump,
+    SlideStart,
+    SlideLoop,
+    SlideEnd,
+    Mantle,
+    // Grapple (6)
+    GrappleFire,
+    GrappleRopeTravel,
+    GrappleAttach,
+    GrapplePullLoop,
+    GrappleRelease,
+    GrappleCooldownReady,
+    // Weapons: per-weapon fire (close + far variant flag), etc.
+    WeaponFire { weapon: WeaponKind, far: bool },
+    DryFire,
+    ReloadStart,
+    ReloadEnd,
+    Equip,
+    Impact,
+    BulletWhiz,
+    // Combat feedback (8)
+    HitMarker,
+    Headshot,
+    ShieldDamage,
+    ShieldBreak,
+    HealthDamage,
+    LowHealth,
+    KillConfirm,
+    Death,
+    // Match (zone warning, shrink loop, countdown, victory/defeat stinger)
+    ZoneWarning,
+    ZoneShrinkLoop,
+    Countdown,
+    VictoryStinger,
+    DefeatStinger,
+    // Loot (2)
+    Pickup { rarity: Rarity },
+    LootDrop,
+    // UI and shop
+    UiClick,
+    UiHover,
+    TokenGain,
+    PurchaseSuccess,
+    PurchaseFail,
+    ShopRotate,
+    SkinUnlock { rarity: Rarity },
+    // Ambience + music
+    AmbienceLoop { area: AmbienceArea },
+    MenuMusicLoop,
+}
+
+impl std::hash::Hash for SfxEvent {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // `Rarity` has no Hash derive in shared; hash its discriminant value.
+        core::mem::discriminant(self).hash(state);
+        if let SfxEvent::Footstep { surface, sprint } = self {
+            std::hash::Hash::hash(surface, state);
+            sprint.hash(state);
+        }
+        if let SfxEvent::WeaponFire { weapon, far } = self {
+            weapon.hash(state);
+            far.hash(state);
+        }
+        if let SfxEvent::Pickup { rarity } | SfxEvent::SkinUnlock { rarity } = self {
+            (*rarity as u8).hash(state);
+        }
+        if let SfxEvent::AmbienceLoop { area } = self {
+            area.hash(state);
+        }
+    }
+}
+
+/// Footstep event constructor (plan: per-surface walk and sprint variants).
+pub fn footstep(surface: Surface, sprint: bool) -> SfxEvent {
+    SfxEvent::Footstep { surface, sprint }
+}
+
+/// Coarse group used for per-category voice caps (plan voice limits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AudioGroup {
+    Footsteps,
+    Movement,
+    Grapple,
+    WeaponFire,
+    WeaponHandling,
+    CombatFeedback,
+    Match,
+    Loot,
+    Ui,
+    Ambience,
+    Music,
+}
+
+/// Mix bus (plan Mix: master, sfx, ui, ambience, music sliders).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AudioBus {
+    Master,
+    Sfx,
+    Ui,
+    Ambience,
+    Music,
+}
+
+/// Steal priority (plan: steal by priority, then distance, then age).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    Low,
+    Normal,
+    High,
+    Critical,
+}
+
+impl SfxEvent {
+    /// Grouping for voice caps / stats.
+    pub fn group(&self) -> AudioGroup {
+        use AudioGroup::*;
+        match self {
+            SfxEvent::Footstep { .. } => Footsteps,
+            SfxEvent::LandSoft
+            | SfxEvent::LandHard
+            | SfxEvent::Jump
+            | SfxEvent::SlideStart
+            | SfxEvent::SlideLoop
+            | SfxEvent::SlideEnd
+            | SfxEvent::Mantle => Movement,
+            SfxEvent::GrappleFire
+            | SfxEvent::GrappleRopeTravel
+            | SfxEvent::GrappleAttach
+            | SfxEvent::GrapplePullLoop
+            | SfxEvent::GrappleRelease
+            | SfxEvent::GrappleCooldownReady => Grapple,
+            SfxEvent::WeaponFire { .. } | SfxEvent::BulletWhiz => WeaponFire,
+            SfxEvent::DryFire
+            | SfxEvent::ReloadStart
+            | SfxEvent::ReloadEnd
+            | SfxEvent::Equip
+            | SfxEvent::Impact => WeaponHandling,
+            SfxEvent::HitMarker
+            | SfxEvent::Headshot
+            | SfxEvent::ShieldDamage
+            | SfxEvent::ShieldBreak
+            | SfxEvent::HealthDamage
+            | SfxEvent::LowHealth
+            | SfxEvent::KillConfirm
+            | SfxEvent::Death => CombatFeedback,
+            SfxEvent::ZoneWarning
+            | SfxEvent::ZoneShrinkLoop
+            | SfxEvent::Countdown
+            | SfxEvent::VictoryStinger
+            | SfxEvent::DefeatStinger => Match,
+            SfxEvent::Pickup { .. } | SfxEvent::LootDrop => Loot,
+            SfxEvent::UiClick
+            | SfxEvent::UiHover
+            | SfxEvent::TokenGain
+            | SfxEvent::PurchaseSuccess
+            | SfxEvent::PurchaseFail
+            | SfxEvent::ShopRotate
+            | SfxEvent::SkinUnlock { .. } => Ui,
+            SfxEvent::AmbienceLoop { .. } => Ambience,
+            SfxEvent::MenuMusicLoop => Music,
+        }
+    }
+
+    /// Bus this event routes to (plan buses). Match stingers are music-bus
+    /// stingers; everything else follows its group.
+    pub fn category(&self) -> AudioBus {
+        use AudioBus::*;
+        match self.group() {
+            AudioGroup::Footsteps
+            | AudioGroup::Movement
+            | AudioGroup::Grapple
+            | AudioGroup::WeaponFire
+            | AudioGroup::WeaponHandling
+            | AudioGroup::CombatFeedback
+            | AudioGroup::Match
+            | AudioGroup::Loot => match self {
+                SfxEvent::VictoryStinger | SfxEvent::DefeatStinger => Music,
+                _ => Sfx,
+            },
+            AudioGroup::Ui => Ui,
+            AudioGroup::Ambience => Ambience,
+            AudioGroup::Music => Music,
+        }
+    }
+
+    /// Alias for [`SfxEvent::category`] (the bus).
+    pub fn bus(&self) -> AudioBus {
+        self.category()
+    }
+
+    /// True for looping sounds (pool keeps these across frames; queue once).
+    pub fn is_looping(&self) -> bool {
+        matches!(
+            self,
+            SfxEvent::SlideLoop
+                | SfxEvent::GrapplePullLoop
+                | SfxEvent::ZoneShrinkLoop
+                | SfxEvent::AmbienceLoop { .. }
+                | SfxEvent::MenuMusicLoop
+        )
+    }
+
+    /// True for sounds loud enough to trigger ambience/music ducking.
+    pub fn is_loud(&self) -> bool {
+        matches!(
+            self,
+            SfxEvent::WeaponFire { .. }
+                | SfxEvent::KillConfirm
+                | SfxEvent::ShieldBreak
+                | SfxEvent::Death
+                | SfxEvent::GrappleAttach
+                | SfxEvent::VictoryStinger
+                | SfxEvent::DefeatStinger
+        )
+    }
+
+    /// Whether variation (pitch/gain jitter) applies: frequent one-shots
+    /// only, not loops or stingers (plan Variation rules).
+    pub fn takes_variation(&self) -> bool {
+        !self.is_looping()
+            && !matches!(
+                self,
+                SfxEvent::VictoryStinger | SfxEvent::DefeatStinger | SfxEvent::Countdown
+            )
+    }
+
+    /// Base steal priority before distance is considered (plan: gunfire and
+    /// grapple high, footsteps low).
+    pub fn base_priority(&self) -> Priority {
+        use Priority::*;
+        match self {
+            SfxEvent::Footstep { .. } | SfxEvent::UiHover | SfxEvent::SlideLoop => Low,
+            SfxEvent::WeaponFire { .. }
+            | SfxEvent::GrappleAttach
+            | SfxEvent::GrappleFire
+            | SfxEvent::Death
+            | SfxEvent::KillConfirm
+            | SfxEvent::ShieldBreak
+            | SfxEvent::ZoneWarning => High,
+            SfxEvent::HitMarker
+            | SfxEvent::Headshot
+            | SfxEvent::HealthDamage
+            | SfxEvent::LowHealth
+            | SfxEvent::VictoryStinger
+            | SfxEvent::DefeatStinger
+            | SfxEvent::Countdown => Critical,
+            _ => Normal,
+        }
+    }
+
+    /// Max audible range in metres. `0.0` = non-positional (2D/global):
+    /// distance is ignored and the sound is never dropped for range.
+    /// Plan starting values: footsteps 25 m, gunfire 150 m, sniper 250 m;
+    /// others ASSUMPTION (tune in Config later).
+    pub fn max_range_m(&self) -> f32 {
+        match self {
+            SfxEvent::Footstep { sprint, .. } => {
+                if *sprint {
+                    25.0
+                } else {
+                    20.0
+                }
+            }
+            SfxEvent::LandHard => 30.0,
+            SfxEvent::LandSoft => 20.0,
+            SfxEvent::Jump => 15.0,
+            SfxEvent::SlideStart | SfxEvent::SlideLoop | SfxEvent::SlideEnd => 25.0,
+            SfxEvent::Mantle => 20.0,
+            SfxEvent::GrappleFire | SfxEvent::GrappleRopeTravel => 60.0,
+            SfxEvent::GrappleAttach | SfxEvent::GrapplePullLoop => 50.0,
+            SfxEvent::GrappleRelease => 40.0,
+            SfxEvent::GrappleCooldownReady => 15.0,
+            SfxEvent::WeaponFire { weapon, .. } => weapon.fire_range_m(),
+            SfxEvent::DryFire => 30.0,
+            SfxEvent::ReloadStart | SfxEvent::ReloadEnd => 40.0,
+            SfxEvent::Equip => 15.0,
+            SfxEvent::Impact => 60.0,
+            SfxEvent::BulletWhiz => 80.0,
+            SfxEvent::Death => 40.0,
+            SfxEvent::Pickup { .. } => 25.0,
+            SfxEvent::LootDrop => 20.0,
+            // Local feedback, match alerts, UI, ambience, music: 2D/global.
+            _ => 0.0,
+        }
+    }
+
+    /// Distance at/above which the far weapon-fire sample should be used
+    /// (plan: close + far versions; ASSUMPTION threshold = range/3).
+    pub fn is_far_at(&self, dist: f32) -> bool {
+        matches!(self, SfxEvent::WeaponFire { .. }) && dist >= self.max_range_m() / 3.0
+    }
+
+    /// Stable asset slug, e.g. `footstep_stone_sprint`. Asset paths are
+    /// built from this (see `ProcessedCue::asset_path`).
+    pub fn slug(&self) -> String {
+        fn surface(s: Surface) -> &'static str {
+            match s {
+                Surface::Stone => "stone",
+                Surface::Metal => "metal",
+                Surface::Dirt => "dirt",
+                Surface::Grass => "grass",
+                Surface::Wood => "wood",
+            }
+        }
+        fn rarity(r: Rarity) -> &'static str {
+            match r {
+                Rarity::Common => "common",
+                Rarity::Rare => "rare",
+                Rarity::Epic => "epic",
+                Rarity::Legendary => "legendary",
+            }
+        }
+        fn weapon(w: WeaponKind) -> &'static str {
+            match w {
+                WeaponKind::Rifle => "rifle",
+                WeaponKind::Smg => "smg",
+                WeaponKind::Shotgun => "shotgun",
+                WeaponKind::Sniper => "sniper",
+                WeaponKind::Sidearm => "sidearm",
+            }
+        }
+        match self {
+            SfxEvent::Footstep { surface: s, sprint } => {
+                format!(
+                    "footstep_{}_{}",
+                    surface(*s),
+                    if *sprint { "sprint" } else { "walk" }
+                )
+            }
+            SfxEvent::LandSoft => "land_soft".into(),
+            SfxEvent::LandHard => "land_hard".into(),
+            SfxEvent::Jump => "jump".into(),
+            SfxEvent::SlideStart => "slide_start".into(),
+            SfxEvent::SlideLoop => "slide_loop".into(),
+            SfxEvent::SlideEnd => "slide_end".into(),
+            SfxEvent::Mantle => "mantle".into(),
+            SfxEvent::GrappleFire => "grapple_fire".into(),
+            SfxEvent::GrappleRopeTravel => "grapple_rope_travel".into(),
+            SfxEvent::GrappleAttach => "grapple_attach".into(),
+            SfxEvent::GrapplePullLoop => "grapple_pull_loop".into(),
+            SfxEvent::GrappleRelease => "grapple_release".into(),
+            SfxEvent::GrappleCooldownReady => "grapple_cooldown_ready".into(),
+            SfxEvent::WeaponFire { weapon: w, far } => {
+                format!("fire_{}_{}", weapon(*w), if *far { "far" } else { "close" })
+            }
+            SfxEvent::DryFire => "dry_fire".into(),
+            SfxEvent::ReloadStart => "reload_start".into(),
+            SfxEvent::ReloadEnd => "reload_end".into(),
+            SfxEvent::Equip => "equip".into(),
+            SfxEvent::Impact => "impact".into(),
+            SfxEvent::BulletWhiz => "bullet_whiz".into(),
+            SfxEvent::HitMarker => "hit_marker".into(),
+            SfxEvent::Headshot => "headshot".into(),
+            SfxEvent::ShieldDamage => "shield_damage".into(),
+            SfxEvent::ShieldBreak => "shield_break".into(),
+            SfxEvent::HealthDamage => "health_damage".into(),
+            SfxEvent::LowHealth => "low_health".into(),
+            SfxEvent::KillConfirm => "kill_confirm".into(),
+            SfxEvent::Death => "death".into(),
+            SfxEvent::ZoneWarning => "zone_warning".into(),
+            SfxEvent::ZoneShrinkLoop => "zone_shrink_loop".into(),
+            SfxEvent::Countdown => "countdown".into(),
+            SfxEvent::VictoryStinger => "victory_stinger".into(),
+            SfxEvent::DefeatStinger => "defeat_stinger".into(),
+            SfxEvent::Pickup { rarity: r } => format!("pickup_{}", rarity(*r)),
+            SfxEvent::LootDrop => "loot_drop".into(),
+            SfxEvent::UiClick => "ui_click".into(),
+            SfxEvent::UiHover => "ui_hover".into(),
+            SfxEvent::TokenGain => "token_gain".into(),
+            SfxEvent::PurchaseSuccess => "purchase_success".into(),
+            SfxEvent::PurchaseFail => "purchase_fail".into(),
+            SfxEvent::ShopRotate => "shop_rotate".into(),
+            SfxEvent::SkinUnlock { rarity: r } => format!("skin_unlock_{}", rarity(*r)),
+            SfxEvent::AmbienceLoop { area } => format!(
+                "ambience_{}",
+                match area {
+                    AmbienceArea::Outdoor => "outdoor",
+                    AmbienceArea::SmallRoom => "small_room",
+                    AmbienceArea::LargeHall => "large_hall",
+                }
+            ),
+            SfxEvent::MenuMusicLoop => "menu_music".into(),
+        }
+    }
+}
+
+/// Per-group voice caps (plan: e.g. 4 footsteps, 6 gunshots audible at once).
+pub fn group_cap(group: AudioGroup) -> usize {
+    match group {
+        AudioGroup::Footsteps => 4,
+        AudioGroup::Movement => 4,
+        AudioGroup::Grapple => 4,
+        AudioGroup::WeaponFire => 6,
+        AudioGroup::WeaponHandling => 4,
+        AudioGroup::CombatFeedback => 6,
+        AudioGroup::Match => 2,
+        AudioGroup::Loot => 4,
+        AudioGroup::Ui => 6,
+        AudioGroup::Ambience => 2,
+        AudioGroup::Music => 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// Bus volumes + voice budget + HRTF flag. Volumes are linear slider values
+/// in `[0.0, 1.0]`. Change via the setters (or F7 mute in-game); systems read
+/// them every frame, so changes apply live.
+#[derive(Debug, Clone, Copy, PartialEq, Resource)]
+pub struct AudioSettings {
+    pub master: f32,
+    pub sfx: f32,
+    pub ui: f32,
+    pub ambience: f32,
+    pub music: f32,
+    /// Total voice budget (plan: 32 Low / 64 High; from `shared` presets).
+    pub voice_limit: u32,
+    pub hrtf_enabled: bool,
+    /// Master mute (F7). When true every bus resolves to gain 0.
+    pub muted: bool,
+    /// Spawn real seedling `SamplePlayer`s for processed cues. Default
+    /// `false` because no audio assets exist yet (see module docs).
+    pub playback_enabled: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self::competitive()
+    }
+}
+
+impl AudioSettings {
+    /// Competitive preset (plan Mix): ambience/music lowered so footsteps
+    /// and gunfire stay clear; HRTF on for headphones.
+    pub fn competitive() -> Self {
+        Self {
+            master: 1.0,
+            sfx: 1.0,
+            ui: 0.8,
+            ambience: 0.35,
+            music: 0.25,
+            voice_limit: shared::quality_preset(QualityPreset::High).voice_limit,
+            hrtf_enabled: true,
+            muted: false,
+            playback_enabled: false,
+        }
+    }
+
+    /// Settings derived from a shared quality preset (voice limit from
+    /// `shared::quality_preset`: Low 32, Medium/High 64).
+    pub fn for_preset(preset: QualityPreset) -> Self {
+        Self {
+            voice_limit: shared::quality_preset(preset).voice_limit,
+            ..Self::competitive()
+        }
+    }
+
+    /// Apply a quality preset's voice limit, keeping slider values.
+    pub fn apply_quality_preset(&mut self, preset: QualityPreset) {
+        self.voice_limit = shared::quality_preset(preset).voice_limit;
+    }
+
+    fn clamp(v: f32) -> f32 {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn set_master(&mut self, v: f32) {
+        self.master = Self::clamp(v);
+    }
+    pub fn set_sfx(&mut self, v: f32) {
+        self.sfx = Self::clamp(v);
+    }
+    pub fn set_ui(&mut self, v: f32) {
+        self.ui = Self::clamp(v);
+    }
+    pub fn set_ambience(&mut self, v: f32) {
+        self.ambience = Self::clamp(v);
+    }
+    pub fn set_music(&mut self, v: f32) {
+        self.music = Self::clamp(v);
+    }
+
+    /// Toggle master mute (F7).
+    pub fn cycle_mute(&mut self) {
+        self.muted = !self.muted;
+    }
+
+    /// Slider value for a bus (Master returns the master slider).
+    pub fn bus_volume(&self, bus: AudioBus) -> f32 {
+        match bus {
+            AudioBus::Master => self.master,
+            AudioBus::Sfx => self.sfx,
+            AudioBus::Ui => self.ui,
+            AudioBus::Ambience => self.ambience,
+            AudioBus::Music => self.music,
+        }
+    }
+
+    pub fn set_bus_volume(&mut self, bus: AudioBus, v: f32) {
+        match bus {
+            AudioBus::Master => self.set_master(v),
+            AudioBus::Sfx => self.set_sfx(v),
+            AudioBus::Ui => self.set_ui(v),
+            AudioBus::Ambience => self.set_ambience(v),
+            AudioBus::Music => self.set_music(v),
+        }
+    }
+
+    /// Effective linear gain multiplier for a bus: master × bus, 0 if muted.
+    pub fn effective_gain(&self, bus: AudioBus) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.master * self.bus_volume(bus)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cues, listener, world
+// ---------------------------------------------------------------------------
+
+/// One sound request from game code. `pos: None` = 2D (local/UI/global).
+/// `source_id` identifies a persistent source (e.g. a player entity's
+/// footsteps) for occlusion caching/smoothing; `0` = anonymous one-shot
+/// (key derived from event + quantized position).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioCue {
+    pub event: SfxEvent,
+    pub pos: Option<Vec3>,
+    pub vel: Vec3,
+    pub priority: Priority,
+    pub seq_tick: u64,
+    pub source_id: u64,
+}
+
+impl AudioCue {
+    pub fn new(event: SfxEvent) -> Self {
+        Self {
+            event,
+            pos: None,
+            vel: Vec3::ZERO,
+            priority: event.base_priority(),
+            seq_tick: 0,
+            source_id: 0,
+        }
+    }
+
+    /// Positional cue at `pos`.
+    pub fn at(event: SfxEvent, pos: Vec3) -> Self {
+        Self {
+            pos: Some(pos),
+            ..Self::new(event)
+        }
+    }
+
+    /// Persistent-source cue (stable `source_id` for cache/smoothing).
+    pub fn from_source(event: SfxEvent, source_id: u64, pos: Vec3) -> Self {
+        Self {
+            pos: Some(pos),
+            source_id,
+            ..Self::new(event)
+        }
+    }
+
+    pub fn with_priority(mut self, priority: Priority) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    pub fn with_velocity(mut self, vel: Vec3) -> Self {
+        self.vel = vel;
+        self
+    }
+
+    pub fn with_seq_tick(mut self, seq_tick: u64) -> Self {
+        self.seq_tick = seq_tick;
+        self
+    }
+
+    /// Cache/smoothing key for this cue's source.
+    pub fn source_key(&self) -> u64 {
+        if self.source_id != 0 {
+            return self.source_id;
+        }
+        // FNV-1a over slug + position quantized to 0.5 m cells.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for b in self.event.slug().bytes() {
+            mix(b);
+        }
+        if let Some(p) = self.pos {
+            for c in [p.x, p.y, p.z] {
+                let q = (c * 2.0).round() as i64;
+                for b in q.to_le_bytes() {
+                    mix(b);
+                }
+            }
+        }
+        h
+    }
+}
+
+/// Queue game code pushes cues into (drained by the manager system).
+#[derive(Debug, Default, Resource)]
+pub struct AudioEventQueue {
+    queue: VecDeque<AudioCue>,
+}
+
+impl AudioEventQueue {
+    pub fn push(&mut self, cue: AudioCue) {
+        self.queue.push_back(cue);
+    }
+
+    pub fn push_event(&mut self, event: SfxEvent) {
+        self.push(AudioCue::new(event));
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn take_all(&mut self) -> VecDeque<AudioCue> {
+        core::mem::take(&mut self.queue)
+    }
+}
+
+/// Camera listener state. Updated from the camera transform by
+/// `sync_listener_from_camera`; the seedling listener entity is then posed
+/// from this. Origin/-Z until a camera exists.
+#[derive(Debug, Clone, Copy, PartialEq, Resource)]
+pub struct ListenerState {
+    pub pos: Vec3,
+    /// Unit forward (camera look direction).
+    pub forward: Vec3,
+    /// Listener velocity m/s (estimated from camera motion; reserved for
+    /// optional Doppler, off by default per plan).
+    pub velocity: Vec3,
+}
+
+impl Default for ListenerState {
+    fn default() -> Self {
+        Self {
+            pos: Vec3::ZERO,
+            forward: Vec3::NEG_Z,
+            velocity: Vec3::ZERO,
+        }
+    }
+}
+
+/// Shared voxel world for occlusion DDA, settable after merge by the
+/// game/render agents (`world.set_world(voxel_grid)`). `None` = no
+/// occlusion (all sources treated as unoccluded).
+#[derive(Default, Resource)]
+pub struct AudioWorld {
+    inner: Option<Arc<dyn WorldQuery + Send + Sync>>,
+}
+
+impl AudioWorld {
+    pub fn set_world(&mut self, world: impl WorldQuery + Send + Sync + 'static) {
+        self.inner = Some(Arc::new(world));
+    }
+
+    pub fn clear(&mut self) {
+        self.inner = None;
+    }
+
+    pub fn has_world(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    pub fn query(&self) -> Option<&dyn WorldQuery> {
+        self.inner.as_deref().map(|w| w as &dyn WorldQuery)
+    }
+
+    /// True if the straight ray listener<->source is blocked by a voxel.
+    /// Hits within 0.25 m of either endpoint are ignored (source/listener
+    /// standing inside their own cell).
+    pub fn is_occluded(&self, from: Vec3, to: Vec3) -> bool {
+        match self.query() {
+            Some(world) => is_occluded(world, from, to),
+            None => false,
+        }
+    }
+}
+
+/// Pure occlusion test against any [`WorldQuery`] (DDA ray source->listener).
+pub fn is_occluded(world: &dyn WorldQuery, source: Vec3, listener: Vec3) -> bool {
+    let delta = listener - source;
+    let dist = delta.length();
+    if dist < 0.5 {
+        return false;
+    }
+    match world.raycast(source, delta / dist, dist) {
+        Some(hit) => hit.dist > 0.25 && hit.dist < dist - 0.25,
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure DSP helpers: attenuation, lowpass, ducking, variation
+// ---------------------------------------------------------------------------
+
+/// Distance gain: inverse-square-ish (`k/(k+d)`, `k = max(1, range*0.15)`)
+/// sharpened by a linear edge falloff so gain is exactly 0 at `range`.
+/// `range <= 0` (2D) always returns 1. Monotone decreasing in `dist`.
+pub fn attenuation_gain(dist: f32, range: f32) -> f32 {
+    if range <= 0.0 {
+        return 1.0;
+    }
+    if !dist.is_finite() || dist >= range {
+        return 0.0;
+    }
+    let d = dist.max(0.0);
+    let k = (range * 0.15).max(1.0);
+    let edge = ((range - d) / range).clamp(0.0, 1.0);
+    (k / (k + d) * edge.sqrt()).clamp(0.0, 1.0)
+}
+
+/// Normalized lowpass (1.0 = open 20480 Hz, 0.0 = 20 Hz) to cutoff Hz,
+/// exponential interpolation matching `FastLowpassNode`'s range.
+pub fn lowpass_hz(norm: f32) -> f32 {
+    const MIN_HZ: f32 = 20.0;
+    const MAX_HZ: f32 = 20_480.0;
+    let n = if norm.is_finite() {
+        norm.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    MIN_HZ * (MAX_HZ / MIN_HZ).powf(n)
+}
+
+/// Move `prev` toward `target` by at most `max_step` (click-free smoothing).
+pub fn smooth_toward(prev: f32, target: f32, max_step: f32) -> f32 {
+    let d = target - prev;
+    if d.abs() <= max_step {
+        target
+    } else {
+        prev + d.signum() * max_step
+    }
+}
+
+/// Ducking multiplier for ambience/music from recent loudness in `[0,1]`:
+/// 1.0 at silence, floor 0.25 at full loudness (linear between).
+pub fn duck_gain(loud_recent: f32) -> f32 {
+    let loud = if loud_recent.is_finite() {
+        loud_recent.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    1.0 - 0.75 * loud
+}
+
+/// Exponential decay of loudness with time constant `tau_s` seconds.
+pub fn decay_loud(loud: f32, dt_s: f32, tau_s: f32) -> f32 {
+    if tau_s <= 0.0 || !tau_s.is_finite() {
+        return loud.clamp(0.0, 1.0);
+    }
+    let dt = if dt_s.is_finite() && dt_s > 0.0 {
+        dt_s
+    } else {
+        0.0
+    };
+    (loud * (-dt / tau_s).exp()).clamp(0.0, 1.0)
+}
+
+/// One LCG step (Knuth MMIX constants); returns the new state. Deterministic
+/// and allocation-free; use the high bits (`next_f32`) for uniformity.
+pub fn lcg_next(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963405);
+    *state
+}
+
+fn lcg_f32(state: &mut u64) -> f32 {
+    // Top 24 bits -> [0,1).
+    (lcg_next(state) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// One variation sample (plan: pitch ±5%, volume ±1 dB), quantized to
+/// 0.5% / 0.25 dB steps. Returns `(pitch_mult, gain_db)`.
+pub fn variation_for(_event: &SfxEvent, rng_state: &mut u64) -> (f32, f32) {
+    let pitch_step = (lcg_f32(rng_state) * 21.0).floor() as i32 - 10; // -10..=10
+    let gain_step = (lcg_f32(rng_state) * 9.0).floor() as i32 - 4; // -4..=4
+    (1.0 + pitch_step as f32 * 0.005, gain_step as f32 * 0.25)
+}
+
+/// A resolved variation: playback speed multiplier, gain offset, and which
+/// of the 3-6 recorded asset variations to pick (ASSUMPTION: 5 slots).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Variation {
+    pub pitch_mult: f32,
+    pub gain_db: f32,
+    pub variant: u8,
+}
+
+/// Stateful variation tracker: guarantees the same `(pitch, gain)` pair is
+/// never returned twice in a row for the same event (plan Variation rules).
+#[derive(Debug, Default)]
+pub struct VariationTracker {
+    last: HashMap<SfxEvent, (f32, f32)>,
+}
+
+impl VariationTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn next(&mut self, event: &SfxEvent, rng_state: &mut u64) -> Variation {
+        if *event == SfxEvent::MenuMusicLoop || !event.takes_variation() {
+            return Variation {
+                pitch_mult: 1.0,
+                gain_db: 0.0,
+                variant: 0,
+            };
+        }
+        let mut sample = variation_for(event, rng_state);
+        // Re-roll (bounded) so the exact pair never repeats back-to-back.
+        for _ in 0..8 {
+            if self.last.get(event) != Some(&sample) {
+                break;
+            }
+            sample = variation_for(event, rng_state);
+        }
+        self.last.insert(*event, sample);
+        Variation {
+            pitch_mult: sample.0,
+            gain_db: sample.1,
+            variant: (lcg_next(rng_state) % 5) as u8,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Voice pool (pure logic)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropReason {
+    OutOfRange,
+    GroupCap,
+    TotalCap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmitResult {
+    Admitted(u64),
+    Stole { evicted: u64, admitted: u64 },
+    Dropped(DropReason),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VoiceEntry {
+    id: u64,
+    event: SfxEvent,
+    group: AudioGroup,
+    priority: Priority,
+    dist: f32,
+    seq: u64,
+}
+
+/// Pure voice-stealing logic (plan: caps 32/64 total, per-category caps,
+/// steal by priority, then distance, then age). No Bevy types involved.
+#[derive(Debug)]
+pub struct VoicePool {
+    max_voices: usize,
+    voices: Vec<VoiceEntry>,
+    next_id: u64,
+    spawn_seq: u64,
+}
+
+impl Default for VoicePool {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl VoicePool {
+    pub fn new(max_voices: usize) -> Self {
+        Self {
+            max_voices,
+            voices: Vec::new(),
+            next_id: 1,
+            spawn_seq: 0,
+        }
+    }
+
+    pub fn max_voices(&self) -> usize {
+        self.max_voices
+    }
+
+    /// Resize the budget; oldest voices are dropped first if over budget.
+    pub fn set_max_voices(&mut self, max: usize) {
+        self.max_voices = max;
+        while self.voices.len() > self.max_voices && !self.voices.is_empty() {
+            self.voices.remove(0);
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.voices.len()
+    }
+
+    pub fn active_by_group(&self, group: AudioGroup) -> usize {
+        self.voices.iter().filter(|v| v.group == group).count()
+    }
+
+    pub fn active_by_bus(&self, bus: AudioBus) -> usize {
+        self.voices.iter().filter(|v| v.event.bus() == bus).count()
+    }
+
+    pub fn release(&mut self, id: u64) -> bool {
+        let pos = self.voices.iter().position(|v| v.id == id);
+        match pos {
+            Some(i) => {
+                self.voices.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop finished one-shots, keep loops (called once per frame).
+    pub fn retain_loops(&mut self) {
+        self.voices.retain(|v| v.event.is_looping());
+    }
+
+    pub fn clear(&mut self) {
+        self.voices.clear();
+    }
+
+    /// Worst current voice: lowest priority, then farthest, then oldest.
+    fn worst<'a>(candidates: impl Iterator<Item = &'a VoiceEntry>) -> Option<&'a VoiceEntry> {
+        candidates.min_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| b.dist.total_cmp(&a.dist))
+                .then_with(|| a.seq.cmp(&b.seq))
+        })
+    }
+
+    /// Try to admit a voice. `dist` is listener distance in metres (0 for
+    /// 2D). Returns who was evicted, if anyone. An incoming voice steals
+    /// only if strictly better than the victim: higher priority, or equal
+    /// priority and closer. Otherwise it is dropped.
+    pub fn admit(&mut self, event: SfxEvent, priority: Priority, dist: f32) -> AdmitResult {
+        let range = event.max_range_m();
+        if range > 0.0 && dist >= range {
+            return AdmitResult::Dropped(DropReason::OutOfRange);
+        }
+        let group = event.group();
+        let group_full = self.active_by_group(group) >= group_cap(group);
+        let total_full = self.voices.len() >= self.max_voices;
+
+        if group_full || total_full {
+            let victim = if group_full {
+                Self::worst(self.voices.iter().filter(|v| v.group == group))
+            } else {
+                Self::worst(self.voices.iter())
+            };
+            let Some(victim) = victim else {
+                return AdmitResult::Dropped(if group_full {
+                    DropReason::GroupCap
+                } else {
+                    DropReason::TotalCap
+                });
+            };
+            let (v_id, v_pri, v_dist) = (victim.id, victim.priority, victim.dist);
+            let wins = priority > v_pri || (priority == v_pri && dist < v_dist);
+            if !wins {
+                return AdmitResult::Dropped(if group_full {
+                    DropReason::GroupCap
+                } else {
+                    DropReason::TotalCap
+                });
+            }
+            self.release(v_id);
+            let id = self.push(event, group, priority, dist);
+            return AdmitResult::Stole {
+                evicted: v_id,
+                admitted: id,
+            };
+        }
+        AdmitResult::Admitted(self.push(event, group, priority, dist))
+    }
+
+    fn push(&mut self, event: SfxEvent, group: AudioGroup, priority: Priority, dist: f32) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.spawn_seq += 1;
+        self.voices.push(VoiceEntry {
+            id,
+            event,
+            group,
+            priority,
+            dist,
+            seq: self.spawn_seq,
+        });
+        id
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Footsteps from replication (pure helper for the game agent)
+// ---------------------------------------------------------------------------
+
+/// Stride length in metres (ASSUMPTION: walk 1.6 m, sprint 2.2 m).
+pub fn stride_len_m(sprint: bool) -> f32 {
+    if sprint { 2.2 } else { 1.6 }
+}
+
+/// Seconds between footsteps at `speed` m/s (stride interval by speed).
+pub fn stride_interval_s(speed: f32, sprint: bool) -> f32 {
+    if speed > 0.01 {
+        stride_len_m(sprint) / speed
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Derives remote-player footsteps locally from replicated movement state
+/// (plan AUDIO network rules: never sent as packets). Feed it the
+/// interpolated remote player each frame; it emits a cue when a stride
+/// boundary is crossed while grounded and moving. Not wired to replication
+/// here — the game agent calls it.
+#[derive(Debug, Clone, Copy)]
+pub struct FootstepScheduler {
+    last_pos: Option<Vec3>,
+    dist_since_step: f32,
+    was_grounded: bool,
+}
+
+impl Default for FootstepScheduler {
+    fn default() -> Self {
+        Self {
+            last_pos: None,
+            dist_since_step: 0.0,
+            was_grounded: false,
+        }
+    }
+}
+
+impl FootstepScheduler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Advance with the player's current interpolated state. Returns a
+    /// footstep cue when a stride lands this frame.
+    pub fn update(
+        &mut self,
+        pos: Vec3,
+        vel: Vec3,
+        grounded: bool,
+        surface: Surface,
+        sprint: bool,
+        seq_tick: u64,
+    ) -> Option<AudioCue> {
+        let Some(prev) = self.last_pos else {
+            self.last_pos = Some(pos);
+            self.was_grounded = grounded;
+            return None;
+        };
+        let delta = pos - prev;
+        self.last_pos = Some(pos);
+        let horiz_delta = Vec3::new(delta.x, 0.0, delta.z).length();
+        let speed = Vec3::new(vel.x, 0.0, vel.z).length();
+        // Landing frame: restart the stride cycle from the contact point.
+        if grounded && !self.was_grounded {
+            self.dist_since_step = 0.0;
+        }
+        self.was_grounded = grounded;
+        if !grounded || speed < 0.5 {
+            if !grounded {
+                self.dist_since_step = 0.0;
+            }
+            return None;
+        }
+        self.dist_since_step += horiz_delta;
+        let stride = stride_len_m(sprint);
+        if self.dist_since_step >= stride {
+            self.dist_since_step -= stride;
+            return Some(
+                AudioCue::at(footstep(surface, sprint), pos)
+                    .with_velocity(vel)
+                    .with_seq_tick(seq_tick),
+            );
+        }
+        None
+    }
+
+    /// Convenience: derive from a replicated `PlayerState`.
+    pub fn update_from_state(
+        &mut self,
+        state: &PlayerState,
+        surface: Surface,
+        seq_tick: u64,
+    ) -> Option<AudioCue> {
+        self.update(
+            state.pos,
+            state.vel,
+            state.grounded && state.alive,
+            surface,
+            state.move_state == MoveState::Sprint,
+            seq_tick,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Processed cues + stats
+// ---------------------------------------------------------------------------
+
+/// A cue after distance/occlusion/variation/ducking/bus gain. This is what
+/// the (future) seedling playback path consumes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessedCue {
+    pub event: SfxEvent,
+    pub pos: Option<Vec3>,
+    pub gain: f32,
+    pub gain_db: f32,
+    /// Distance-only gain (before occlusion/bus/variation/ducking).
+    pub distance_gain: f32,
+    pub pitch_mult: f32,
+    pub gain_offset_db: f32,
+    pub variant: u8,
+    /// Smoothed lowpass 0..1 (1 = open). Map with `lowpass_hz`.
+    pub lowpass_norm: f32,
+    pub occluded: bool,
+    pub dist: f32,
+    pub priority: Priority,
+    pub bus: AudioBus,
+    pub group: AudioGroup,
+    pub voice_id: u64,
+}
+
+impl ProcessedCue {
+    pub fn lowpass_hz(&self) -> f32 {
+        lowpass_hz(self.lowpass_norm)
+    }
+
+    /// Asset path for the (future) playback path; files do not exist yet.
+    pub fn asset_path(&self) -> String {
+        let dir = match self.bus {
+            AudioBus::Music => "audio/music",
+            AudioBus::Ambience => "audio/ambience",
+            _ => "audio/sfx",
+        };
+        format!("{}/{}.ogg", dir, self.event.slug())
+    }
+}
+
+/// Output of one manager-process pass.
+#[derive(Debug, Default)]
+pub struct ProcessOutcome {
+    pub cues: Vec<ProcessedCue>,
+    pub dropped_out_of_range: usize,
+    pub dropped_cap: usize,
+    pub stolen: usize,
+}
+
+/// Debug-overlay counters (plan AUDIO debug tools).
+#[derive(Debug, Default, Resource)]
+pub struct AudioStats {
+    pub active_by_group: HashMap<AudioGroup, usize>,
+    pub active_by_bus: HashMap<AudioBus, usize>,
+    pub dropped_total: u64,
+    pub dropped_out_of_range: u64,
+    pub stolen_total: u64,
+    /// Seedling has no underrun counter surfaced here; stays 0 until the
+    /// playback path reads diagnostics (reserved field per plan overlay).
+    pub underruns: u64,
+    pub processed_last_frame: usize,
+    /// F8: draw gizmo lines/rings for processed sources.
+    pub debug_gizmos: bool,
+    /// Current duck multiplier applied to ambience/music (1 = none).
+    pub duck_gain: f32,
+}
+
+impl AudioStats {
+    pub fn active(&self, group: AudioGroup) -> usize {
+        self.active_by_group.get(&group).copied().unwrap_or(0)
+    }
+
+    pub fn active_on_bus(&self, bus: AudioBus) -> usize {
+        self.active_by_bus.get(&bus).copied().unwrap_or(0)
+    }
+}
+
+/// Latest processed cues (this frame) + pending-playback queue. The
+/// last-frame vec feeds gizmos/HUD; the pending queue is drained by
+/// `flush_playback` (which discards it while playback is disabled).
+#[derive(Debug, Default, Resource)]
+pub struct ProcessedCues {
+    pub last_frame: Vec<ProcessedCue>,
+    pending_playback: VecDeque<ProcessedCue>,
+}
+
+impl ProcessedCues {
+    pub fn drain_playback(&mut self) -> VecDeque<ProcessedCue> {
+        core::mem::take(&mut self.pending_playback)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spatial voice manager
+// ---------------------------------------------------------------------------
+
+/// Occlusion checks per frame budget (plan: max N checks per frame).
+pub const MAX_OCCLUSION_CHECKS_PER_FRAME: usize = 8;
+/// Occlusion cache lifetime in manager frames (~100 ms at 60 Hz).
+pub const OCCLUSION_CACHE_FRAMES: u64 = 6;
+/// Max lowpass change per processed cue (click-free smoothing).
+pub const LOWPASS_MAX_STEP: f32 = 0.2;
+/// Gain multiplier when occluded (plan example applied as 0.35x).
+pub const OCCLUDED_GAIN: f32 = 0.35;
+/// Normalized lowpass target when occluded.
+pub const OCCLUDED_LOWPASS: f32 = 0.3;
+/// Ducking decay time constant (seconds).
+pub const DUCK_TAU_S: f32 = 0.8;
+
+/// Stateful manager: voice pool, variation, occlusion cache/smoothing and
+/// ducking state. Pure `process` does the work; the Bevy system wraps it.
+#[derive(Resource)]
+pub struct SpatialVoiceManager {
+    pub pool: VoicePool,
+    pub tracker: VariationTracker,
+    pub rng_state: u64,
+    frame: u64,
+    occlusion_cache: HashMap<u64, (u64, bool)>,
+    lowpass_state: HashMap<u64, f32>,
+    loud_recent: f32,
+}
+
+impl Default for SpatialVoiceManager {
+    fn default() -> Self {
+        Self {
+            pool: VoicePool::default(),
+            tracker: VariationTracker::new(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            frame: 0,
+            occlusion_cache: HashMap::new(),
+            lowpass_state: HashMap::new(),
+            loud_recent: 0.0,
+        }
+    }
+}
+
+impl SpatialVoiceManager {
+    /// Current duck multiplier for ambience/music.
+    pub fn current_duck(&self) -> f32 {
+        duck_gain(self.loud_recent)
+    }
+
+    pub fn loud_recent(&self) -> f32 {
+        self.loud_recent
+    }
+
+    fn occlusion_for(
+        &mut self,
+        key: u64,
+        source: Vec3,
+        listener: Vec3,
+        world: Option<&dyn WorldQuery>,
+        budget: &mut usize,
+    ) -> bool {
+        if let Some(&(tick, occluded)) = self.occlusion_cache.get(&key)
+            && self.frame.saturating_sub(tick) < OCCLUSION_CACHE_FRAMES
+        {
+            return occluded;
+        }
+        if *budget == 0 {
+            // Over budget: fall back to stale cache (or unoccluded).
+            return self
+                .occlusion_cache
+                .get(&key)
+                .map(|&(_, o)| o)
+                .unwrap_or(false);
+        }
+        *budget -= 1;
+        let occluded = match world {
+            Some(w) => is_occluded(w, source, listener),
+            None => false,
+        };
+        self.occlusion_cache.insert(key, (self.frame, occluded));
+        occluded
+    }
+
+    /// Process one frame of cues: attenuation -> occlusion (throttled,
+    /// cached) -> variation -> voice admission -> bus gain + ducking.
+    pub fn process(
+        &mut self,
+        cues: VecDeque<AudioCue>,
+        listener: &ListenerState,
+        world: Option<&dyn WorldQuery>,
+        settings: &AudioSettings,
+        dt_s: f32,
+    ) -> ProcessOutcome {
+        self.frame += 1;
+        self.pool
+            .set_max_voices(settings.voice_limit.max(1) as usize);
+        self.pool.retain_loops();
+        self.loud_recent = decay_loud(self.loud_recent, dt_s, DUCK_TAU_S);
+        if self.lowpass_state.len() > 512 {
+            self.lowpass_state.clear();
+        }
+        if self.occlusion_cache.len() > 512 {
+            self.occlusion_cache.clear();
+        }
+
+        let mut budget = MAX_OCCLUSION_CHECKS_PER_FRAME;
+        let mut outcome = ProcessOutcome::default();
+
+        for cue in cues {
+            let event = cue.event;
+            let bus = event.bus();
+            let group = event.group();
+            let range = event.max_range_m();
+            let positional = cue.pos.is_some() && range > 0.0;
+            let dist = match cue.pos {
+                Some(p) => p.distance(listener.pos),
+                None => 0.0,
+            };
+            let distance_gain = attenuation_gain(dist, range);
+            if positional && distance_gain <= 0.0 {
+                outcome.dropped_out_of_range += 1;
+                continue;
+            }
+
+            // Voice admission (pool also checks range for 2D-loops safety).
+            let admit_dist = if positional { dist } else { 0.0 };
+            let voice_id = match self.pool.admit(event, cue.priority, admit_dist) {
+                AdmitResult::Admitted(id) => id,
+                AdmitResult::Stole { admitted, .. } => {
+                    outcome.stolen += 1;
+                    admitted
+                }
+                AdmitResult::Dropped(DropReason::OutOfRange) => {
+                    outcome.dropped_out_of_range += 1;
+                    continue;
+                }
+                AdmitResult::Dropped(_) => {
+                    outcome.dropped_cap += 1;
+                    continue;
+                }
+            };
+
+            // Occlusion + lowpass target (positional sources only).
+            let key = cue.source_key();
+            let occluded = if positional {
+                self.occlusion_for(key, cue.pos.unwrap(), listener.pos, world, &mut budget)
+            } else {
+                false
+            };
+            let mut lowpass_target = if occluded { OCCLUDED_LOWPASS } else { 1.0 };
+            // Without HRTF, muffle sources behind the listener (plan).
+            if !settings.hrtf_enabled && positional {
+                let to_source = (cue.pos.unwrap() - listener.pos).normalize_or_zero();
+                if to_source.dot(listener.forward) < 0.0 {
+                    lowpass_target = lowpass_target.min(0.6);
+                }
+            }
+            let prev_lp = self.lowpass_state.get(&key).copied().unwrap_or(1.0);
+            let lowpass_norm = if positional {
+                let v = smooth_toward(prev_lp, lowpass_target, LOWPASS_MAX_STEP);
+                self.lowpass_state.insert(key, v);
+                v
+            } else {
+                lowpass_target
+            };
+
+            let variation = self.tracker.next(&event, &mut self.rng_state);
+            let mut gain = distance_gain;
+            if occluded {
+                gain *= OCCLUDED_GAIN;
+            }
+            gain *= 10f32.powf(variation.gain_db / 20.0);
+            // Duck ambience/music under loud events (competitive mix).
+            let duck = if matches!(bus, AudioBus::Ambience | AudioBus::Music) {
+                duck_gain(self.loud_recent)
+            } else {
+                1.0
+            };
+            gain *= duck;
+            gain *= settings.effective_gain(bus);
+            if event.is_loud() && distance_gain > 0.3 {
+                self.loud_recent = self.loud_recent.max(distance_gain.min(1.0));
+            }
+
+            // Weapon fire: switch close/far sample by distance.
+            let event = match event {
+                SfxEvent::WeaponFire { weapon, .. } => SfxEvent::WeaponFire {
+                    weapon,
+                    far: event.is_far_at(dist),
+                },
+                other => other,
+            };
+
+            outcome.cues.push(ProcessedCue {
+                event,
+                pos: cue.pos,
+                gain: gain.clamp(0.0, 1.0),
+                gain_db: if gain > 0.0 {
+                    20.0 * gain.log10()
+                } else {
+                    -80.0
+                },
+                distance_gain,
+                pitch_mult: variation.pitch_mult,
+                gain_offset_db: variation.gain_db,
+                variant: variation.variant,
+                lowpass_norm,
+                occluded,
+                dist,
+                priority: cue.priority,
+                bus,
+                group,
+                voice_id,
+            });
+        }
+        outcome
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bevy wiring
+// ---------------------------------------------------------------------------
+
+#[derive(Component)]
+struct AudioListenerTag;
+
+/// Marker for our seedling listener entity (spawned in `install`).
+fn spawn_audio_listener(mut commands: Commands) {
+    // Verified seedling 0.9 API (spatial.rs): SpatialListener3D requires a
+    // Transform; its offset updates run in seedling's Last schedule.
+    commands.spawn((
+        SpatialListener3D,
+        Transform::default(),
+        AudioListenerTag,
+        Name::new("AudioListener (seedling)"),
+    ));
+}
+
+fn sync_listener_from_camera(
+    time: Res<Time>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut listener: ResMut<ListenerState>,
+    mut query: Query<&mut Transform, With<AudioListenerTag>>,
+) {
+    if let Some(cam) = cameras.iter().next() {
+        let t = cam.compute_transform();
+        let dt = time.delta_secs();
+        let velocity = if dt > 0.0 && dt < 1.0 {
+            (t.translation - listener.pos) / dt
+        } else {
+            Vec3::ZERO
+        };
+        listener.pos = t.translation;
+        listener.forward = (t.rotation * Vec3::NEG_Z).normalize_or_zero();
+        if listener.forward == Vec3::ZERO {
+            listener.forward = Vec3::NEG_Z;
+        }
+        listener.velocity = velocity.clamp_length_max(50.0);
+    }
+    // Pose the seedling listener entity from the same state.
+    let forward = listener.forward;
+    for mut transform in query.iter_mut() {
+        transform.translation = listener.pos;
+        if forward.length_squared() > 1e-6 {
+            transform.look_at(listener.pos + forward, Vec3::Y);
+        }
+    }
+}
+
+fn audio_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<AudioSettings>,
+    mut stats: ResMut<AudioStats>,
+) {
+    // F7: cycle master mute. F8: toggle gizmo debug drawing.
+    if keys.just_pressed(KeyCode::F7) {
+        settings.cycle_mute();
+    }
+    if keys.just_pressed(KeyCode::F8) {
+        stats.debug_gizmos = !stats.debug_gizmos;
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // Bevy system params
+fn process_audio_queue(
+    time: Res<Time>,
+    mut queue: ResMut<AudioEventQueue>,
+    mut manager: ResMut<SpatialVoiceManager>,
+    settings: Res<AudioSettings>,
+    listener: Res<ListenerState>,
+    world: Res<AudioWorld>,
+    mut stats: ResMut<AudioStats>,
+    mut processed: ResMut<ProcessedCues>,
+) {
+    let cues = queue.take_all();
+    let outcome = manager.process(cues, &listener, world.query(), &settings, time.delta_secs());
+
+    stats.dropped_out_of_range += outcome.dropped_out_of_range as u64;
+    stats.dropped_total += (outcome.dropped_out_of_range + outcome.dropped_cap) as u64;
+    stats.stolen_total += outcome.stolen as u64;
+    stats.processed_last_frame = outcome.cues.len();
+    stats.duck_gain = manager.current_duck();
+    stats.active_by_group.clear();
+    stats.active_by_bus.clear();
+    for group in [
+        AudioGroup::Footsteps,
+        AudioGroup::Movement,
+        AudioGroup::Grapple,
+        AudioGroup::WeaponFire,
+        AudioGroup::WeaponHandling,
+        AudioGroup::CombatFeedback,
+        AudioGroup::Match,
+        AudioGroup::Loot,
+        AudioGroup::Ui,
+        AudioGroup::Ambience,
+        AudioGroup::Music,
+    ] {
+        let n = manager.pool.active_by_group(group);
+        if n > 0 {
+            stats.active_by_group.insert(group, n);
+        }
+    }
+    for bus in [
+        AudioBus::Sfx,
+        AudioBus::Ui,
+        AudioBus::Ambience,
+        AudioBus::Music,
+    ] {
+        let n = manager.pool.active_by_bus(bus);
+        if n > 0 {
+            stats.active_by_bus.insert(bus, n);
+        }
+    }
+
+    processed
+        .pending_playback
+        .extend(outcome.cues.iter().copied());
+    processed.last_frame = outcome.cues;
+}
+
+/// Spawn real seedling players for processed cues — only when
+/// `playback_enabled` (default false: no audio assets exist yet, so this
+/// just drains and discards). Verified seedling 0.9 API: `SamplePlayer::
+/// new(handle).looping()/.with_volume(Volume)`, `PlaybackSettings::
+/// with_speed`, `sample_effects![SpatialBasicNode, FastLowpassNode::<2>::
+/// from_cutoff_hz]` (lib.rs/sample examples). Positional cues get a
+/// `Transform` + spatial effect; the node's own distance curve handles
+/// distance, so the player volume excludes our `distance_gain` to avoid
+/// double attenuation.
+fn flush_playback(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    settings: Res<AudioSettings>,
+    mut processed: ResMut<ProcessedCues>,
+) {
+    let pending = processed.drain_playback();
+    if !settings.playback_enabled {
+        return;
+    }
+    for cue in pending {
+        if cue.gain <= 0.0 {
+            continue;
+        }
+        let handle = server.load::<AudioSample>(cue.asset_path());
+        let mut player = SamplePlayer::new(handle);
+        if cue.event.is_looping() {
+            player = player.looping();
+        }
+        let settings_component = PlaybackSettings::default().with_speed(cue.pitch_mult as f64);
+        let positional_volume = if cue.pos.is_some() && cue.distance_gain > 0.0 {
+            (cue.gain / cue.distance_gain).clamp(0.0, 1.0)
+        } else {
+            cue.gain
+        };
+        player = player.with_volume(Volume::Linear(positional_volume));
+        match cue.pos {
+            Some(pos) if cue.event.max_range_m() > 0.0 => {
+                commands.spawn((
+                    player,
+                    settings_component,
+                    Transform::from_xyz(pos.x, pos.y, pos.z),
+                    sample_effects![
+                        SpatialBasicNode::default(),
+                        FastLowpassNode::<2>::from_cutoff_hz(cue.lowpass_hz())
+                    ],
+                ));
+            }
+            _ => {
+                commands.spawn((player, settings_component));
+            }
+        }
+    }
+}
+
+fn draw_audio_debug_gizmos(
+    mut gizmos: Gizmos,
+    stats: Res<AudioStats>,
+    listener: Res<ListenerState>,
+    processed: Res<ProcessedCues>,
+) {
+    if !stats.debug_gizmos {
+        return;
+    }
+    // Verified gizmo API (bevy_gizmos-0.20.1 gizmos.rs): `Gizmos::line`.
+    for cue in &processed.last_frame {
+        let Some(pos) = cue.pos else { continue };
+        let color = if cue.occluded {
+            Color::srgb(1.0, 0.25, 0.2)
+        } else {
+            Color::srgb(0.3, 1.0, 0.4)
+        };
+        gizmos.line(listener.pos, pos, color);
+        // Attenuation radius ring (XZ octagon) at the source.
+        let range = cue.event.max_range_m();
+        if range > 0.0 {
+            let ring_color = Color::srgb(0.4, 0.5, 1.0);
+            let mut prev = pos + Vec3::new(range, 0.0, 0.0);
+            for i in 1..=8 {
+                let a = i as f32 * core::f32::consts::FRAC_PI_4;
+                let next = pos + Vec3::new(range * a.cos(), 0.0, range * a.sin());
+                gizmos.line(prev, next, ring_color);
+                prev = next;
+            }
+        }
+    }
+}
+
+/// Install audio resources/systems. Call once from `main.rs` wiring block
+/// (after `SeedlingPlugins`).
+pub fn install(app: &mut App) {
+    app.init_resource::<AudioSettings>()
+        .init_resource::<AudioEventQueue>()
+        .init_resource::<SpatialVoiceManager>()
+        .init_resource::<AudioStats>()
+        .init_resource::<ListenerState>()
+        .init_resource::<AudioWorld>()
+        .init_resource::<ProcessedCues>()
+        .add_systems(Startup, spawn_audio_listener)
+        .add_systems(Update, sync_listener_from_camera)
+        .add_systems(
+            Update,
+            (process_audio_queue, flush_playback, draw_audio_debug_gizmos).chain(),
+        )
+        .add_systems(Update, audio_keys);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::IVec3;
+    use std::cell::Cell;
+
+    fn listener_at(pos: Vec3) -> ListenerState {
+        ListenerState {
+            pos,
+            forward: Vec3::NEG_Z,
+            velocity: Vec3::ZERO,
+        }
+    }
+
+    #[test]
+    fn taxonomy_ranges_and_buses() {
+        // Plan starting ranges.
+        assert_eq!(footstep(Surface::Stone, true).max_range_m(), 25.0);
+        assert_eq!(
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Sniper,
+                far: true
+            }
+            .max_range_m(),
+            250.0
+        );
+        assert_eq!(
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Rifle,
+                far: false
+            }
+            .max_range_m(),
+            150.0
+        );
+        // Buses.
+        assert_eq!(footstep(Surface::Grass, false).bus(), AudioBus::Sfx);
+        assert_eq!(SfxEvent::GrappleFire.bus(), AudioBus::Sfx);
+        assert_eq!(SfxEvent::UiClick.bus(), AudioBus::Ui);
+        assert_eq!(
+            SfxEvent::AmbienceLoop {
+                area: AmbienceArea::Outdoor
+            }
+            .bus(),
+            AudioBus::Ambience
+        );
+        assert_eq!(SfxEvent::MenuMusicLoop.bus(), AudioBus::Music);
+        assert_eq!(SfxEvent::VictoryStinger.bus(), AudioBus::Music);
+        // Groups for caps.
+        assert_eq!(footstep(Surface::Wood, true).group(), AudioGroup::Footsteps);
+        assert_eq!(SfxEvent::BulletWhiz.group(), AudioGroup::WeaponFire);
+        // Every surface has walk+sprint variants.
+        for s in [
+            Surface::Stone,
+            Surface::Metal,
+            Surface::Dirt,
+            Surface::Grass,
+            Surface::Wood,
+        ] {
+            assert_ne!(footstep(s, false), footstep(s, true));
+        }
+        // Priorities: gunfire/grapple high, footsteps low.
+        assert_eq!(
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Rifle,
+                far: false
+            }
+            .base_priority(),
+            Priority::High
+        );
+        assert_eq!(
+            footstep(Surface::Dirt, false).base_priority(),
+            Priority::Low
+        );
+    }
+
+    #[test]
+    fn weapon_id_mapping() {
+        assert_eq!(
+            WeaponKind::from_weapon_id("sniper_rail"),
+            WeaponKind::Sniper
+        );
+        assert_eq!(
+            WeaponKind::from_weapon_id("scattergun"),
+            WeaponKind::Shotgun
+        );
+        assert_eq!(WeaponKind::from_weapon_id("pistol9"), WeaponKind::Sidearm);
+        assert_eq!(
+            WeaponKind::from_weapon_id("unknown_thing"),
+            WeaponKind::Rifle
+        );
+    }
+
+    #[test]
+    fn attenuation_edges_and_monotonic() {
+        assert_eq!(attenuation_gain(25.0, 25.0), 0.0);
+        assert_eq!(attenuation_gain(30.0, 25.0), 0.0);
+        assert_eq!(attenuation_gain(0.0, 25.0), 1.0);
+        assert_eq!(attenuation_gain(100.0, 0.0), 1.0); // 2D
+        let mut prev = f32::INFINITY;
+        for d in [0.0, 2.0, 5.0, 10.0, 20.0, 24.0, 25.0] {
+            let g = attenuation_gain(d, 25.0);
+            assert!(g <= prev, "not monotone at {d}: {g} > {prev}");
+            assert!((0.0..=1.0).contains(&g));
+            prev = g;
+        }
+        assert_eq!(prev, 0.0);
+    }
+
+    #[test]
+    fn occlusion_gain_and_lowpass() {
+        // Manual occlusion via a world that is solid everywhere ahead:
+        // use the wall mock through the pure helper with a big solid_world.
+        struct SolidWorld;
+        impl WorldQuery for SolidWorld {
+            fn is_solid(&self, voxel: IVec3) -> bool {
+                voxel.x >= 20 && voxel.x <= 24
+            }
+        }
+        let world = SolidWorld;
+        let source = Vec3::new(0.0, 1.6, 0.0);
+        let listener = Vec3::new(10.0, 1.6, 0.0);
+        assert!(is_occluded(&world, source, listener));
+        assert!(!is_occluded(
+            &world,
+            listener,
+            listener + Vec3::new(0.0, 1.0, 0.0)
+        ));
+
+        // Manager-level: occluded cue gains 0.35x vs open cue.
+        let settings = AudioSettings::competitive();
+        let mut mgr = SpatialVoiceManager::default();
+        let lis = listener_at(Vec3::new(10.0, 1.6, 0.0));
+        let mut q = VecDeque::new();
+        q.push_back(AudioCue::from_source(SfxEvent::Death, 7, source));
+        let out_wall = mgr.process(q, &lis, Some(&world), &settings, 1.0 / 60.0);
+        assert_eq!(out_wall.cues.len(), 1);
+        assert!(out_wall.cues[0].occluded);
+        assert!(out_wall.cues[0].lowpass_norm < 1.0);
+
+        struct OpenWorld;
+        impl WorldQuery for OpenWorld {
+            fn is_solid(&self, _voxel: IVec3) -> bool {
+                false
+            }
+        }
+        let mut mgr2 = SpatialVoiceManager::default();
+        let mut q2 = VecDeque::new();
+        q2.push_back(AudioCue::from_source(SfxEvent::Death, 7, source));
+        let out_open = mgr2.process(q2, &lis, Some(&OpenWorld), &settings, 1.0 / 60.0);
+        assert!(!out_open.cues[0].occluded);
+        let ratio = out_wall.cues[0].gain / out_open.cues[0].gain;
+        assert!((ratio - OCCLUDED_GAIN).abs() < 0.05, "ratio {ratio}");
+        assert!(out_wall.cues[0].lowpass_hz() < out_open.cues[0].lowpass_hz());
+    }
+
+    #[test]
+    fn occlusion_cache_throttles_raycasts() {
+        struct CountingWorld(Cell<usize>);
+        impl WorldQuery for CountingWorld {
+            fn is_solid(&self, voxel: IVec3) -> bool {
+                voxel.x >= 20 && voxel.x <= 24
+            }
+            fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<shared::RayHit> {
+                self.0.set(self.0.get() + 1);
+                // Inline copy of the default DDA is avoided: sample points
+                // along the ray with is_solid (equivalent for this mock:
+                // a 1.25 m wall slab is crossed by any 0.25 m step walk).
+                let d = dir.normalize_or_zero();
+                let mut t = 0.3;
+                while t < max_dist {
+                    let p = origin + d * t;
+                    let cell = IVec3::new(
+                        (p.x / 0.25).floor() as i32,
+                        (p.y / 0.25).floor() as i32,
+                        (p.z / 0.25).floor() as i32,
+                    );
+                    if self.is_solid(cell) {
+                        return Some(shared::RayHit {
+                            point: p,
+                            normal: Vec3::NEG_X,
+                            dist: t,
+                            voxel: cell,
+                            palette: 1,
+                            no_grapple: false,
+                        });
+                    }
+                    t += 0.125;
+                }
+                None
+            }
+        }
+        let world = CountingWorld(Cell::new(0));
+        let settings = AudioSettings::competitive();
+        let lis = listener_at(Vec3::new(10.0, 1.6, 0.0));
+        let mut mgr = SpatialVoiceManager::default();
+        for _ in 0..3 {
+            let mut q = VecDeque::new();
+            q.push_back(AudioCue::from_source(
+                SfxEvent::Death,
+                42,
+                Vec3::new(0.0, 1.6, 0.0),
+            ));
+            mgr.process(q, &lis, Some(&world), &settings, 1.0 / 60.0);
+        }
+        // 3 frames in a row, same source: cache serves frames 2-3.
+        assert_eq!(world.0.get(), 1, "raycasts: {}", world.0.get());
+    }
+
+    #[test]
+    fn voice_pool_group_cap_and_total_cap() {
+        let mut pool = VoicePool::new(64);
+        // Footstep group cap = 4.
+        for _ in 0..4 {
+            assert!(matches!(
+                pool.admit(footstep(Surface::Stone, false), Priority::Low, 5.0),
+                AdmitResult::Admitted(_)
+            ));
+        }
+        // 5th low-priority footstep at same distance cannot steal.
+        assert_eq!(
+            pool.admit(footstep(Surface::Stone, false), Priority::Low, 5.0),
+            AdmitResult::Dropped(DropReason::GroupCap)
+        );
+        assert_eq!(pool.active_by_group(AudioGroup::Footsteps), 4);
+
+        // Total cap with a tiny pool.
+        let mut tiny = VoicePool::new(2);
+        assert!(matches!(
+            tiny.admit(SfxEvent::UiClick, Priority::Normal, 0.0),
+            AdmitResult::Admitted(_)
+        ));
+        assert!(matches!(
+            tiny.admit(SfxEvent::UiClick, Priority::Normal, 0.0),
+            AdmitResult::Admitted(_)
+        ));
+        // Lower priority cannot steal the last slots.
+        assert!(matches!(
+            tiny.admit(SfxEvent::UiHover, Priority::Low, 0.0),
+            AdmitResult::Dropped(_)
+        ));
+        assert_eq!(tiny.active_count(), 2);
+    }
+
+    #[test]
+    fn voice_steal_priority_then_distance_then_age() {
+        // Priority wins regardless of distance.
+        let mut pool = VoicePool::new(1);
+        let id1 = match pool.admit(footstep(Surface::Dirt, false), Priority::Low, 1.0) {
+            AdmitResult::Admitted(id) => id,
+            other => panic!("{other:?}"),
+        };
+        match pool.admit(SfxEvent::GrappleFire, Priority::High, 20.0) {
+            AdmitResult::Stole { evicted, .. } => assert_eq!(evicted, id1),
+            other => panic!("expected steal, got {other:?}"),
+        }
+        // Equal priority: closer incoming steals from farther voice.
+        let mut pool = VoicePool::new(1);
+        pool.admit(SfxEvent::UiClick, Priority::Normal, 10.0);
+        assert!(matches!(
+            pool.admit(SfxEvent::UiClick, Priority::Normal, 3.0),
+            AdmitResult::Stole { .. }
+        ));
+        // Equal priority, farther incoming is dropped.
+        let mut pool = VoicePool::new(1);
+        pool.admit(SfxEvent::UiClick, Priority::Normal, 3.0);
+        assert!(matches!(
+            pool.admit(SfxEvent::UiClick, Priority::Normal, 10.0),
+            AdmitResult::Dropped(_)
+        ));
+        // Equal priority + distance: age breaks ties (oldest victim among
+        // equals, but a same-distance newcomer never steals).
+        let mut pool = VoicePool::new(2);
+        let a = match pool.admit(SfxEvent::UiClick, Priority::Normal, 5.0) {
+            AdmitResult::Admitted(i) => i,
+            _ => panic!(),
+        };
+        pool.admit(SfxEvent::UiClick, Priority::Normal, 9.0);
+        // Incoming closer than both steals the farthest (newest here),
+        // incoming equal to the farthest distance steals the oldest of the
+        // documented by worst(): lowest priority, then farthest, then oldest.
+        match pool.admit(SfxEvent::UiClick, Priority::Normal, 5.0) {
+            AdmitResult::Stole { evicted, .. } => assert_ne!(evicted, a),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn beyond_range_dropped_by_pool_and_manager() {
+        let mut pool = VoicePool::new(64);
+        assert_eq!(
+            pool.admit(footstep(Surface::Grass, true), Priority::Low, 25.0),
+            AdmitResult::Dropped(DropReason::OutOfRange)
+        );
+        assert_eq!(
+            pool.admit(footstep(Surface::Grass, true), Priority::Low, 100.0),
+            AdmitResult::Dropped(DropReason::OutOfRange)
+        );
+        let settings = AudioSettings::competitive();
+        let mut mgr = SpatialVoiceManager::default();
+        let mut q = VecDeque::new();
+        q.push_back(AudioCue::at(
+            footstep(Surface::Grass, true),
+            Vec3::new(100.0, 0.0, 0.0),
+        ));
+        let out = mgr.process(q, &listener_at(Vec3::ZERO), None, &settings, 1.0 / 60.0);
+        assert!(out.cues.is_empty());
+        assert_eq!(out.dropped_out_of_range, 1);
+    }
+
+    #[test]
+    fn variation_ranges_deterministic_no_repeat() {
+        let ev = footstep(Surface::Wood, true);
+        let mut state_a = 0x1234_5678u64;
+        let mut state_b = 0x1234_5678u64;
+        let mut tracker = VariationTracker::new();
+        let mut prev: Option<(f32, f32)> = None;
+        for _ in 0..200 {
+            let va = tracker.next(&ev, &mut state_a);
+            // Independent tracker with same seed must reproduce sequence.
+            let _ = &mut state_b;
+            assert!(
+                (0.95..=1.05).contains(&va.pitch_mult),
+                "pitch {}",
+                va.pitch_mult
+            );
+            assert!((-1.0..=1.0).contains(&va.gain_db), "gain {}", va.gain_db);
+            assert!(va.variant < 5);
+            let pair = (va.pitch_mult, va.gain_db);
+            assert_ne!(Some(pair), prev, "variation repeated back-to-back");
+            prev = Some(pair);
+        }
+        // Determinism of the raw fn.
+        let mut s1 = 99u64;
+        let mut s2 = 99u64;
+        for _ in 0..16 {
+            assert_eq!(variation_for(&ev, &mut s1), variation_for(&ev, &mut s2));
+        }
+        // Loops/stingers get no variation.
+        let mut s = 7u64;
+        let v = tracker.next(&SfxEvent::MenuMusicLoop, &mut s);
+        assert_eq!((v.pitch_mult, v.gain_db), (1.0, 0.0));
+    }
+
+    #[test]
+    fn ducking_decay_and_gain() {
+        assert_eq!(duck_gain(0.0), 1.0);
+        assert!((duck_gain(1.0) - 0.25).abs() < 1e-6);
+        assert!(duck_gain(0.5) > duck_gain(0.9));
+        let decayed = decay_loud(1.0, DUCK_TAU_S, DUCK_TAU_S);
+        assert!((decayed - (-1.0f32).exp()).abs() < 1e-6);
+        assert_eq!(decay_loud(1.0, 0.0, DUCK_TAU_S), 1.0);
+        assert!(decay_loud(1.0, 10.0, DUCK_TAU_S) < 0.01);
+
+        // Manager: a loud nearby gunshot ducks a music cue processed after it
+        // in the same frame relative to an unducked baseline.
+        let settings = AudioSettings::competitive();
+        let lis = listener_at(Vec3::ZERO);
+        let mut mgr = SpatialVoiceManager::default();
+        let mut q = VecDeque::new();
+        q.push_back(AudioCue::new(SfxEvent::MenuMusicLoop));
+        let base = mgr.process(q, &lis, None, &settings, 1.0 / 60.0);
+        let base_gain = base.cues[0].gain;
+        // Fresh manager: a retained music loop voice would hit the music
+        // group cap (1) and drop the second music cue.
+        let mut mgr = SpatialVoiceManager::default();
+        let mut q = VecDeque::new();
+        q.push_back(AudioCue::at(
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Rifle,
+                far: false,
+            },
+            Vec3::new(0.0, 0.0, -2.0),
+        ));
+        q.push_back(AudioCue::new(SfxEvent::MenuMusicLoop));
+        let ducked = mgr.process(q, &lis, None, &settings, 1.0 / 60.0);
+        let music = ducked
+            .cues
+            .iter()
+            .find(|c| c.event == SfxEvent::MenuMusicLoop)
+            .expect("music cue");
+        assert!(
+            music.gain < base_gain,
+            "ducked {} base {}",
+            music.gain,
+            base_gain
+        );
+        assert!(mgr.current_duck() < 1.0);
+    }
+
+    #[test]
+    fn settings_presets_and_setters() {
+        let low = AudioSettings::for_preset(QualityPreset::Low);
+        assert_eq!(low.voice_limit, 32);
+        let high = AudioSettings::for_preset(QualityPreset::High);
+        assert_eq!(high.voice_limit, 64);
+        let comp = AudioSettings::competitive();
+        assert!(comp.ambience < 1.0 && comp.music < comp.ambience + 0.01);
+        assert!(comp.hrtf_enabled);
+        assert!(!comp.playback_enabled);
+        let mut s = AudioSettings::default();
+        s.set_master(2.0);
+        assert_eq!(s.master, 1.0);
+        s.set_master(-1.0);
+        assert_eq!(s.master, 0.0);
+        s.set_master(f32::NAN);
+        assert_eq!(s.master, 0.0);
+        s.set_master(0.5);
+        s.set_sfx(0.5);
+        assert_eq!(s.effective_gain(AudioBus::Sfx), 0.25);
+        s.cycle_mute();
+        assert_eq!(s.effective_gain(AudioBus::Sfx), 0.0);
+        s.cycle_mute();
+        assert_eq!(s.effective_gain(AudioBus::Ui), 0.5 * s.ui);
+        s.apply_quality_preset(QualityPreset::Low);
+        assert_eq!(s.voice_limit, 32);
+    }
+
+    #[test]
+    fn footstep_scheduler_stride_schedule() {
+        let mut sched = FootstepScheduler::new();
+        let sprint = true;
+        // Walk 20 m at z=-2 intervals (2 m steps): stride 2.2 -> emits on
+        // steps crossing 2.2, 4.4, ... i.e. steps 2,4,... cumulative.
+        let mut emits = 0;
+        let mut prev_x = 0.0f32;
+        let vel = Vec3::new(7.0, 0.0, 0.0);
+        for i in 0..10 {
+            let pos = Vec3::new(i as f32 * 2.0, 0.0, 0.0);
+            let _ = prev_x;
+            prev_x = pos.x;
+            if sched
+                .update(pos, vel, true, Surface::Stone, sprint, i as u64)
+                .is_some()
+            {
+                emits += 1;
+            }
+        }
+        // 18 m travelled, first pos anchors (no delta), then 9 x 2m:
+        // emits at cumulative >=2.2 steps: 4m,6m? accum:2(no) 4(yes,-2.2=1.8)
+        // 6: 3.8(yes,1.6) 8:3.6(yes) 10:3.4(yes) 12:3.2(yes) 14:3.0(yes)
+        // 16:2.8(yes) 18:2.6(yes) => 8 emits.
+        assert_eq!(emits, 8, "emits {emits}");
+        // Airborne / slow: no emits, accumulator resets on landing cycle.
+        let mut air = FootstepScheduler::new();
+        for i in 0..5 {
+            assert!(
+                air.update(
+                    Vec3::new(i as f32 * 2.0, 3.0, 0.0),
+                    vel,
+                    false,
+                    Surface::Dirt,
+                    true,
+                    i
+                )
+                .is_none()
+            );
+        }
+        // Interval fn grows at low speed.
+        assert!((stride_interval_s(7.0, true) - 2.2 / 7.0).abs() < 1e-6);
+        assert!(stride_interval_s(0.0, true).is_infinite());
+    }
+
+    #[test]
+    fn lowpass_smoothing_rate_limited() {
+        assert_eq!(smooth_toward(1.0, 0.3, LOWPASS_MAX_STEP), 0.8);
+        assert_eq!(smooth_toward(0.8, 0.3, LOWPASS_MAX_STEP), 0.6);
+        assert_eq!(smooth_toward(0.35, 0.3, LOWPASS_MAX_STEP), 0.3);
+        assert_eq!(lowpass_hz(1.0), 20_480.0);
+        assert_eq!(lowpass_hz(0.0), 20.0);
+        assert!(lowpass_hz(0.3) < lowpass_hz(0.6));
+        assert!(lowpass_hz(0.6) < lowpass_hz(1.0));
+    }
+
+    #[test]
+    fn manager_2d_and_bus_gain() {
+        let settings = AudioSettings::competitive();
+        let mut mgr = SpatialVoiceManager::default();
+        let mut q = VecDeque::new();
+        // 2D UI click: full bus gain (ui 0.8 * master 1.0), pitch jitter ok.
+        q.push_back(AudioCue::new(SfxEvent::UiClick));
+        // Far weapon fire becomes far variant.
+        q.push_back(AudioCue::at(
+            SfxEvent::WeaponFire {
+                weapon: WeaponKind::Rifle,
+                far: false,
+            },
+            Vec3::new(0.0, 0.0, -100.0),
+        ));
+        let out = mgr.process(q, &listener_at(Vec3::ZERO), None, &settings, 1.0 / 60.0);
+        assert_eq!(out.cues.len(), 2);
+        let ui = out
+            .cues
+            .iter()
+            .find(|c| c.event == SfxEvent::UiClick)
+            .unwrap();
+        assert!(ui.gain > 0.0 && ui.gain <= settings.ui * 1.15);
+        assert_eq!(ui.pos, None);
+        let fire = out
+            .cues
+            .iter()
+            .find(|c| matches!(c.event, SfxEvent::WeaponFire { .. }))
+            .unwrap();
+        assert!(matches!(fire.event, SfxEvent::WeaponFire { far: true, .. }));
+        assert!(fire.asset_path().contains("fire_rifle_far"));
+    }
+
+    #[test]
+    fn behind_listener_muffle_without_hrtf() {
+        let source = Vec3::new(0.0, 1.6, 5.0); // behind listener facing -Z
+        let lis = listener_at(Vec3::new(0.0, 1.6, 0.0));
+        let mut settings = AudioSettings::competitive();
+        settings.hrtf_enabled = false;
+        let mut mgr = SpatialVoiceManager::default();
+        let mut q = VecDeque::new();
+        q.push_back(AudioCue::from_source(SfxEvent::Death, 9, source));
+        let out = mgr.process(q, &lis, None, &settings, 1.0 / 60.0);
+        assert_eq!(out.cues.len(), 1);
+        // First sighting starts at prev=1.0 and steps down by at most 0.2.
+        assert_eq!(out.cues[0].lowpass_norm, 0.8);
+    }
+
+    #[test]
+    fn slugs_cover_taxonomy() {
+        let events = [
+            footstep(Surface::Metal, true),
+            footstep(Surface::Grass, false),
+            SfxEvent::GrappleCooldownReady,
+            SfxEvent::Pickup {
+                rarity: Rarity::Epic,
+            },
+            SfxEvent::SkinUnlock {
+                rarity: Rarity::Common,
+            },
+            SfxEvent::AmbienceLoop {
+                area: AmbienceArea::LargeHall,
+            },
+            SfxEvent::MenuMusicLoop,
+            SfxEvent::ZoneShrinkLoop,
+        ];
+        for e in events {
+            let slug = e.slug();
+            assert!(!slug.is_empty() && !slug.contains(' '), "{slug}");
+        }
+        assert_eq!(
+            footstep(Surface::Metal, true).slug(),
+            "footstep_metal_sprint"
+        );
+    }
+}

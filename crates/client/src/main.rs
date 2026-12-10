@@ -10,10 +10,11 @@ use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
 use bevy::window::WindowResolution;
 use bevy_seedling::prelude::*;
 
+#[allow(dead_code)] // pub API consumed by game/render agents post-merge
+mod audio;
 mod game;
 mod hud;
 mod render;
-
 #[derive(Resource, Default)]
 struct PerfOverlay {
     frames: u32,
@@ -131,5 +132,6 @@ fn main() {
     render::install(&mut app);
     game::install(&mut app);
     hud::install(&mut app);
+    audio::install(&mut app);
     app.run();
 }
