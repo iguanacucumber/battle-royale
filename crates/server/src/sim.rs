@@ -660,12 +660,21 @@ impl ServerSim {
                     continue;
                 }
             }
-            if entry.accepted_this_tick >= 2 {
+            // Arrival-rate budget: client sends every 2 ticks with last-3
+            // redundancy, and socket drains can deliver several batches in
+            // one window (scheduling bursts are legitimate). Duplicates are
+            // already filtered by seq above; the real flood guards are the
+            // seq-jump (>60) and queue-cap checks. Budget 16/window leaves
+            // huge headroom over the legit ~1 new input/tick average while
+            // still rejecting a genuine flood sender.
+            if entry.accepted_this_tick >= 16 {
                 entry.violations += 1;
-                eprintln!(
-                    "[server] player {id} input flood: >2 inputs/tick rejected (violation {})",
-                    entry.violations
-                );
+                if entry.violations <= 3 || entry.violations % 60 == 0 {
+                    eprintln!(
+                        "[server] player {id} input flood: >16 inputs/window rejected (violation {})",
+                        entry.violations
+                    );
+                }
                 continue;
             }
             if entry.input_queue.len() >= cap {

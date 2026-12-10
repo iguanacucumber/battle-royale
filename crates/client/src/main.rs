@@ -133,4 +133,3 @@ fn main() {
     hud::install(&mut app);
     app.run();
 }
-
