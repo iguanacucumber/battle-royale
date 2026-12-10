@@ -1,0 +1,897 @@
+//! Map validation: pure structural checks over a [`VoxelGrid`] plus spawn points.
+//!
+//! The library entry point is [`validate_map`]. It depends only on `shared`
+//! (`VoxelGrid`, `Vec3`), never on in-flight mapgen/map-format modules, so it
+//! can gate any generated or imported map before meshing/streaming exists.
+//!
+//! Spawn semantics (ASSUMPTION, documented for the integrator): a spawn
+//! `Vec3` is a *feet* position in world metres, matching
+//! `PlayerState::pos` (`eye_pos` adds 1.62 m). Its voxel cell is
+//! `VoxelGrid::world_to_voxel` (floor division by `VOXEL_SIZE` = 0.25 m).
+//!
+//! Complexity: let `N` be the voxel count and `S` the spawn count. Spawn
+//! checks are `O(S)` with small constants, the border / no-grapple / floating
+//! scans are `O(N)`, and reachability is two 6-neighbourhood BFS floods
+//! (`O(N)` time, `O(N)` visited + frontier memory). Reachability is skipped
+//! (with a warning) above [`MAX_REACHABILITY_VOXELS`] cells.
+
+use glam::{IVec3, Vec3};
+use shared::VoxelGrid;
+
+/// Solid ground is only accepted within this many voxels below the feet cell
+/// (4 voxels = 1.0 m of drop tolerance). Ground must be an in-grid solid;
+/// the implicit `y < 0` solid floor of `WorldQuery` does NOT count, so maps
+/// validate standalone.
+pub const SPAWN_GROUND_SEARCH_VOXELS: i32 = 4;
+
+/// Border rule height: every perimeter column must be solid for all
+/// `y in [0, min(BORDER_WALL_VOXELS, dims.y))` (8 voxels = 2.0 m), i.e. a
+/// continuous wall stack from the bottom of the grid. See `docs/MAP.md`.
+pub const BORDER_WALL_VOXELS: i32 = 8;
+
+/// Reachability floods are skipped above this many cells (offline `bool` +
+/// queue memory guard). The rest of the checks always run.
+pub const MAX_REACHABILITY_VOXELS: usize = 64_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapIssueKind {
+    EmptyMap,
+    SpawnOutOfBounds,
+    SpawnNoGround,
+    SpawnLowHeadroom,
+    SpawnInsideSolid,
+    BorderOpen,
+    ExcessNoGrapple,
+    UnreachableVoid,
+    FloatingVoxel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapIssue {
+    pub severity: Severity,
+    pub kind: MapIssueKind,
+    /// Offending voxel for spawn/border/floating issues (spawn cell for
+    /// spawn issues), first offending cell for summarised scans, or `None`
+    /// for whole-map issues (empty map, no-grapple ratio).
+    pub voxel: Option<IVec3>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapValidationConfig {
+    /// Non-solid voxels required from the feet cell upward. Default 8
+    /// (2.0 m, covers the 1.8 m capsule). Cells above the grid top count as
+    /// open sky, so only an in-grid solid blocker fails this check.
+    pub spawn_headroom_voxels: i32,
+    /// Warn when `no_grapple solids / solid voxels` exceeds this ratio.
+    pub max_no_grapple_ratio: f32,
+    pub check_border: bool,
+}
+
+impl Default for MapValidationConfig {
+    fn default() -> Self {
+        Self {
+            spawn_headroom_voxels: 8,
+            max_no_grapple_ratio: 0.5,
+            check_border: true,
+        }
+    }
+}
+
+fn idx(dims: IVec3, x: i32, y: i32, z: i32) -> usize {
+    (x + y * dims.x + z * dims.x * dims.y) as usize
+}
+
+fn decode(dims: IVec3, i: usize) -> IVec3 {
+    let plane = (dims.x * dims.y) as usize;
+    let z = (i / plane) as i32;
+    let rem = i % plane;
+    IVec3::new(
+        (rem % dims.x as usize) as i32,
+        (rem / dims.x as usize) as i32,
+        z,
+    )
+}
+
+fn is_solid(grid: &VoxelGrid, v: IVec3) -> bool {
+    grid.get(v) != 0
+}
+
+fn in_bounds(grid: &VoxelGrid, v: IVec3) -> bool {
+    v.x >= 0 && v.y >= 0 && v.z >= 0 && v.x < grid.dims.x && v.y < grid.dims.y && v.z < grid.dims.z
+}
+
+/// BFS over non-solid cells (6-neighbourhood) from `seeds`, confined to the
+/// grid. Returns the visited mask; `false` for solid cells.
+fn flood_reachable(grid: &VoxelGrid, seeds: &[usize]) -> Vec<bool> {
+    let dims = grid.dims;
+    let plane = (dims.x * dims.y) as usize;
+    let mut visited = vec![false; grid.voxels.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut head = 0usize;
+    for &s in seeds {
+        if s < visited.len() && !visited[s] && grid.voxels[s] == 0 {
+            visited[s] = true;
+            queue.push(s);
+        }
+    }
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        let c = decode(dims, cur);
+        // saturating_*: the unused entries at grid faces are guarded by `ok`.
+        let neighbours: [(bool, usize); 6] = [
+            (c.x + 1 < dims.x, cur.saturating_add(1)),
+            (c.x > 0, cur.saturating_sub(1)),
+            (c.y + 1 < dims.y, cur.saturating_add(dims.x as usize)),
+            (c.y > 0, cur.saturating_sub(dims.x as usize)),
+            (c.z + 1 < dims.z, cur.saturating_add(plane)),
+            (c.z > 0, cur.saturating_sub(plane)),
+        ];
+        for (ok, n) in neighbours {
+            if ok && !visited[n] && grid.voxels[n] == 0 {
+                visited[n] = true;
+                queue.push(n);
+            }
+        }
+    }
+    visited
+}
+
+/// Validate `grid` against the supplied spawn points (feet positions, world
+/// metres). An empty `spawns` slice validates structure only: border,
+/// no-grapple ratio and floating-voxel checks still run, spawn checks and
+/// reachability are skipped.
+pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig) -> Vec<MapIssue> {
+    let mut issues: Vec<MapIssue> = Vec::new();
+    let dims = grid.dims;
+
+    // -- whole-map sanity -------------------------------------------------
+    if dims.x <= 0 || dims.y <= 0 || dims.z <= 0 {
+        issues.push(MapIssue {
+            severity: Severity::Error,
+            kind: MapIssueKind::EmptyMap,
+            voxel: None,
+            message: format!("grid dims {dims:?} are non-positive"),
+        });
+        return issues;
+    }
+    let expected = (dims.x as usize)
+        .checked_mul(dims.y as usize)
+        .and_then(|n| n.checked_mul(dims.z as usize));
+    if expected != Some(grid.voxels.len()) || expected != Some(grid.no_grapple.len()) {
+        issues.push(MapIssue {
+            severity: Severity::Error,
+            kind: MapIssueKind::EmptyMap,
+            voxel: None,
+            message: format!(
+                "grid storage inconsistent with dims {dims:?}: voxels.len()={}, no_grapple.len()={}",
+                grid.voxels.len(),
+                grid.no_grapple.len()
+            ),
+        });
+        return issues;
+    }
+    let n_cells = grid.voxels.len();
+    let solid_count = grid.voxels.iter().filter(|&&v| v != 0).count();
+    if solid_count == 0 {
+        issues.push(MapIssue {
+            severity: Severity::Error,
+            kind: MapIssueKind::EmptyMap,
+            voxel: None,
+            message: "grid contains no solid voxels".to_string(),
+        });
+        return issues;
+    }
+
+    // -- spawns ------------------------------------------------------------
+    for (i, spawn) in spawns.iter().enumerate() {
+        let cell = VoxelGrid::world_to_voxel(*spawn);
+        if !in_bounds(grid, cell) {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnOutOfBounds,
+                voxel: Some(cell),
+                message: format!(
+                    "spawn {i} at {spawn:?} (cell {cell:?}) is outside grid dims {dims:?}"
+                ),
+            });
+            continue;
+        }
+        if is_solid(grid, cell) {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnInsideSolid,
+                voxel: Some(cell),
+                message: format!("spawn {i} at {spawn:?} (cell {cell:?}) is inside a solid voxel"),
+            });
+            continue; // ground/headroom would only cascade from this
+        }
+        let has_ground = (1..=SPAWN_GROUND_SEARCH_VOXELS).any(|dy| {
+            let y = cell.y - dy;
+            y >= 0 && is_solid(grid, IVec3::new(cell.x, y, cell.z))
+        });
+        if !has_ground {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnNoGround,
+                voxel: Some(cell),
+                message: format!(
+                    "spawn {i} at {spawn:?} (cell {cell:?}) has no solid voxel within \
+                     {SPAWN_GROUND_SEARCH_VOXELS} voxels below it"
+                ),
+            });
+        }
+        let headroom = cfg.spawn_headroom_voxels.max(0);
+        let blocker = (0..headroom).find_map(|dy| {
+            let y = cell.y + dy;
+            // Above the grid top is open sky, never a blocker.
+            if y < dims.y && is_solid(grid, IVec3::new(cell.x, y, cell.z)) {
+                Some(IVec3::new(cell.x, y, cell.z))
+            } else {
+                None
+            }
+        });
+        if let Some(b) = blocker {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnLowHeadroom,
+                voxel: Some(cell),
+                message: format!(
+                    "spawn {i} at {spawn:?} (cell {cell:?}) needs {headroom} non-solid voxels \
+                     of headroom but cell {b:?} is solid"
+                ),
+            });
+        }
+    }
+
+    // -- border ------------------------------------------------------------
+    if cfg.check_border {
+        let required = BORDER_WALL_VOXELS.min(dims.y);
+        let mut open_count = 0usize;
+        let mut total = 0usize;
+        let mut first_open: Option<IVec3> = None;
+        for z in 0..dims.z {
+            for x in 0..dims.x {
+                if x != 0 && z != 0 && x != dims.x - 1 && z != dims.z - 1 {
+                    continue;
+                }
+                total += 1;
+                let enclosed = (0..required).all(|y| is_solid(grid, IVec3::new(x, y, z)));
+                if !enclosed {
+                    open_count += 1;
+                    if first_open.is_none() {
+                        first_open = Some(IVec3::new(x, 0, z));
+                    }
+                }
+            }
+        }
+        if open_count > 0 {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::BorderOpen,
+                voxel: first_open,
+                message: format!(
+                    "{open_count} of {total} perimeter columns are not solid for all \
+                     y in [0, {required}); border rule: continuous solid wall stack from y=0 \
+                     (BORDER_WALL_VOXELS={BORDER_WALL_VOXELS} voxels)"
+                ),
+            });
+        }
+    }
+
+    // -- no-grapple coverage ----------------------------------------------
+    let no_grapple_count = grid
+        .voxels
+        .iter()
+        .zip(grid.no_grapple.iter())
+        .filter(|pair| *pair.0 != 0 && *pair.1)
+        .count();
+    let ratio = no_grapple_count as f32 / solid_count as f32;
+    if ratio > cfg.max_no_grapple_ratio {
+        issues.push(MapIssue {
+            severity: Severity::Warning,
+            kind: MapIssueKind::ExcessNoGrapple,
+            voxel: None,
+            message: format!(
+                "no-grapple ratio {ratio:.3} ({no_grapple_count}/{solid_count} solid voxels) \
+                 exceeds max_no_grapple_ratio {:.3}; grapple anchors need non-NoGrapple surfaces",
+                cfg.max_no_grapple_ratio
+            ),
+        });
+    }
+
+    // -- floating voxels ---------------------------------------------------
+    // Heuristic: a column whose lowest solid voxel sits above y=0 has
+    // nothing solid below it in its column. Bridge/roof voxels over ground
+    // are not flagged (ground is below in the column); a truly floating
+    // chunk flags one candidate per column it covers. Summary only.
+    let mut floating_count = 0usize;
+    let mut first_floating: Option<IVec3> = None;
+    for z in 0..dims.z {
+        for x in 0..dims.x {
+            if let Some(y) = (0..dims.y).find(|&y| is_solid(grid, IVec3::new(x, y, z))) {
+                if y > 0 {
+                    floating_count += 1;
+                    if first_floating.is_none() {
+                        first_floating = Some(IVec3::new(x, y, z));
+                    }
+                }
+            }
+        }
+    }
+    if floating_count > 0 {
+        issues.push(MapIssue {
+            severity: Severity::Warning,
+            kind: MapIssueKind::FloatingVoxel,
+            voxel: first_floating,
+            message: format!(
+                "{floating_count} column(s) have their lowest solid voxel above y=0 with no \
+                 solid below in the column (heuristic; platforms intended to float will \
+                 false-positive)"
+            ),
+        });
+    }
+
+    // -- reachability -------------------------------------------------------
+    // Enclosed unreachable air = non-solid cells reached by neither the
+    // flood from the first spawn nor a flood from the grid boundary
+    // (exterior-connected air). Reported as one summarised warning.
+    if let Some(first) = spawns.first() {
+        let cell = VoxelGrid::world_to_voxel(*first);
+        if in_bounds(grid, cell) && !is_solid(grid, cell) {
+            if n_cells > MAX_REACHABILITY_VOXELS {
+                issues.push(MapIssue {
+                    severity: Severity::Warning,
+                    kind: MapIssueKind::UnreachableVoid,
+                    voxel: None,
+                    message: format!(
+                        "reachability check skipped: grid has {n_cells} cells, above the \
+                         MAX_REACHABILITY_VOXELS={MAX_REACHABILITY_VOXELS} guard; void count unknown"
+                    ),
+                });
+            } else {
+                let spawn_seen = flood_reachable(grid, &[idx(dims, cell.x, cell.y, cell.z)]);
+                let mut exterior_seeds: Vec<usize> = Vec::new();
+                let mut i = 0usize;
+                for z in 0..dims.z {
+                    for y in 0..dims.y {
+                        for x in 0..dims.x {
+                            let on_boundary = x == 0
+                                || z == 0
+                                || y == 0
+                                || x == dims.x - 1
+                                || z == dims.z - 1
+                                || y == dims.y - 1;
+                            if on_boundary && grid.voxels[i] == 0 {
+                                exterior_seeds.push(i);
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                let exterior_seen = flood_reachable(grid, &exterior_seeds);
+                let mut void_count = 0usize;
+                let mut first_void: Option<IVec3> = None;
+                for i in 0..n_cells {
+                    if grid.voxels[i] == 0 && !spawn_seen[i] && !exterior_seen[i] {
+                        void_count += 1;
+                        if first_void.is_none() {
+                            first_void = Some(decode(dims, i));
+                        }
+                    }
+                }
+                if void_count > 0 {
+                    issues.push(MapIssue {
+                        severity: Severity::Warning,
+                        kind: MapIssueKind::UnreachableVoid,
+                        voxel: first_void,
+                        message: format!(
+                            "{void_count} non-solid cell(s) are fully enclosed: unreachable \
+                             from the first spawn and not connected to the grid boundary"
+                        ),
+                    });
+                }
+            }
+        }
+        // First spawn invalid: its spawn error(s) above already explain why
+        // reachability was skipped; do not cascade a void warning.
+    }
+
+    issues
+}
+
+// ===========================================================================
+// CLI layer (dump format shared by the `vox` writer and this reader;
+// see docs/MAP.md)
+// ===========================================================================
+
+const USAGE: &str = "\
+usage: tools mapcheck <dumpfile> [spawnfile]
+
+Validate a voxel map dump. Prints issues grouped by severity.
+Exit code: 0 = no errors (warnings allowed), 1 = at least one error,
+2 = usage / IO / format error.
+
+Without a spawnfile the map is validated structurally only (border,
+no-grapple ratio, floating voxels): spawn checks and reachability are
+skipped and the output says so.
+
+Dump format (written by `tools vox <file.vox> [out.dump]`):
+  little-endian i32 x, y, z (dims.x, dims.y, dims.z), then dims.x*dims.y*dims.z
+  voxel bytes row-major (x + y*dims.x + z*dims.x*dims.y, 0 = empty), then
+  the same number of no_grapple bytes (0/1). Length must match exactly.
+  Palette and .vox colours beyond grid palette ids are not stored.
+
+ASSUMPTION (spawnfile format; pending mapgen agent):
+  UTF-8 text, one spawn per non-blank, non-`#` line as `x y z`
+  (feet position, world metres, finite floats).";
+
+/// Header size of the dump format: 3 x `i32` LE grid dims.
+pub const DUMP_HEADER_BYTES: usize = 12;
+
+/// Serialize a grid to the dump format (see [`USAGE`]). This is the write
+/// side of the format the `vox` CLI uses for its optional `[out.dump]`
+/// argument, so a `.vox` import (`parse_vox` in `crate`) can be piped into
+/// `mapcheck` without an intermediate format. Palette is not included.
+pub fn dump_bytes(grid: &VoxelGrid) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DUMP_HEADER_BYTES + grid.voxels.len() + grid.no_grapple.len());
+    for d in [grid.dims.x, grid.dims.y, grid.dims.z] {
+        out.extend_from_slice(&d.to_le_bytes());
+    }
+    out.extend_from_slice(&grid.voxels);
+    out.extend(grid.no_grapple.iter().map(|&ng| u8::from(ng)));
+    out
+}
+
+/// Write [`dump_bytes`] for `grid` to `path`; returns the byte length.
+pub fn write_dump(grid: &VoxelGrid, path: &std::path::Path) -> std::io::Result<usize> {
+    let bytes = dump_bytes(grid);
+    std::fs::write(path, &bytes)?;
+    Ok(bytes.len())
+}
+
+/// Parse the dump format written by [`dump_bytes`]; see [`USAGE`].
+pub fn parse_dump_bytes(data: &[u8]) -> Result<VoxelGrid, String> {
+    if data.len() < 12 {
+        return Err(format!(
+            "dump too short: need at least 12 header bytes, got {}",
+            data.len()
+        ));
+    }
+    let rd =
+        |off: usize| i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+    let dims = IVec3::new(rd(0), rd(4), rd(8));
+    if dims.x <= 0 || dims.y <= 0 || dims.z <= 0 {
+        return Err(format!("dump dims {dims:?} are non-positive"));
+    }
+    let n = (dims.x as usize)
+        .checked_mul(dims.y as usize)
+        .and_then(|v| v.checked_mul(dims.z as usize))
+        .ok_or_else(|| format!("dump dims {dims:?} overflow voxel count"))?;
+    let expected = n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(12))
+        .ok_or_else(|| "dump expected length overflows".to_string())?;
+    if data.len() < expected {
+        return Err(format!(
+            "dump truncated: dims {dims:?} require {expected} bytes, got {}",
+            data.len()
+        ));
+    }
+    if data.len() > expected {
+        return Err(format!(
+            "dump has trailing bytes: dims {dims:?} require exactly {expected} bytes, got {} \
+             (dump format may have drifted from the `vox` writer)",
+            data.len()
+        ));
+    }
+    Ok(VoxelGrid {
+        dims,
+        voxels: data[12..12 + n].to_vec(),
+        no_grapple: data[12 + n..12 + 2 * n].iter().map(|&b| b != 0).collect(),
+    })
+}
+
+/// Parse the ASSUMPTION spawnfile format; see [`USAGE`].
+pub fn parse_spawns_text(text: &str) -> Result<Vec<Vec3>, String> {
+    let mut spawns = Vec::new();
+    for (lineno, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "spawnfile line {}: expected `x y z`, got `{line}`",
+                lineno + 1
+            ));
+        }
+        let mut xyz = [0.0f32; 3];
+        for (slot, part) in xyz.iter_mut().zip(parts.iter()) {
+            let v: f32 = part
+                .parse()
+                .map_err(|_| format!("spawnfile line {}: `{part}` is not a float", lineno + 1))?;
+            if !v.is_finite() {
+                return Err(format!(
+                    "spawnfile line {}: `{part}` is not finite",
+                    lineno + 1
+                ));
+            }
+            *slot = v;
+        }
+        spawns.push(Vec3::new(xyz[0], xyz[1], xyz[2]));
+    }
+    Ok(spawns)
+}
+
+fn format_voxel(v: Option<IVec3>) -> String {
+    match v {
+        Some(v) => format!("({},{},{})", v.x, v.y, v.z),
+        None => "-".to_string(),
+    }
+}
+
+/// `mapcheck` subcommand entry point. `args` excludes the `mapcheck` word.
+/// Returns the process exit code (0 pass, 1 errors found, 2 usage/IO/format).
+pub fn run_cli(args: &[String]) -> i32 {
+    match args.first().map(|s| s.as_str()) {
+        Some("-h") | Some("--help") | Some("help") => {
+            println!("{USAGE}");
+            return 0;
+        }
+        None => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+        _ => {}
+    }
+    if args.len() > 2 {
+        eprintln!("mapcheck: too many arguments\n{USAGE}");
+        return 2;
+    }
+    let dump_path = &args[0];
+    let data = match std::fs::read(dump_path) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("mapcheck: cannot read dump `{dump_path}`: {e}");
+            return 2;
+        }
+    };
+    let grid = match parse_dump_bytes(&data) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("mapcheck: {e}");
+            return 2;
+        }
+    };
+    let (spawns, structure_only) = if args.len() == 2 {
+        match std::fs::read_to_string(&args[1]) {
+            Ok(text) => match parse_spawns_text(&text) {
+                Ok(s) => (s, false),
+                Err(e) => {
+                    eprintln!("mapcheck: {e}");
+                    return 2;
+                }
+            },
+            Err(e) => {
+                eprintln!("mapcheck: cannot read spawnfile `{}`: {e}", args[1]);
+                return 2;
+            }
+        }
+    } else {
+        (Vec::new(), true)
+    };
+
+    let issues = validate_map(&grid, &spawns, &MapValidationConfig::default());
+    let errors: Vec<&MapIssue> = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .collect();
+    let warnings: Vec<&MapIssue> = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Warning)
+        .collect();
+
+    println!(
+        "mapcheck: {dump_path} dims={:?} spawns={}",
+        grid.dims,
+        spawns.len()
+    );
+    if structure_only {
+        println!(
+            "note: no spawnfile given; validating structure only \
+             (spawn checks and reachability skipped)"
+        );
+    }
+    println!("== Errors ({}) ==", errors.len());
+    for issue in &errors {
+        println!(
+            "- [{:?}] voxel {}: {}",
+            issue.kind,
+            format_voxel(issue.voxel),
+            issue.message
+        );
+    }
+    println!("== Warnings ({}) ==", warnings.len());
+    for issue in &warnings {
+        println!(
+            "- [{:?}] voxel {}: {}",
+            issue.kind,
+            format_voxel(issue.voxel),
+            issue.message
+        );
+    }
+    if errors.is_empty() {
+        println!(
+            "mapcheck: PASS ({} error(s), {} warning(s))",
+            errors.len(),
+            warnings.len()
+        );
+        0
+    } else {
+        println!(
+            "mapcheck: FAIL ({} error(s), {} warning(s))",
+            errors.len(),
+            warnings.len()
+        );
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn voxel_center(v: IVec3) -> Vec3 {
+        Vec3::new(
+            (v.x as f32 + 0.5) * shared::voxel::VOXEL_SIZE,
+            (v.y as f32 + 0.5) * shared::voxel::VOXEL_SIZE,
+            (v.z as f32 + 0.5) * shared::voxel::VOXEL_SIZE,
+        )
+    }
+
+    /// 16x16x16 arena: floor slab at y=0, perimeter walls solid y=0..8.
+    fn arena() -> VoxelGrid {
+        let mut g = VoxelGrid::empty(IVec3::new(16, 16, 16));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(15, 0, 15), 1);
+        for i in 0..16 {
+            for y in 0..8 {
+                g.set(IVec3::new(i, y, 0), 1);
+                g.set(IVec3::new(i, y, 15), 1);
+                g.set(IVec3::new(0, y, i), 1);
+                g.set(IVec3::new(15, y, i), 1);
+            }
+        }
+        g
+    }
+
+    fn spawn_at(v: IVec3) -> Vec3 {
+        voxel_center(v)
+    }
+
+    fn kinds(issues: &[MapIssue]) -> Vec<MapIssueKind> {
+        issues.iter().map(|i| i.kind).collect()
+    }
+
+    #[test]
+    fn good_arena_passes_clean() {
+        let g = arena();
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        assert_eq!(issues, Vec::new(), "issues: {issues:?}");
+    }
+
+    #[test]
+    fn spawn_inside_wall_is_error() {
+        let g = arena();
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(0, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SpawnInsideSolid),
+            "{issues:?}"
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == MapIssueKind::SpawnInsideSolid && i.severity == Severity::Error)
+        );
+    }
+
+    #[test]
+    fn floating_spawn_without_ground_is_error() {
+        let g = arena();
+        // Feet cell y=5: nearest solid below (floor y=0) is 5 voxels down,
+        // beyond SPAWN_GROUND_SEARCH_VOXELS=4.
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 5, 8))],
+            &MapValidationConfig::default(),
+        );
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SpawnNoGround),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn low_ceiling_is_error() {
+        let mut g = arena();
+        g.set(IVec3::new(8, 3, 8), 1);
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SpawnLowHeadroom),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn sealed_air_pocket_warns_unreachable_void() {
+        let mut g = arena();
+        let pocket = IVec3::new(10, 2, 10);
+        for d in [
+            IVec3::new(1, 0, 0),
+            IVec3::new(-1, 0, 0),
+            IVec3::new(0, 1, 0),
+            IVec3::new(0, -1, 0),
+            IVec3::new(0, 0, 1),
+            IVec3::new(0, 0, -1),
+        ] {
+            g.set(pocket + d, 1);
+        }
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(4, 1, 4))],
+            &MapValidationConfig::default(),
+        );
+        let void = issues
+            .iter()
+            .find(|i| i.kind == MapIssueKind::UnreachableVoid)
+            .expect("expected UnreachableVoid");
+        assert_eq!(void.severity, Severity::Warning);
+        assert_eq!(void.voxel, Some(pocket));
+    }
+
+    #[test]
+    fn all_no_grapple_warns_excess_no_grapple() {
+        let mut g = arena();
+        for z in 0..g.dims.z {
+            for y in 0..g.dims.y {
+                for x in 0..g.dims.x {
+                    let v = IVec3::new(x, y, z);
+                    if g.get(v) != 0 {
+                        g.set_no_grapple(v, true);
+                    }
+                }
+            }
+        }
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        let ng = issues
+            .iter()
+            .find(|i| i.kind == MapIssueKind::ExcessNoGrapple)
+            .expect("expected ExcessNoGrapple");
+        assert_eq!(ng.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn open_border_is_error() {
+        let mut g = arena();
+        for y in 0..8 {
+            g.set(IVec3::new(8, y, 0), 0);
+        }
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::BorderOpen),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn empty_map_is_single_error() {
+        let g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        let issues = validate_map(&g, &[], &MapValidationConfig::default());
+        assert_eq!(kinds(&issues), vec![MapIssueKind::EmptyMap]);
+        assert_eq!(issues[0].severity, Severity::Error);
+    }
+
+    #[test]
+    fn spawn_out_of_bounds_is_error() {
+        let g = arena();
+        let issues = validate_map(
+            &g,
+            &[Vec3::new(-10.0, 1.0, 2.0)],
+            &MapValidationConfig::default(),
+        );
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SpawnOutOfBounds),
+            "{issues:?}"
+        );
+    }
+
+    #[test]
+    fn floating_voxel_column_warns() {
+        let mut g = arena();
+        g.set(IVec3::new(8, 0, 8), 0); // remove column foundation
+        g.set(IVec3::new(8, 5, 8), 1); // lowest solid in column now floats at y=5
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(4, 1, 4))],
+            &MapValidationConfig::default(),
+        );
+        let f = issues
+            .iter()
+            .find(|i| i.kind == MapIssueKind::FloatingVoxel)
+            .expect("expected FloatingVoxel");
+        assert_eq!(f.severity, Severity::Warning);
+        assert_eq!(f.voxel, Some(IVec3::new(8, 5, 8)));
+    }
+
+    #[test]
+    fn dump_round_trip_and_spawnfile_parse() {
+        let g = arena();
+        let back = parse_dump_bytes(&dump_bytes(&g)).unwrap();
+        assert_eq!(back, g);
+        assert!(parse_dump_bytes(&dump_bytes(&g)[..20]).is_err());
+        let spawns = parse_spawns_text("# comment\n\n2.125 0.375 2.125\n").unwrap();
+        assert_eq!(spawns.len(), 1);
+        assert!(parse_spawns_text("1 2\n").is_err());
+        assert!(parse_spawns_text("nan 0 0\n").is_err());
+    }
+
+    #[test]
+    fn cli_exit_codes() {
+        let dir = std::env::temp_dir();
+        let stamp = format!("mapcheck-test-{}", std::process::id());
+        let dump = dir.join(format!("{stamp}-good.bin"));
+        let bad_dump = dir.join(format!("{stamp}-bad.bin"));
+        let spawnfile = dir.join(format!("{stamp}-spawns.txt"));
+        let g = arena();
+        std::fs::write(&dump, dump_bytes(&g)).unwrap();
+        let mut bad = arena();
+        for y in 0..8 {
+            bad.set(IVec3::new(8, y, 0), 0);
+        }
+        std::fs::write(&bad_dump, dump_bytes(&bad)).unwrap();
+        std::fs::write(&spawnfile, "2.125 0.375 2.125\n").unwrap();
+
+        let good_args = vec![
+            dump.to_string_lossy().into_owned(),
+            spawnfile.to_string_lossy().into_owned(),
+        ];
+        assert_eq!(run_cli(&good_args), 0);
+        // Structure-only mode (no spawnfile) also passes for the good map.
+        assert_eq!(run_cli(&[dump.to_string_lossy().into_owned()]), 0);
+        let bad_args = vec![bad_dump.to_string_lossy().into_owned()];
+        assert_eq!(run_cli(&bad_args), 1);
+        assert_eq!(run_cli(&["--help".to_string()]), 0);
+        assert_eq!(run_cli(&[]), 2);
+        let _ = std::fs::remove_file(&dump);
+        let _ = std::fs::remove_file(&bad_dump);
+        let _ = std::fs::remove_file(&spawnfile);
+    }
+}

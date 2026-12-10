@@ -1,0 +1,106 @@
+//! Standalone structural invariants for a small valid arena, asserted
+//! directly through `WorldQuery` / `VoxelGrid`.
+//!
+//! This test deliberately does NOT import the `tools` validator: the
+//! `shared` crate must not depend on `tools`. The same rules (in-bounds,
+//! clear feet cell, solid ground below, headroom above, enclosed border,
+//! low no-grapple ratio) are implemented for real in
+//! `crates/tools/src/mapcheck.rs`; here they are mirrored locally so the
+//! invariant is pinned on the frozen shared side too.
+
+use glam::{IVec3, Vec3};
+use shared::{VOXEL_SIZE, VoxelGrid, WorldQuery};
+
+fn voxel_center(v: IVec3) -> Vec3 {
+    Vec3::new(
+        (v.x as f32 + 0.5) * VOXEL_SIZE,
+        (v.y as f32 + 0.5) * VOXEL_SIZE,
+        (v.z as f32 + 0.5) * VOXEL_SIZE,
+    )
+}
+
+/// 16x16x16 arena: floor slab at y=0, perimeter walls solid y=0..8.
+fn arena() -> VoxelGrid {
+    let mut g = VoxelGrid::empty(IVec3::new(16, 16, 16));
+    g.fill_box(IVec3::new(0, 0, 0), IVec3::new(15, 0, 15), 1);
+    for i in 0..16 {
+        for y in 0..8 {
+            g.set(IVec3::new(i, y, 0), 1);
+            g.set(IVec3::new(i, y, 15), 1);
+            g.set(IVec3::new(0, y, i), 1);
+            g.set(IVec3::new(15, y, i), 1);
+        }
+    }
+    g
+}
+
+#[test]
+fn arena_spawns_have_ground_headroom_and_clear_cells() {
+    let grid = arena();
+    // Feet cells (y=1 stands on the y=0 floor slab). Doors to the tools
+    // validator defaults: headroom 8 voxels = 2.0 m, ground within 4 below.
+    let feet_cells = [
+        IVec3::new(8, 1, 8),
+        IVec3::new(3, 1, 3),
+        IVec3::new(12, 1, 12),
+        IVec3::new(3, 1, 12),
+    ];
+    for cell in feet_cells {
+        let spawn = voxel_center(cell);
+        assert_eq!(VoxelGrid::world_to_voxel(spawn), cell);
+        assert!(
+            cell.x >= 0
+                && cell.y >= 0
+                && cell.z >= 0
+                && cell.x < grid.dims.x
+                && cell.y < grid.dims.y
+                && cell.z < grid.dims.z,
+            "spawn cell {cell:?} out of bounds"
+        );
+        assert!(!grid.is_solid(cell), "spawn cell {cell:?} inside solid");
+        // Solid ground directly below (task rule: within a few voxels).
+        assert!(
+            grid.is_solid(IVec3::new(cell.x, cell.y - 1, cell.z)),
+            "no solid ground below {cell:?}"
+        );
+        // >= 8 non-solid voxels of headroom from the feet cell upward.
+        for dy in 0..8 {
+            let above = IVec3::new(cell.x, cell.y + dy, cell.z);
+            assert!(
+                above.y >= grid.dims.y || !grid.is_solid(above),
+                "blocked headroom at {above:?}"
+            );
+        }
+        // The shared ground probe agrees there is ground under the spawn.
+        assert!(grid.ground_height(spawn, spawn.y + 1.0).is_some());
+    }
+}
+
+#[test]
+fn arena_border_columns_solid_and_no_grapple_ratio_zero() {
+    let grid = arena();
+    // Border rule (tools validator): every perimeter column solid y in [0,8).
+    for z in 0..grid.dims.z {
+        for x in 0..grid.dims.x {
+            if x != 0 && z != 0 && x != grid.dims.x - 1 && z != grid.dims.z - 1 {
+                continue;
+            }
+            for y in 0..8 {
+                assert!(
+                    grid.is_solid(IVec3::new(x, y, z)),
+                    "open border column ({x},{z}) at y={y}"
+                );
+            }
+        }
+    }
+    let solid = grid.voxels.iter().filter(|&&v| v != 0).count();
+    let no_grapple = grid
+        .voxels
+        .iter()
+        .zip(grid.no_grapple.iter())
+        .filter(|pair| *pair.0 != 0 && *pair.1)
+        .count();
+    assert!(solid > 0);
+    assert_eq!(no_grapple, 0, "arena should have no NoGrapple solids");
+    assert!((no_grapple as f32 / solid as f32) <= 0.5);
+}

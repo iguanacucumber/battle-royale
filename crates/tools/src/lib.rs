@@ -12,6 +12,10 @@ use std::fmt;
 use glam::{IVec3, Vec3};
 use shared::{Config, PlayerInput, PlayerState, VoxelGrid};
 
+/// Map validation (`validate_map`, dump reader/writer, `mapcheck` CLI).
+/// See `docs/MAP.md`.
+pub mod mapcheck;
+
 // ---------------------------------------------------------------------------
 // Fake lag (jitter + loss extension of the skeleton LagQueue)
 // ---------------------------------------------------------------------------
