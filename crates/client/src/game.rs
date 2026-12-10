@@ -14,7 +14,7 @@
 //! locally in [`NetClient`]; replace with shared ClockSync post-merge.
 
 use crate::audio::{
-    footstep, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
+    AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind, footstep,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, PerspectiveProjection};
@@ -28,10 +28,10 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
+use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
 use shared::protocol::{
-    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
-    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
+    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
+    decode_server, dequantize_cm, dequantize_vel, encode_client,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -261,6 +261,7 @@ pub struct RemoteAssets {
     pub grip: Option<Handle<Mesh>>,
     pub unit: Option<Handle<Mesh>>,
     pub palette: Vec<Handle<StandardMaterial>>,
+    pub characters: Vec<WorldAssetRoot>,
     pub viewmodel_mat: Option<Handle<StandardMaterial>>,
     pub tracer_mat: Option<Handle<StandardMaterial>>,
 }
@@ -413,6 +414,7 @@ pub fn install(app: &mut App) {
 
 fn setup_visuals(
     mut commands: Commands,
+    server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut assets: ResMut<RemoteAssets>,
@@ -451,6 +453,27 @@ fn setup_visuals(
         emissive: Color::srgb(1.0, 0.7, 0.25).into(),
         ..default()
     });
+    // Downloaded CC0 Blocky Characters (assets/models/blocky-characters):
+    // one GLB skin per remote player slot (a-d rotate by player id).
+    for c in ['a', 'b', 'c', 'd'] {
+        assets.characters.push(WorldAssetRoot(
+            server.load(
+                bevy::gltf::GltfAssetLabel::Scene(0)
+                    .from_asset(format!("models/blocky-characters/character-{c}.glb")),
+            ),
+        ));
+    }
+    // Debug aid: BR_TEST_REMOTE=1 spawns one GLB character in front of the
+    // spawn camera (screenshot verification of scale/orientation).
+    if std::env::var("BR_TEST_REMOTE").is_ok() {
+        if let Some(scene_root) = assets.characters.first().cloned() {
+            commands.spawn((
+                scene_root,
+                Transform::from_xyz(32.0, 1.0, 28.0).with_scale(Vec3::splat(0.9)),
+                Name::new("TEST_REMOTE_glb"),
+            ));
+        }
+    }
     assets.viewmodel_mat = Some(vm_mat.clone());
     assets.tracer_mat = Some(tracer_mat.clone());
     assets.leg = Some(meshes.add(Cuboid::new(0.22, 0.75, 0.22)));
@@ -1174,6 +1197,40 @@ fn net_stats_tick(time: Res<Time>, mut net: ResMut<NetClient>, mut local: ResMut
 // ---------------------------------------------------------------------------
 
 fn spawn_remote(commands: &mut Commands, assets: &RemoteAssets, id: u16) -> Option<RemoteVisual> {
+    // Downloaded GLB characters preferred (rigid nodes root/torso/head/
+    // arms/legs in the file; procedural whole-body bob via root transform
+    // in update_remotes). Limb swing targets are invisible anchor
+    // entities kept so the existing animation code paths stay harmless.
+    if let Some(scene) = assets
+        .characters
+        .get(id as usize % assets.characters.len().max(1))
+        .filter(|_| !assets.characters.is_empty())
+    {
+        let root = commands
+            .spawn((
+                scene.clone(),
+                Transform::from_xyz(0.0, -100.0, 0.0).with_scale(Vec3::splat(0.9)),
+                Visibility::Inherited,
+                Name::new(format!("Remote{id}")),
+            ))
+            .id();
+        let anchor = |commands: &mut Commands| {
+            commands
+                .spawn((Transform::default(), ChildOf(root), Visibility::Hidden))
+                .id()
+        };
+        let leg_l = anchor(commands);
+        let leg_r = anchor(commands);
+        let arm_l = anchor(commands);
+        let arm_r = anchor(commands);
+        return Some(RemoteVisual {
+            root,
+            leg_l,
+            leg_r,
+            arm_l,
+            arm_r,
+        });
+    }
     let root = commands
         .spawn((
             Transform::from_xyz(0.0, -100.0, 0.0),

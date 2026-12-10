@@ -158,9 +158,19 @@ fn main() {
         "battle-royale client: Bevy 0.20.1, backends=VULKAN|GL, protocol v{}",
         shared::PROTOCOL_VERSION
     );
+    // Assets live in <repo>/assets. Bevy 0.20 resolves the asset folder
+    // relative to the executable by default (target/debug/assets), which
+    // breaks `cargo run` from the workspace root. Point it at the repo
+    // assets dir (compile-time manifest path; BR_ASSETS overrides).
+    let asset_folder = std::env::var("BR_ASSETS")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets").to_string());
     let mut app = App::new();
     app.add_plugins(
         DefaultPlugins
+            .set(bevy::asset::AssetPlugin {
+                file_path: asset_folder,
+                ..default()
+            })
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "Battle Royale (voxel)".into(),
