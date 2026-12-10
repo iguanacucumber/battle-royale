@@ -1,17 +1,21 @@
 //! Authoritative server simulation (pure-ish: no Bevy, no sockets).
 //!
 //! Owns per-player input queues, movement via the shared `step()` (never
-//! accepts a client position), lag-compensated hitscan, zone, match end and
-//! the stub wallet/shop. Transport (UDP, fake lag) lives in `main.rs`;
-//! bot clients for the headless harness live at the bottom of this file.
+//! accepts a client position), lag-compensated hitscan, zone, match end,
+//! the SQLite-backed wallet/shop (`server::store::SqliteStore` behind the
+//! shared `Store` trait), server-side ammo/reload enforcement, and the
+//! lobby/countdown/live/ended match state machine. Transport (UDP, fake
+//! lag) lives in `main.rs`; bot clients live at the bottom of this file.
 //!
 //! World: deterministic builder below (flat floor + cover/towers/stairs via
 //! the shared `VoxelGrid` API). NOTE: a shared `build_test_map` builder will
 //! replace `build_server_world` post-merge when the movement owner lands it;
 //! nothing here depends on builder internals beyond `WorldQuery`.
 
-use glam::{IVec3, Vec3};
+use glam::Vec3;
+use server::store::SqliteStore;
 use shared::combat::{apply_damage, weapon_damage};
+use shared::data::Store as _;
 use shared::movement::{GrapplePhase, MoveState, PlayerInput, PlayerState, step, validate_grapple};
 use shared::netcode::LagCompHistory;
 use shared::protocol::{
@@ -38,6 +42,31 @@ pub const WORLD_CENTER: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared test-map ce
 pub const GRAPPLE_TOWER_A: Vec3 = Vec3::new(9.0, 7.25, 9.0); // shared-map tower A platform centre
 /// Landmark grapple tower near map centre (bots aim here).
 pub const GRAPPLE_TOWER_B: Vec3 = Vec3::new(53.0, 6.25, 52.0); // shared-map tower B platform centre
+
+/// Match/lobby states carried by `LobbyUpdate.state`.
+pub const MATCH_STATE_LOBBY: u8 = 0;
+pub const MATCH_STATE_COUNTDOWN: u8 = 1;
+pub const MATCH_STATE_LIVE: u8 = 2;
+pub const MATCH_STATE_ENDED: u8 = 3;
+/// Countdown length in ticks (180 ticks = 3 s at 60 Hz).
+pub const COUNTDOWN_TICKS: u64 = 180;
+/// Deterministic match seed sent in `MatchStart`.
+pub const MATCH_SEED: u32 = 1337;
+/// Env var naming the SQLite file for the production (UDP) sim.
+pub const DB_ENV: &str = "BR_DB";
+/// Default SQLite file when [`DB_ENV`] is unset.
+pub const DEFAULT_DB_PATH: &str = "battle.db";
+
+pub fn default_db_path() -> String {
+    std::env::var(DB_ENV).unwrap_or_else(|_| DEFAULT_DB_PATH.to_string())
+}
+
+fn unix_day_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
 
 pub fn build_server_world() -> VoxelGrid {
     // One shared map for server sim, client meshing and client prediction
@@ -292,6 +321,23 @@ pub fn encode_server_chunked(msg: &ServerMsg) -> Vec<Vec<u8>> {
 // Players
 // ---------------------------------------------------------------------------
 
+/// Server-authoritative per-weapon ammo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponAmmo {
+    pub ammo_left: u32,
+    /// Tick at which the reload completes; `None` = not reloading.
+    pub reloading_until_tick: Option<u64>,
+}
+
+impl WeaponAmmo {
+    fn full(mag_size: u32) -> Self {
+        Self {
+            ammo_left: mag_size,
+            reloading_until_tick: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // addr/spawn_index are transport/API surface for main.rs
 pub struct PlayerEntry {
@@ -325,6 +371,13 @@ pub struct PlayerEntry {
     pub shots_hit: u32,
     pub kills: u32,
     pub spawn_index: usize,
+    /// Lobby ready flag (meaningful in Lobby/Ended states).
+    pub ready: bool,
+    /// Last weapon fired (or the default first weapon); manual `Reload`
+    /// targets this weapon.
+    pub current_weapon: String,
+    /// Per-weapon magazine state, keyed by weapon id.
+    pub ammo: HashMap<String, WeaponAmmo>,
 }
 
 impl PlayerEntry {
@@ -334,7 +387,16 @@ impl PlayerEntry {
         addr: Option<SocketAddr>,
         state: PlayerState,
         spawn_index: usize,
+        weapons: &[WeaponDef],
     ) -> Self {
+        let ammo = weapons
+            .iter()
+            .map(|w| (w.id.clone(), WeaponAmmo::full(w.mag_size)))
+            .collect();
+        let current_weapon = weapons
+            .first()
+            .map(|w| w.id.clone())
+            .unwrap_or_else(|| "rifle".to_string());
         Self {
             id,
             name,
@@ -360,6 +422,9 @@ impl PlayerEntry {
             shots_hit: 0,
             kills: 0,
             spawn_index,
+            ready: false,
+            current_weapon,
+            ammo,
         }
     }
 }
@@ -380,23 +445,86 @@ pub struct ServerSim {
     pub history: LagCompHistory,
     pub weapons: Vec<WeaponDef>,
     pub skins: Vec<SkinDef>,
-    /// Stub economy: seeded 1000 tokens/player. Post-merge wiring: replace
-    /// with the economy owner's `Store` trait impl (SQLite) behind this
-    /// same check; `ShopPurchase` validation logic stays identical.
-    pub wallet: HashMap<String, u64>,
-    pub owned: HashMap<u16, Vec<String>>,
+    /// Wallet/inventory persistence (shared `Store` trait, SQLite impl).
+    /// Player key is the decimal player id, as in the former stub wallet.
+    /// `Mutex` because rusqlite's `Connection` is `Send` but not `Sync`,
+    /// and the Bevy `Resource` wrapping this sim requires `Sync`; the
+    /// lock is only ever held for one short store call.
+    pub store: std::sync::Mutex<SqliteStore>,
     pub match_ended: bool,
     pub death_count: u64,
+    /// Lobby state machine: 0=Lobby, 1=Countdown, 2=Live, 3=Ended.
+    pub match_state: u8,
+    /// Ticks left in Countdown; 0 outside Countdown.
+    pub countdown_ticks: u64,
+    /// Unix-day number at sim construction (0 for tests/bots). Shop/audit
+    /// day = `day_offset + tick_count / (tick_rate * 86400)`; at the
+    /// default 60 Hz that is `day_offset + tick_count / (60 * 86400)`.
+    pub day_offset: u64,
     next_id: u16,
     snapshot_round: u64,
+    /// Messages generated outside a handler return path (join/leave lobby
+    /// broadcasts from `add_player`/`remove_player`); drained at the head
+    /// of `handle_client_msg`/`tick` returns.
+    pending_out: Vec<Outgoing>,
 }
 
 impl ServerSim {
+    /// Production UDP entry point: file-backed store from `BR_DB` env
+    /// (default [`DEFAULT_DB_PATH`]), lobby state machine, real unix-day
+    /// offset. Used only by `main.rs` — tests and the bot harness must use
+    /// [`Self::with_data`]/[`Self::with_store`] (in-memory, no file DB).
+    #[allow(dead_code)]
     pub fn new() -> Self {
-        Self::with_data(load_config(), load_weapons(), load_skins())
+        Self::new_with_lobby()
     }
 
-    pub fn with_data(mut cfg: Config, weapons: Vec<WeaponDef>, skins: Vec<SkinDef>) -> Self {
+    /// Lobby-state sim with a file-backed store (production UDP path).
+    pub fn new_with_lobby() -> Self {
+        let path = default_db_path();
+        let store =
+            SqliteStore::open(&path).unwrap_or_else(|e| panic!("open sqlite store {path}: {e}"));
+        let mut sim = Self::with_lobby_store(load_config(), load_weapons(), load_skins(), store);
+        sim.day_offset = unix_day_now();
+        sim
+    }
+
+    /// In-memory store, starting **Live** (state 2): the compat path for
+    /// unit tests and the bot harness, whose setups drive ticks/movement
+    /// directly without a lobby ready flow. Day offset 0.
+    pub fn with_data(cfg: Config, weapons: Vec<WeaponDef>, skins: Vec<SkinDef>) -> Self {
+        let store = SqliteStore::open_in_memory().expect("in-memory sqlite store opens");
+        Self::with_store(cfg, weapons, skins, store)
+    }
+
+    /// Given store, starting **Live** (state 2) — see [`Self::with_data`].
+    pub fn with_store(
+        cfg: Config,
+        weapons: Vec<WeaponDef>,
+        skins: Vec<SkinDef>,
+        store: SqliteStore,
+    ) -> Self {
+        Self::build(cfg, weapons, skins, store, MATCH_STATE_LIVE)
+    }
+
+    /// Given store, starting in **Lobby** (state 0) — production UDP path;
+    /// players Ready up, then Countdown -> Live (`MatchStart`).
+    pub fn with_lobby_store(
+        cfg: Config,
+        weapons: Vec<WeaponDef>,
+        skins: Vec<SkinDef>,
+        store: SqliteStore,
+    ) -> Self {
+        Self::build(cfg, weapons, skins, store, MATCH_STATE_LOBBY)
+    }
+
+    fn build(
+        mut cfg: Config,
+        weapons: Vec<WeaponDef>,
+        skins: Vec<SkinDef>,
+        store: SqliteStore,
+        match_state: u8,
+    ) -> Self {
         // Test-map scale: plan config assumes the final 400 m map (200 m
         // start radius would never threaten a 64 m map). 40 m start keeps
         // the zone meaningful here; remove when the real map lands.
@@ -411,13 +539,28 @@ impl ServerSim {
             history: LagCompHistory::default(),
             weapons,
             skins,
-            wallet: HashMap::new(),
-            owned: HashMap::new(),
+            store: std::sync::Mutex::new(store),
             match_ended: false,
             death_count: 0,
+            match_state,
+            countdown_ticks: 0,
+            day_offset: 0,
             next_id: 1,
             snapshot_round: 0,
+            pending_out: Vec::new(),
         }
+    }
+
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, SqliteStore> {
+        self.store.lock().expect("store mutex poisoned")
+    }
+
+    /// Current shop/audit day: `day_offset + tick_count / (60*86400)` at
+    /// the default tick rate (server-day counter starting at day 0 for
+    /// tests; `new()` offsets it by the real unix day at startup).
+    pub fn current_day(&self) -> u64 {
+        let ticks_per_day = u64::from(self.cfg.tick_rate.max(1)) * 86_400;
+        self.day_offset + self.tick_count / ticks_per_day
     }
 
     pub fn server_time(&self) -> f32 {
@@ -443,27 +586,160 @@ impl ServerSim {
         let spawn_index = self.players.len();
         let (pos, yaw) = spawn_position_for(spawn_index);
         let state = PlayerState::spawn(pos, yaw, &self.cfg);
-        self.players
-            .insert(id, PlayerEntry::new(id, name, addr, state, spawn_index));
-        self.wallet.insert(id.to_string(), 1000);
-        self.owned.insert(id, Vec::new());
+        let weapons = self.weapons.clone();
+        self.players.insert(
+            id,
+            PlayerEntry::new(id, name, addr, state, spawn_index, &weapons),
+        );
+        // Join-grant: a fresh wallet (balance 0) receives the 1000-token
+        // starting balance exactly once; returning players keep theirs.
+        let key = id.to_string();
+        let day = self.current_day();
+        {
+            let mut store = self.lock_store();
+            if store.balance(&key) == 0
+                && let Err(e) = store.grant(&key, 1000, "join-grant", day)
+            {
+                eprintln!("[server] join-grant for player {id} failed: {e}");
+            }
+        }
+        let update = self.lobby_broadcast();
+        self.pending_out.extend(update);
         Some(id)
     }
 
     #[allow(dead_code)] // API for transport disconnect handling
     pub fn remove_player(&mut self, id: u16) {
         self.players.remove(&id);
-        self.wallet.remove(&id.to_string());
-        self.owned.remove(&id);
+        // Wallet/owned rows persist in the store (keyed by player id);
+        // they are deliberately not deleted on disconnect.
+        let update = self.lobby_broadcast();
+        self.pending_out.extend(update);
     }
 
     pub fn player(&self, id: u16) -> Option<&PlayerEntry> {
         self.players.get(&id)
     }
 
-    #[allow(dead_code)] // used by tests / future economy wiring
+    #[allow(dead_code)] // used by tests / economy wiring
     pub fn wallet_balance(&self, id: u16) -> u64 {
-        self.wallet.get(&id.to_string()).copied().unwrap_or(0)
+        self.lock_store().balance(&id.to_string())
+    }
+
+    #[allow(dead_code)]
+    pub fn owned_skins(&self, id: u16) -> Vec<String> {
+        self.lock_store().owned(&id.to_string())
+    }
+
+    // -- lobby helpers ------------------------------------------------------
+
+    fn lobby_broadcast(&self) -> Vec<Outgoing> {
+        let ready: Vec<u16> = self
+            .players
+            .values()
+            .filter(|p| p.ready)
+            .map(|p| p.id)
+            .collect();
+        let total = self.players.len() as u16;
+        let state = self.match_state;
+        self.players
+            .keys()
+            .map(|&to| {
+                Outgoing::new(
+                    to,
+                    ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
+                        ready: ready.clone(),
+                        total,
+                        state,
+                    }),
+                )
+            })
+            .collect()
+    }
+
+    fn all_ready(&self) -> bool {
+        !self.players.is_empty() && self.players.values().all(|p| p.ready)
+    }
+
+    /// Lobby -> Countdown when every joined player is ready (>= 1).
+    /// Returns the state-change broadcast, or empty if not transitioning.
+    fn try_start_countdown(&mut self) -> Vec<Outgoing> {
+        if self.match_state != MATCH_STATE_LOBBY || !self.all_ready() {
+            return Vec::new();
+        }
+        self.match_state = MATCH_STATE_COUNTDOWN;
+        self.countdown_ticks = COUNTDOWN_TICKS;
+        self.lobby_broadcast()
+    }
+
+    fn reset_players_to_spawns(&mut self) {
+        let weapons = self.weapons.clone();
+        for entry in self.players.values_mut() {
+            let (pos, yaw) = spawn_position_for(entry.spawn_index);
+            entry.state = PlayerState::spawn(pos, yaw, &self.cfg);
+            entry.ready = false;
+            for w in &weapons {
+                entry
+                    .ammo
+                    .insert(w.id.clone(), WeaponAmmo::full(w.mag_size));
+            }
+            entry.current_weapon = weapons
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_else(|| "rifle".to_string());
+            entry.input_queue.clear();
+        }
+    }
+
+    /// Countdown -> Live: fresh zone, players reset to spawns, ready
+    /// cleared, `MatchStart` emitted once per player.
+    fn start_live(&mut self) -> Vec<Outgoing> {
+        self.match_state = MATCH_STATE_LIVE;
+        self.countdown_ticks = 0;
+        self.match_ended = false;
+        self.death_count = 0;
+        self.zone = ZoneState::new(&self.cfg, WORLD_CENTER);
+        self.reset_players_to_spawns();
+        let mut out = self.lobby_broadcast();
+        for &pid in self.players.keys() {
+            out.push(Outgoing::new(
+                pid,
+                ServerMsg::Reliable(ReliableServerEvent::MatchStart { seed: MATCH_SEED }),
+            ));
+        }
+        out
+    }
+
+    /// Ended -> Lobby (rematch): fresh zone, players reset, ready cleared.
+    fn reset_to_lobby(&mut self) -> Vec<Outgoing> {
+        self.match_state = MATCH_STATE_LOBBY;
+        self.countdown_ticks = 0;
+        self.match_ended = false;
+        self.death_count = 0;
+        self.zone = ZoneState::new(&self.cfg, WORLD_CENTER);
+        self.reset_players_to_spawns();
+        self.lobby_broadcast()
+    }
+
+    // -- ammo helpers -------------------------------------------------------
+
+    fn reload_ticks(&self, weapon: &WeaponDef) -> u64 {
+        ((weapon.reload_s / self.cfg.tick_dt()).ceil() as u64).max(1)
+    }
+
+    /// Start a reload if the magazine is not full and none is running.
+    /// Returns true when a reload was started. (Free of `&self` so callers
+    /// holding a `&mut PlayerEntry` borrow can call it.)
+    fn start_reload(entry: &mut PlayerEntry, weapon: &WeaponDef, tick: u64, duration: u64) -> bool {
+        let ammo = entry
+            .ammo
+            .entry(weapon.id.clone())
+            .or_insert_with(|| WeaponAmmo::full(weapon.mag_size));
+        if ammo.reloading_until_tick.is_some() || ammo.ammo_left >= weapon.mag_size {
+            return false;
+        }
+        ammo.reloading_until_tick = Some(tick + duration);
+        true
     }
 
     #[allow(dead_code)]
@@ -478,6 +754,15 @@ impl ServerSim {
     /// returns immediate replies: Pong, Resync, ShopResult, fire verdicts,
     /// and Death/MatchEnd caused by a shot).
     pub fn handle_client_msg(&mut self, id: u16, msg: &ClientMsg) -> Vec<Outgoing> {
+        let mut out = std::mem::take(&mut self.pending_out);
+        let mut handled = self.handle_client_msg_inner(id, msg);
+        out.append(&mut handled);
+        let mut queued = std::mem::take(&mut self.pending_out);
+        out.append(&mut queued);
+        out
+    }
+
+    fn handle_client_msg_inner(&mut self, id: u16, msg: &ClientMsg) -> Vec<Outgoing> {
         match msg {
             ClientMsg::Hello { version, name } => {
                 if *version != shared::PROTOCOL_VERSION {
@@ -554,36 +839,106 @@ impl ServerSim {
                     }),
                 )]
             }
-            ReliableClientEvent::Ready => Vec::new(),
+            ReliableClientEvent::Ready => self.handle_ready(id),
+            ReliableClientEvent::Reload => self.handle_reload(id),
             ReliableClientEvent::ShopPurchase { skin_id } => {
-                // Stub wiring (see `wallet` field docs): validate balance
-                // server-side, grant ownership. Prices are cosmetic-only.
-                let result = |ok: bool, reason: &str| {
+                // Server-authoritative purchase via the shared store: the
+                // `Store::purchase` contract atomically validates the skin
+                // exists in the server catalog, is not already owned, and
+                // funds suffice, then deducts and grants ownership.
+                // (`buy_from_shop` is the slot-based sibling of this same
+                // `purchase` call; the client event carries a skin id, so
+                // purchase runs against the full server catalog.)
+                let result = |ok: bool, reason: String| {
                     Outgoing::new(
                         id,
                         ServerMsg::Reliable(ReliableServerEvent::ShopResult {
                             skin_id: skin_id.clone(),
                             ok,
-                            reason: reason.to_string(),
+                            reason,
                         }),
                     )
                 };
-                let Some(def) = self.skins.iter().find(|s| &s.id == skin_id).cloned() else {
-                    return vec![result(false, "unknown skin")];
-                };
-                if self.owned.get(&id).is_some_and(|v| v.contains(skin_id)) {
-                    return vec![result(false, "already owned")];
+                if !self.players.contains_key(&id) {
+                    return vec![result(false, "unknown player".to_string())];
                 }
+                let day = self.current_day();
                 let key = id.to_string();
-                let balance = self.wallet.get(&key).copied().unwrap_or(0);
-                if balance < def.price_tokens {
-                    return vec![result(false, "insufficient funds")];
+                match shared::data::purchase_skin(
+                    &mut *self.lock_store(),
+                    &key,
+                    skin_id,
+                    day,
+                    &self.skins,
+                ) {
+                    Ok(_) => vec![result(true, "ok".to_string())],
+                    Err(e) => vec![result(false, e)],
                 }
-                self.wallet.insert(key, balance - def.price_tokens);
-                self.owned.entry(id).or_default().push(skin_id.clone());
-                vec![result(true, "ok")]
             }
         }
+    }
+
+    /// Ready toggles the player's lobby ready flag. Only meaningful in
+    /// Lobby (all-ready starts Countdown) and Ended (all-ready resets to
+    /// Lobby for a rematch); ignored in Countdown/Live. Every ready-change
+    /// or resulting state-change broadcasts `LobbyUpdate` to all players.
+    fn handle_ready(&mut self, id: u16) -> Vec<Outgoing> {
+        if !matches!(self.match_state, MATCH_STATE_LOBBY | MATCH_STATE_ENDED) {
+            return Vec::new();
+        }
+        let Some(entry) = self.players.get_mut(&id) else {
+            return Vec::new();
+        };
+        entry.ready = !entry.ready;
+        match self.match_state {
+            MATCH_STATE_LOBBY => {
+                let started = self.try_start_countdown();
+                if !started.is_empty() {
+                    started
+                } else {
+                    self.lobby_broadcast()
+                }
+            }
+            MATCH_STATE_ENDED => {
+                if self.all_ready() {
+                    self.reset_to_lobby()
+                } else {
+                    self.lobby_broadcast()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Manual reload of the player's current weapon (last weapon fired,
+    /// default the first catalog weapon). No-op when the magazine is full
+    /// or a reload is already running; on acceptance the owner gets
+    /// `AmmoUpdate { reloading: true }`.
+    fn handle_reload(&mut self, id: u16) -> Vec<Outgoing> {
+        let Some(weapon_id) = self.players.get(&id).map(|p| p.current_weapon.clone()) else {
+            return Vec::new();
+        };
+        let Some(weapon) = self.weapons.iter().find(|w| w.id == weapon_id).cloned() else {
+            return Vec::new();
+        };
+        let tick = self.tick_count;
+        let duration = self.reload_ticks(&weapon);
+        let entry = self.players.get_mut(&id).expect("checked above");
+        if !Self::start_reload(entry, &weapon, tick, duration) {
+            return Vec::new();
+        }
+        let ammo_left = entry
+            .ammo
+            .get(&weapon.id)
+            .map(|a| a.ammo_left)
+            .unwrap_or(weapon.mag_size);
+        vec![Outgoing::new(
+            id,
+            ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                ammo_left,
+                reloading: true,
+            }),
+        )]
     }
 
     /// Input queue logic (inline, plan NETCODE/Server):
@@ -670,6 +1025,13 @@ impl ServerSim {
         if !shooter_alive {
             return Vec::new();
         }
+        // Lobby/Countdown/Ended: firing is frozen — always retract.
+        if self.match_state != MATCH_STATE_LIVE {
+            return vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+            )];
+        }
         if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-6 {
             return vec![Outgoing::new(
                 id,
@@ -691,6 +1053,48 @@ impl ServerSim {
                 ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
             )];
         }
+        // Ammo gate (server-authoritative): reloading or empty magazine
+        // retracts without consuming a shot; an empty trigger pull starts
+        // the reload. Completion refills in `tick()`.
+        {
+            let tick = self.tick_count;
+            let duration = self.reload_ticks(&weapon);
+            let p = self.players.get_mut(&id).expect("shooter exists");
+            p.current_weapon = weapon.id.clone();
+            let ammo = p
+                .ammo
+                .entry(weapon.id.clone())
+                .or_insert_with(|| WeaponAmmo::full(weapon.mag_size));
+            let reloading = ammo.reloading_until_tick.is_some_and(|until| tick < until);
+            if reloading {
+                return vec![Outgoing::new(
+                    id,
+                    ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+                )];
+            }
+            if ammo.reloading_until_tick.is_some() {
+                // Expired between ticks (tick completion normally clears
+                // this first): refill lazily, no packet needed.
+                ammo.ammo_left = weapon.mag_size;
+                ammo.reloading_until_tick = None;
+            }
+            if ammo.ammo_left == 0 {
+                ammo.reloading_until_tick = Some(tick + duration);
+                return vec![
+                    Outgoing::new(
+                        id,
+                        ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+                    ),
+                    Outgoing::new(
+                        id,
+                        ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                            ammo_left: 0,
+                            reloading: true,
+                        }),
+                    ),
+                ];
+            }
+        }
         // Fire rate per weapon.
         let interval_ticks = ((weapon.fire_interval_s / self.cfg.tick_dt()).ceil() as u64).max(1);
         {
@@ -707,8 +1111,18 @@ impl ServerSim {
             }
             p.last_shot_by_weapon
                 .insert(weapon.id.clone(), self.tick_count);
-            p.shots_fired += 1;
         }
+        // Trigger pull accepted: one round per shot, regardless of pellets.
+        let ammo_left_after = {
+            let p = self.players.get_mut(&id).expect("shooter exists");
+            let ammo = p
+                .ammo
+                .entry(weapon.id.clone())
+                .or_insert_with(|| WeaponAmmo::full(weapon.mag_size));
+            ammo.ammo_left = ammo.ammo_left.saturating_sub(1);
+            p.shots_fired += 1;
+            ammo.ammo_left
+        };
 
         // Rewind: render_time = estimate - interp delay, clamped (plan).
         let now = self.server_time();
@@ -814,6 +1228,7 @@ impl ServerSim {
                 seq,
                 damage: total,
                 killed,
+                ammo_left: ammo_left_after,
             }),
         ));
         if killed {
@@ -840,8 +1255,9 @@ impl ServerSim {
     }
 
     /// Match end: <=1 alive after >=1 death, emitted exactly once.
+    /// Transitions Live -> Ended and broadcasts `LobbyUpdate` (state 3).
     fn check_match_end(&mut self) -> Vec<Outgoing> {
-        if self.match_ended || self.death_count == 0 {
+        if self.match_state != MATCH_STATE_LIVE || self.match_ended || self.death_count == 0 {
             return Vec::new();
         }
         let alive: Vec<u16> = self
@@ -854,8 +1270,10 @@ impl ServerSim {
             return Vec::new();
         }
         self.match_ended = true;
+        self.match_state = MATCH_STATE_ENDED;
         let winner_id = alive.first().copied().unwrap_or(0);
-        self.players
+        let mut out: Vec<Outgoing> = self
+            .players
             .keys()
             .map(|&to| {
                 Outgoing::new(
@@ -863,7 +1281,9 @@ impl ServerSim {
                     ServerMsg::Reliable(ReliableServerEvent::MatchEnd { winner_id }),
                 )
             })
-            .collect()
+            .collect();
+        out.extend(self.lobby_broadcast());
+        out
     }
 
     // -- tick ---------------------------------------------------------------
@@ -875,11 +1295,50 @@ impl ServerSim {
         self.tick_count += 1;
         let dt = self.cfg.tick_dt();
         let tick = self.tick_count;
-        let mut out: Vec<Outgoing> = Vec::new();
+        let mut out: Vec<Outgoing> = std::mem::take(&mut self.pending_out);
 
-        // Zone.
+        // Reload completions (all states): refill + notify the owner.
+        {
+            let weapons = self.weapons.clone();
+            for entry in self.players.values_mut() {
+                for w in &weapons {
+                    let Some(ammo) = entry.ammo.get_mut(&w.id) else {
+                        continue;
+                    };
+                    if ammo.reloading_until_tick.is_some_and(|until| tick >= until) {
+                        ammo.ammo_left = w.mag_size;
+                        ammo.reloading_until_tick = None;
+                        out.push(Outgoing::new(
+                            entry.id,
+                            ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                                ammo_left: w.mag_size,
+                                reloading: false,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Lobby state machine. Outside Live, movement inputs are frozen
+        // (discarded below); Ready/Ping are handled in `handle_client_msg`
+        // and Fire retracts — that is the whole input surface mid-freeze.
+        if self.match_state == MATCH_STATE_LOBBY {
+            out.extend(self.try_start_countdown());
+        }
+        if self.match_state == MATCH_STATE_COUNTDOWN {
+            self.countdown_ticks = self.countdown_ticks.saturating_sub(1);
+            if self.countdown_ticks == 0 {
+                out.extend(self.start_live());
+            }
+        }
+        let frozen = self.match_state != MATCH_STATE_LIVE;
+
+        // Zone (Live only; frozen in Lobby/Countdown/Ended).
         let stage_before = self.zone.stage;
-        self.zone.update(dt, &self.cfg);
+        if !frozen {
+            self.zone.update(dt, &self.cfg);
+        }
         if self.zone.stage != stage_before {
             let radius = self.zone.target_radius;
             for &pid in self.players.keys() {
@@ -895,6 +1354,18 @@ impl ServerSim {
         for (&pid, entry) in self.players.iter_mut() {
             let cfg = &self.cfg;
             let world = &self.world;
+            if frozen {
+                // Frozen states: consume (advance seq) but never apply —
+                // no movement, no grapple verdicts, no zone damage.
+                if let Some(inp) = entry.input_queue.pop_front() {
+                    entry.repeat_count = 0;
+                    entry.last_input = Some(inp);
+                    entry.last_processed_seq = inp.seq;
+                    entry.has_processed = true;
+                }
+                entry.last_grapple_held = false;
+                continue;
+            }
             // --- choose input to apply ---
             let prev_held = entry.last_grapple_held;
             let input: PlayerInput = if let Some(inp) = entry.input_queue.pop_front() {
@@ -1426,7 +1897,8 @@ pub fn run_bots(
     jitter_ms: u32,
     loss_pct: u32,
 ) -> BotRunStats {
-    let mut sim = ServerSim::new();
+    // Bots: in-memory store, starting Live (no lobby ready flow needed).
+    let mut sim = ServerSim::with_data(load_config(), load_weapons(), load_skins());
     let dt = sim.dt();
     let total_ticks = seconds * 60;
     let mut bots: Vec<BotClient> = Vec::new();
@@ -1642,7 +2114,8 @@ mod tests {
     use super::*;
 
     fn sim_with(n: usize) -> (ServerSim, Vec<u16>) {
-        let mut sim = ServerSim::new();
+        // Tests never touch the file DB: with_data = in-memory store, Live.
+        let mut sim = ServerSim::with_data(load_config(), default_weapons(), default_skins());
         let mut ids = Vec::new();
         for i in 0..n {
             ids.push(
@@ -1953,10 +2426,12 @@ mod tests {
     }
 
     #[test]
-    fn shop_purchase_validates_balance_stub() {
+    fn shop_purchase_validates_balance_store() {
         let (mut sim, ids) = sim_with(1);
         let id = ids[0];
+        // Join-grant landed in the store on add_player.
         assert_eq!(sim.wallet_balance(id), 1000);
+        assert_eq!(sim.lock_store().balance(&id.to_string()), 1000);
         // Affordable skin (300): debit + grant.
         let outs = sim.handle_client_msg(
             id,
@@ -1969,6 +2444,8 @@ mod tests {
             ServerMsg::Reliable(ReliableServerEvent::ShopResult { ok: true, .. })
         )));
         assert_eq!(sim.wallet_balance(id), 700);
+        assert_eq!(sim.lock_store().balance(&id.to_string()), 700);
+        assert_eq!(sim.owned_skins(id), vec!["ninja_crimson".to_string()]);
         // Too expensive now (1500 > 700): rejected, balance unchanged.
         let outs = sim.handle_client_msg(
             id,
@@ -1981,6 +2458,342 @@ mod tests {
             ServerMsg::Reliable(ReliableServerEvent::ShopResult { ok: false, .. })
         )));
         assert_eq!(sim.wallet_balance(id), 700);
+    }
+
+    // -- ammo / reload -------------------------------------------------------
+
+    fn fire_msg(sim: &ServerSim, id: u16, seq: u32, weapon: &str) -> ClientMsg {
+        let eye = sim.player(id).unwrap().state.eye_pos();
+        ClientMsg::Fire {
+            seq,
+            server_time_estimate: sim.server_time(),
+            origin: eye,
+            dir: Vec3::X,
+            weapon_id: weapon.to_string(),
+        }
+    }
+
+    fn tick_collect(sim: &mut ServerSim, n: u64) -> Vec<Outgoing> {
+        let mut all = Vec::new();
+        for _ in 0..n {
+            all.extend(sim.tick());
+        }
+        all
+    }
+
+    fn has_retract(outs: &[Outgoing], id: u16, seq: u32) -> bool {
+        outs.iter().any(|o| {
+            o.to == id
+                && matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq: s }) if s == seq
+                )
+        })
+    }
+
+    fn ammo_of(sim: &ServerSim, id: u16, weapon: &str) -> (u32, bool) {
+        let a = &sim.player(id).unwrap().ammo[weapon];
+        (a.ammo_left, a.reloading_until_tick.is_some())
+    }
+
+    #[test]
+    fn mag_empties_after_mag_size_shots_then_auto_reloads() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Rifle: mag 30, interval 0.12 s = 8 ticks at 60 Hz.
+        for shot in 0..30u32 {
+            let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, shot + 1, "rifle"));
+            assert!(
+                !has_retract(&outs, id, shot + 1),
+                "shot {} wrongly retracted: {outs:?}",
+                shot + 1
+            );
+            let _ = tick_collect(&mut sim, 8);
+        }
+        assert_eq!(ammo_of(&sim, id, "rifle"), (0, false));
+        // Empty trigger pull: retract + reload starts.
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 31, "rifle"));
+        assert!(has_retract(&outs, id, 31), "empty shot must retract");
+        assert!(outs.iter().any(|o| matches!(
+            &o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                ammo_left: 0,
+                reloading: true
+            })
+        )));
+        assert_eq!(ammo_of(&sim, id, "rifle"), (0, true));
+        // Fire while reloading is spoofed/rejected.
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 32, "rifle"));
+        assert!(
+            has_retract(&outs, id, 32),
+            "fire while reloading must retract"
+        );
+        // Reload (1.6 s) completes in tick(): refill + AmmoUpdate.
+        let outs = tick_collect(&mut sim, 150);
+        assert!(
+            outs.iter().any(|o| {
+                o.to == id
+                    && matches!(
+                        o.msg,
+                        ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                            ammo_left: 30,
+                            reloading: false
+                        })
+                    )
+            }),
+            "expected refill AmmoUpdate, got {outs:?}"
+        );
+        assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+    }
+
+    #[test]
+    fn manual_reload_event_reloads_current_weapon() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 1, "rifle"));
+        assert!(!has_retract(&outs, id, 1));
+        assert_eq!(ammo_of(&sim, id, "rifle"), (29, false));
+        // Manual Reload accepted -> AmmoUpdate reloading=true.
+        let outs = sim.handle_client_msg(id, &ClientMsg::Reliable(ReliableClientEvent::Reload));
+        assert!(
+            outs.iter().any(|o| matches!(
+                &o.msg,
+                ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                    ammo_left: 29,
+                    reloading: true
+                })
+            )),
+            "expected reload-accepted AmmoUpdate, got {outs:?}"
+        );
+        // Spoofed fire mid-reload rejected.
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 2, "rifle"));
+        assert!(has_retract(&outs, id, 2));
+        let _ = tick_collect(&mut sim, 150);
+        assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+        // Firing works again afterwards (interval long past).
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 3, "rifle"));
+        assert!(
+            !has_retract(&outs, id, 3),
+            "post-reload shot retracted: {outs:?}"
+        );
+        assert_eq!(ammo_of(&sim, id, "rifle"), (29, false));
+    }
+
+    #[test]
+    fn hit_confirm_carries_ammo_left() {
+        let (mut sim, ids) = sim_with(2);
+        let (shooter, target) = (ids[0], ids[1]);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(33.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.shield = 0.0;
+        let _ = tick_collect(&mut sim, 10);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        let eye = sim.player(shooter).unwrap().state.eye_pos();
+        let dir = (Vec3::new(33.0, 1.9, 32.0) - eye).normalize();
+        let outs = sim.handle_client_msg(
+            shooter,
+            &ClientMsg::Fire {
+                seq: 5,
+                server_time_estimate: sim.server_time(),
+                origin: eye,
+                dir,
+                weapon_id: "rifle".to_string(),
+            },
+        );
+        assert!(
+            outs.iter().any(|o| matches!(
+                &o.msg,
+                ServerMsg::Reliable(ReliableServerEvent::HitConfirm { ammo_left: 29, .. })
+            )),
+            "expected HitConfirm ammo_left=29, got {outs:?}"
+        );
+        assert_eq!(ammo_of(&sim, shooter, "rifle"), (29, false));
+    }
+
+    // -- lobby / match state machine ------------------------------------------
+
+    fn lobby_sim(n: usize) -> (ServerSim, Vec<u16>) {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut sim =
+            ServerSim::with_lobby_store(load_config(), default_weapons(), default_skins(), store);
+        let mut ids = Vec::new();
+        for i in 0..n {
+            ids.push(
+                sim.add_player(format!("p{i}"), None)
+                    .expect("join should succeed"),
+            );
+        }
+        (sim, ids)
+    }
+
+    fn lobby_update(outs: &[Outgoing], id: u16) -> Option<(Vec<u16>, u16, u8)> {
+        // Last match: handler returns may prefix queued join broadcasts.
+        outs.iter().rev().find_map(|o| match (&o.msg, o.to == id) {
+            (
+                ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
+                    ready,
+                    total,
+                    state,
+                }),
+                true,
+            ) => Some((ready.clone(), *total, *state)),
+            _ => None,
+        })
+    }
+
+    fn ready(sim: &mut ServerSim, id: u16) -> Vec<Outgoing> {
+        sim.handle_client_msg(id, &ClientMsg::Reliable(ReliableClientEvent::Ready))
+    }
+
+    #[test]
+    fn ready_flow_toggles_then_starts_countdown() {
+        let (mut sim, ids) = lobby_sim(2);
+        let (a, b) = (ids[0], ids[1]);
+        assert_eq!(sim.match_state, MATCH_STATE_LOBBY);
+        // Join broadcasts drained on first handler call included.
+        let outs = ready(&mut sim, a);
+        assert_eq!(
+            lobby_update(&outs, a),
+            Some((vec![a], 2, MATCH_STATE_LOBBY))
+        );
+        assert_eq!(sim.match_state, MATCH_STATE_LOBBY);
+        // Toggle off again.
+        let outs = ready(&mut sim, a);
+        assert_eq!(lobby_update(&outs, a), Some((vec![], 2, MATCH_STATE_LOBBY)));
+        // Both ready -> Countdown (180 ticks).
+        let _ = ready(&mut sim, a);
+        let outs = ready(&mut sim, b);
+        assert_eq!(
+            lobby_update(&outs, a),
+            Some((vec![a, b], 2, MATCH_STATE_COUNTDOWN))
+        );
+        assert_eq!(sim.match_state, MATCH_STATE_COUNTDOWN);
+        assert_eq!(sim.countdown_ticks, COUNTDOWN_TICKS);
+    }
+
+    #[test]
+    fn countdown_freezes_movement_then_match_start_once() {
+        let (mut sim, ids) = lobby_sim(2);
+        let (a, b) = (ids[0], ids[1]);
+        let spawn_pos = sim.player(a).unwrap().state.pos;
+        // Movement frozen already in Lobby.
+        let _ = sim.handle_client_msg(
+            a,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(1)],
+            },
+        );
+        let _ = tick_collect(&mut sim, 5);
+        assert_eq!(sim.player(a).unwrap().state.pos, spawn_pos);
+        // Enter countdown.
+        let _ = ready(&mut sim, a);
+        let _ = ready(&mut sim, b);
+        assert_eq!(sim.match_state, MATCH_STATE_COUNTDOWN);
+        // Movement + fire frozen during countdown.
+        let _ = sim.handle_client_msg(
+            a,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(2)],
+            },
+        );
+        let outs = sim.handle_client_msg(a, &fire_msg(&sim, a, 9, "rifle"));
+        assert!(has_retract(&outs, a, 9), "countdown fire must retract");
+        let _ = tick_collect(&mut sim, 30);
+        assert_eq!(sim.player(a).unwrap().state.pos, spawn_pos);
+        // Run the countdown out; MatchStart exactly once per player.
+        let mut starts = 0u32;
+        let mut guard = 0;
+        while sim.match_state != MATCH_STATE_LIVE && guard < 300 {
+            for o in sim.tick() {
+                if matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::MatchStart { seed: MATCH_SEED })
+                ) && o.to == a
+                {
+                    starts += 1;
+                }
+            }
+            guard += 1;
+        }
+        assert_eq!(sim.match_state, MATCH_STATE_LIVE);
+        assert_eq!(starts, 1, "MatchStart must fire exactly once");
+        let outs = tick_collect(&mut sim, 10);
+        assert!(!outs.iter().any(|o| matches!(
+            o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::MatchStart { .. })
+        )));
+        // Live now: sprint input moves the player off spawn.
+        let start_live_pos = sim.player(a).unwrap().state.pos;
+        let _ = sim.handle_client_msg(
+            a,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(3)],
+            },
+        );
+        let _ = tick_collect(&mut sim, 30);
+        assert!(
+            sim.player(a).unwrap().state.pos.distance(start_live_pos) > 0.05,
+            "player should move once Live"
+        );
+    }
+
+    #[test]
+    fn rematch_after_end_returns_to_lobby() {
+        let (mut sim, ids) = lobby_sim(2);
+        let (winner, loser) = (ids[0], ids[1]);
+        let _ = ready(&mut sim, winner);
+        let _ = ready(&mut sim, loser);
+        // Countdown -> Live.
+        let mut guard = 0;
+        while sim.match_state != MATCH_STATE_LIVE && guard < 300 {
+            let _ = sim.tick();
+            guard += 1;
+        }
+        assert_eq!(sim.match_state, MATCH_STATE_LIVE);
+        // End the match via zone death of the loser.
+        sim.players.get_mut(&winner).unwrap().state.pos = WORLD_CENTER;
+        let l = sim.players.get_mut(&loser).unwrap();
+        l.state.pos = Vec3::new(2.0, 1.0, 2.0);
+        l.state.health = 0.1;
+        l.state.shield = 0.0;
+        let mut saw_end = false;
+        for _ in 0..60 {
+            for o in sim.tick() {
+                if matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::MatchEnd { .. })
+                ) {
+                    saw_end = true;
+                }
+            }
+            if saw_end {
+                break;
+            }
+        }
+        assert!(saw_end, "expected MatchEnd");
+        assert_eq!(sim.match_state, MATCH_STATE_ENDED);
+        assert!(sim.match_ended);
+        // One Ready is not enough to rematch.
+        let outs = ready(&mut sim, winner);
+        assert_eq!(sim.match_state, MATCH_STATE_ENDED);
+        assert_eq!(
+            lobby_update(&outs, winner),
+            Some((vec![winner], 2, MATCH_STATE_ENDED))
+        );
+        // All ready -> back to Lobby, reset (alive, ready cleared).
+        let outs = ready(&mut sim, loser);
+        assert_eq!(sim.match_state, MATCH_STATE_LOBBY);
+        assert!(!sim.match_ended);
+        assert_eq!(
+            lobby_update(&outs, winner),
+            Some((vec![], 2, MATCH_STATE_LOBBY))
+        );
+        assert!(sim.player(loser).unwrap().state.alive);
+        assert_eq!(sim.player(loser).unwrap().state.health, 100.0);
+        // Rematch counts down again.
+        let _ = ready(&mut sim, winner);
+        let _ = ready(&mut sim, loser);
+        assert_eq!(sim.match_state, MATCH_STATE_COUNTDOWN);
     }
 
     #[test]

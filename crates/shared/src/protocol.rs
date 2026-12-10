@@ -61,6 +61,7 @@ pub enum ReliableClientEvent {
     RequestResync,
     ShopPurchase { skin_id: String },
     Ready,
+    Reload,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +133,7 @@ pub enum ReliableServerEvent {
         seq: u32,
         damage: f32,
         killed: bool,
+        ammo_left: u32,
     },
     HitRetract {
         seq: u32,
@@ -146,6 +148,20 @@ pub enum ReliableServerEvent {
         skin_id: String,
         ok: bool,
         reason: String,
+    },
+    /// Lobby roster/state broadcast (`state`: 0=Lobby, 1=Countdown,
+    /// 2=Live, 3=Ended). `ready` = player ids currently readied.
+    LobbyUpdate {
+        ready: Vec<u16>,
+        total: u16,
+        state: u8,
+    },
+    MatchStart {
+        seed: u32,
+    },
+    AmmoUpdate {
+        ammo_left: u32,
+        reloading: bool,
     },
 }
 
@@ -303,7 +319,9 @@ pub fn validate_client_msg(msg: &ClientMsg) -> Result<(), String> {
             Ok(())
         }
         ClientMsg::Reliable(event) => match event {
-            ReliableClientEvent::RequestResync | ReliableClientEvent::Ready => Ok(()),
+            ReliableClientEvent::RequestResync
+            | ReliableClientEvent::Ready
+            | ReliableClientEvent::Reload => Ok(()),
             ReliableClientEvent::ShopPurchase { skin_id } => {
                 check_id(skin_id, "skin_id", MAX_ID_LEN)
             }
@@ -613,6 +631,35 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn lobby_ammo_round_trip() {
+        for msg in [
+            ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
+                ready: vec![1, 2],
+                total: 2,
+                state: 1,
+            }),
+            ServerMsg::Reliable(ReliableServerEvent::MatchStart { seed: 1337 }),
+            ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+                ammo_left: 29,
+                reloading: false,
+            }),
+            ServerMsg::Reliable(ReliableServerEvent::HitConfirm {
+                seq: 7,
+                damage: 25.0,
+                killed: false,
+                ammo_left: 29,
+            }),
+        ] {
+            let bytes = encode_server(&msg);
+            assert!(bytes.len() <= MAX_PACKET_BYTES);
+            assert_eq!(decode_server(&bytes).unwrap(), msg);
+        }
+        let reload = ClientMsg::Reliable(ReliableClientEvent::Reload);
+        assert!(validate_client_msg(&reload).is_ok());
+        assert_eq!(decode_client(&encode_client(&reload)).unwrap(), reload);
     }
 
     #[test]

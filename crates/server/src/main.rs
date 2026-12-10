@@ -9,6 +9,9 @@
 //! Fake lag for UDP mode via env: `SERVER_FAKE_LAG_MS`, `SERVER_FAKE_JITTER_MS`,
 //! `SERVER_FAKE_LOSS_PCT` (both directions). Bots mode honours the same vars
 //! (lag defaults to 75 ms each way there) plus `BOT_SEED`.
+//!
+//! Persistence: UDP mode uses the lobby sim backed by a file SQLite store
+//! (`BR_DB` env, default `battle.db`); bots mode uses an in-memory store.
 
 mod sim;
 
@@ -294,6 +297,7 @@ fn main() {
         let lag_down = lag_up;
         let jitter_ms = env_u32("SERVER_FAKE_JITTER_MS").unwrap_or(0);
         let loss_pct = env_u32("SERVER_FAKE_LOSS_PCT").unwrap_or(0).min(100);
+        eprintln!("[bots] using in-memory store (no file DB)");
         let _stats = sim::run_bots(
             n_bots,
             args.seconds,
@@ -313,18 +317,20 @@ fn main() {
     let socket = UdpSocket::bind(("0.0.0.0", args.port)).expect("bind server socket");
     socket.set_nonblocking(true).ok();
     eprintln!(
-        "battle-royale server: UDP 0.0.0.0:{} (protocol v{}, fake_lag={}ms jitter={}ms loss={}%)",
+        "battle-royale server: UDP 0.0.0.0:{} (protocol v{}, fake_lag={}ms jitter={}ms loss={}%) db={}",
         args.port,
         shared::PROTOCOL_VERSION,
         lag_ms,
         jitter_ms,
-        loss_pct
+        loss_pct,
+        sim::default_db_path()
     );
 
     App::new()
         .add_plugins(MinimalPlugins)
         .insert_resource(ServerApp {
-            sim: ServerSim::new(),
+            // Lobby sim + file SQLite store (BR_DB, default battle.db).
+            sim: ServerSim::new_with_lobby(),
             socket,
             started: Instant::now(),
             addr_to_id: HashMap::new(),
