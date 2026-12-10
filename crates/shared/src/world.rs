@@ -15,6 +15,11 @@ pub struct RayHit {
     pub no_grapple: bool,
 }
 
+/// Tolerance (metres) used when comparing a surface height with a probe
+/// height, so a probe sitting exactly on a voxel face (within float noise)
+/// counts as being *on* that face rather than just below it.
+const SURFACE_EPS: f32 = 1e-4;
+
 pub trait WorldQuery {
     /// Is the voxel cell at grid coords solid (palette != 0 and not a
     /// designated pass-through)? Out of bounds = solid below y=0, empty above.
@@ -33,20 +38,48 @@ pub trait WorldQuery {
     /// normalized; `max_dist` is in world units along normalized dir.
     /// Default implementation works for any is_solid grid (voxel size from
     /// `voxel_size()`), so mocks get correct rays for free.
+    ///
+    /// Semantics (pinned by the tests in this file):
+    /// - If the origin cell itself is solid, the ray hits it at distance 0
+    ///   with a zero normal (there is no entry face). Callers such as grapple
+    ///   validation offset the eye out of the surface, so this only happens
+    ///   for a penetrated origin, where reporting a hit is the safe answer.
+    /// - An origin exactly on a voxel boundary facing the neighbouring cell
+    ///   hits that neighbour at distance 0 (the boundary is crossed
+    ///   immediately); the neighbour is *not* skipped.
+    /// - Exact diagonal ties (two `t_max` equal) step X before Y before Z,
+    ///   one axis at a time, so both side cells at a corner are checked
+    ///   before the diagonal cell. A ray passing exactly through a corner
+    ///   point is measure-zero in gameplay; the choice is deterministic.
+    /// - A hit whose entry distance exceeds `max_dist` is not reported:
+    ///   the ray returns `None` as soon as the next boundary crossing is
+    ///   beyond `max_dist`.
     fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<RayHit> {
         let d = dir.normalize_or_zero();
-        if d == Vec3::ZERO || max_dist <= 0.0 {
+        if d == Vec3::ZERO || max_dist <= 0.0 || max_dist.is_nan() {
             return None;
         }
         let vs = self.voxel_size();
+        if vs <= 0.0 || !vs.is_finite() {
+            return None;
+        }
         let inv = 1.0 / vs;
         let mut cell = IVec3::new(
-            origin.x.mul_add(inv, origin.x.signum() * 0.0).floor() as i32,
+            (origin.x * inv).floor() as i32,
             (origin.y * inv).floor() as i32,
             (origin.z * inv).floor() as i32,
         );
-        // floor() above is exact in f32 for our coordinate ranges (< 2^20 cells).
-        cell.x = (origin.x * inv).floor() as i32;
+        // Origin already inside a solid cell: hit at distance 0.
+        if self.is_solid(cell) {
+            return Some(RayHit {
+                point: origin,
+                normal: Vec3::ZERO,
+                dist: 0.0,
+                voxel: cell,
+                palette: self.palette_at(cell),
+                no_grapple: self.is_no_grapple(cell),
+            });
+        }
         let step = IVec3::new(
             if d.x > 0.0 {
                 1
@@ -74,50 +107,74 @@ pub trait WorldQuery {
             if step.x == 0 {
                 f32::INFINITY
             } else {
-                (vs / d.x.abs())
+                vs / d.x.abs()
             },
             if step.y == 0 {
                 f32::INFINITY
             } else {
-                (vs / d.y.abs())
+                vs / d.y.abs()
             },
             if step.z == 0 {
                 f32::INFINITY
             } else {
-                (vs / d.z.abs())
+                vs / d.z.abs()
             },
         );
-        let frac = |o: f32, s: i32| -> f32 {
+        // Distance along the ray to the first boundary on each axis.
+        // step > 0: fraction of the current cell still ahead of the origin.
+        // step < 0: fraction already behind the cell's low face; an origin
+        // exactly on a boundary yields 0 (cross immediately).
+        let first_boundary = |o: f32, s: i32| -> f32 {
             let g = o * inv;
-            if s > 0 {
-                (g.floor() + 1.0 - g) * vs
+            let frac = if s > 0 {
+                g.floor() + 1.0 - g
             } else if s < 0 {
-                (g - g.floor()) * vs
+                g - g.floor()
             } else {
-                f32::INFINITY
-            }
+                return f32::INFINITY;
+            };
+            // g.floor()+1-g can round to 0..=1; clamp tiny negatives.
+            frac.max(0.0) * vs
         };
         let mut t_max = Vec3::new(
-            if step.x == 0 {
-                f32::INFINITY
-            } else {
-                frac(origin.x, step.x) / d.x.abs().max(f32::MIN_POSITIVE)
-            },
-            if step.y == 0 {
-                f32::INFINITY
-            } else {
-                frac(origin.y, step.y) / d.y.abs().max(f32::MIN_POSITIVE)
-            },
-            if step.z == 0 {
-                f32::INFINITY
-            } else {
-                frac(origin.z, step.z) / d.z.abs().max(f32::MIN_POSITIVE)
-            },
+            first_boundary(origin.x, step.x) / d.x.abs().max(f32::MIN_POSITIVE),
+            first_boundary(origin.y, step.y) / d.y.abs().max(f32::MIN_POSITIVE),
+            first_boundary(origin.z, step.z) / d.z.abs().max(f32::MIN_POSITIVE),
         );
-        let mut dist = 0.0f32;
-        let mut normal = Vec3::ZERO;
-        for _ in 0..512 {
-            if self.is_solid(cell) && dist > 0.0 {
+        // Step budget: a ray can cross at most ~3 cells per voxel of travel
+        // (one per axis); the old fixed 512 truncated long hitscan rays.
+        let budget = ((max_dist * inv).ceil() * 3.0) as usize;
+        let max_steps = budget.saturating_add(16).min(1_000_000);
+        for _ in 0..max_steps {
+            // Smallest t_max wins; ties resolve X, then Y, then Z.
+            let (axis, dist) = if t_max.x <= t_max.y && t_max.x <= t_max.z {
+                (0, t_max.x)
+            } else if t_max.y <= t_max.z {
+                (1, t_max.y)
+            } else {
+                (2, t_max.z)
+            };
+            if dist > max_dist {
+                return None;
+            }
+            let normal = match axis {
+                0 => {
+                    cell.x += step.x;
+                    t_max.x += t_delta.x;
+                    Vec3::new(-step.x as f32, 0.0, 0.0)
+                }
+                1 => {
+                    cell.y += step.y;
+                    t_max.y += t_delta.y;
+                    Vec3::new(0.0, -step.y as f32, 0.0)
+                }
+                _ => {
+                    cell.z += step.z;
+                    t_max.z += t_delta.z;
+                    Vec3::new(0.0, 0.0, -step.z as f32)
+                }
+            };
+            if self.is_solid(cell) {
                 return Some(RayHit {
                     point: origin + d * dist,
                     normal,
@@ -126,25 +183,6 @@ pub trait WorldQuery {
                     palette: self.palette_at(cell),
                     no_grapple: self.is_no_grapple(cell),
                 });
-            }
-            if t_max.x < t_max.y && t_max.x < t_max.z {
-                cell.x += step.x;
-                dist = t_max.x;
-                t_max.x += t_delta.x;
-                normal = Vec3::new(-step.x as f32, 0.0, 0.0);
-            } else if t_max.y < t_max.z {
-                cell.y += step.y;
-                dist = t_max.y;
-                t_max.y += t_delta.y;
-                normal = Vec3::new(0.0, -step.y as f32, 0.0);
-            } else {
-                cell.z += step.z;
-                dist = t_max.z;
-                t_max.z += t_delta.z;
-                normal = Vec3::new(0.0, 0.0, -step.z as f32);
-            }
-            if dist > max_dist {
-                return None;
             }
         }
         None
@@ -159,18 +197,234 @@ pub trait WorldQuery {
     /// Highest solid surface Y (world metres) directly under `pos` xz,
     /// searching down from `from_y`. None if nothing within 4 m.
     /// Used for ground probes/step-up. Default: scan voxels.
+    ///
+    /// Semantics (pinned by tests): the returned surface top is the highest
+    /// solid-voxel top that is **at or below** `from_y` (within
+    /// `SURFACE_EPS`). A voxel whose top lies *above* `from_y` never counts,
+    /// even when `from_y` is inside that voxel — the scan starts at the
+    /// voxel below the one containing `from_y` and walks down at most 4 m.
+    /// For a continuous solid column this means an interior voxel top below
+    /// `from_y` can be returned; callers needing a true ledge surface must
+    /// check that the voxel above the returned top is empty (movement does).
     fn ground_height(&self, xz: Vec3, from_y: f32) -> Option<f32> {
         let vs = self.voxel_size();
+        if vs <= 0.0 || !vs.is_finite() || !from_y.is_finite() {
+            return None;
+        }
         let cx = (xz.x / vs).floor() as i32;
         let cz = (xz.z / vs).floor() as i32;
-        let top = (from_y / vs).ceil() as i32;
-        // Highest solid surface strictly below from_y (scan down).
-        let mut best: Option<f32> = None;
-        for y in (top - 64)..top {
-            if self.is_solid(IVec3::new(cx, y, cz)) {
-                best = Some((y + 1) as f32 * vs);
+        // First candidate: voxel containing from_y (its top is above
+        // from_y and gets skipped), then straight down, at most 4 m.
+        let mut y = (from_y / vs).floor() as i32;
+        let limit = from_y - 4.0 - SURFACE_EPS;
+        loop {
+            let top = (y + 1) as f32 * vs;
+            if top < limit {
+                return None;
             }
+            if top <= from_y + SURFACE_EPS && self.is_solid(IVec3::new(cx, y, cz)) {
+                return Some(top);
+            }
+            y -= 1;
         }
-        best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voxel::VoxelGrid;
+
+    /// 80x40x80 voxels (20 m x 10 m x 20 m), empty except what a test adds.
+    fn world() -> VoxelGrid {
+        VoxelGrid::empty(IVec3::new(80, 40, 80))
+    }
+
+    fn cell_centre(c: IVec3) -> Vec3 {
+        Vec3::new(
+            (c.x as f32 + 0.5) * VOXEL,
+            (c.y as f32 + 0.5) * VOXEL,
+            (c.z as f32 + 0.5) * VOXEL,
+        )
+    }
+    const VOXEL: f32 = 0.25;
+
+    #[test]
+    fn axis_rays_hit_with_correct_voxel_dist_and_normal() {
+        // centre row/col cell (20,20,20); one solid neighbour per direction.
+        let centre = IVec3::new(20, 20, 20);
+        let origin = cell_centre(centre);
+        let cases: [(IVec3, Vec3, Vec3); 6] = [
+            (IVec3::new(24, 20, 20), Vec3::X, Vec3::new(-1.0, 0.0, 0.0)),
+            (
+                IVec3::new(16, 20, 20),
+                Vec3::NEG_X,
+                Vec3::new(1.0, 0.0, 0.0),
+            ),
+            (IVec3::new(20, 24, 20), Vec3::Y, Vec3::new(0.0, -1.0, 0.0)),
+            (
+                IVec3::new(20, 16, 20),
+                Vec3::NEG_Y,
+                Vec3::new(0.0, 1.0, 0.0),
+            ),
+            (IVec3::new(20, 20, 24), Vec3::Z, Vec3::new(0.0, 0.0, -1.0)),
+            (
+                IVec3::new(20, 20, 16),
+                Vec3::NEG_Z,
+                Vec3::new(0.0, 0.0, 1.0),
+            ),
+        ];
+        for (target, dir, normal) in cases {
+            let mut w = world();
+            w.set(target, 3);
+            // Entry face is 3.5 cells from the centre cell centre minus half
+            // a cell: centre->target centre = 4 cells, face is 0.5 closer.
+            let expected = 3.5 * VOXEL;
+            let hit = w
+                .raycast(origin, dir, 10.0)
+                .unwrap_or_else(|| panic!("no hit toward {target:?}"));
+            assert_eq!(hit.voxel, target, "dir {dir:?}");
+            assert_eq!(hit.normal, normal, "dir {dir:?}");
+            assert!(
+                (hit.dist - expected).abs() < 1e-4,
+                "dir {dir:?} dist {}",
+                hit.dist
+            );
+            assert_eq!(hit.palette, 3);
+            assert!(!hit.no_grapple);
+        }
+    }
+
+    #[test]
+    fn diagonal_ray_hits_diagonal_voxel() {
+        let mut w = world();
+        w.set(IVec3::new(25, 25, 20), 5);
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let hit = w
+            .raycast(origin, Vec3::new(1.0, 1.0, 0.0), 10.0)
+            .expect("diagonal hit");
+        assert_eq!(hit.voxel, IVec3::new(25, 25, 20));
+        // Enters the target cell at its corner (1.25,1.25) in cell units:
+        // from centre (20.5,20.5) cells to (21..25 boundary at 25) = 4.5
+        // cells along each axis => dist = 4.5 * VOXEL * sqrt(2).
+        let expected = 4.5 * VOXEL * std::f32::consts::SQRT_2;
+        assert!(
+            (hit.dist - expected).abs() < 1e-3,
+            "dist {} want {expected}",
+            hit.dist
+        );
+    }
+
+    #[test]
+    fn origin_adjacent_and_on_boundary() {
+        let mut w = world();
+        w.set(IVec3::new(24, 20, 20), 2);
+        // 1 cm in front of the +x face of cell 24 (face at x = 24*0.25 = 6.0).
+        let origin = Vec3::new(
+            6.0 - 0.01,
+            cell_centre(IVec3::new(20, 20, 20)).y,
+            cell_centre(IVec3::new(20, 20, 20)).z,
+        );
+        let hit = w.raycast(origin, Vec3::X, 5.0).expect("adjacent hit");
+        assert_eq!(hit.voxel, IVec3::new(24, 20, 20));
+        assert!((hit.dist - 0.01).abs() < 0.002, "dist {}", hit.dist);
+
+        // Origin exactly on the boundary (x=6.0), facing -x into a solid
+        // neighbour cell 23: must hit at distance 0, not tunnel through.
+        let mut w2 = world();
+        w2.set(IVec3::new(23, 20, 20), 4);
+        let w = &w2;
+        let on_face = Vec3::new(6.0, origin.y, origin.z);
+        let hit = w.raycast(on_face, Vec3::NEG_X, 5.0).expect("boundary hit");
+        assert_eq!(hit.voxel, IVec3::new(23, 20, 20));
+        assert!(hit.dist.abs() < 1e-4, "dist {}", hit.dist);
+    }
+
+    #[test]
+    fn origin_inside_solid_hits_at_zero() {
+        let mut w = world();
+        w.set(IVec3::new(20, 20, 20), 7);
+        let hit = w
+            .raycast(cell_centre(IVec3::new(20, 20, 20)), Vec3::X, 5.0)
+            .expect("inside hit");
+        assert_eq!(hit.dist, 0.0);
+        assert_eq!(hit.voxel, IVec3::new(20, 20, 20));
+        assert_eq!(hit.normal, Vec3::ZERO);
+    }
+
+    #[test]
+    fn max_dist_cut() {
+        let mut w = world();
+        w.set(IVec3::new(40, 20, 20), 1); // face at x=10.0, origin centre x=5.125
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        assert!(w.raycast(origin, Vec3::X, 2.0).is_none());
+        let hit = w.raycast(origin, Vec3::X, 6.0).expect("in-range hit");
+        assert!(
+            (hit.dist - (10.0 - origin.x)).abs() < 1e-4,
+            "dist {}",
+            hit.dist
+        );
+        // Exactly at the boundary distance counts as in range.
+        assert!(w.raycast(origin, Vec3::X, hit.dist).is_some());
+    }
+
+    #[test]
+    fn no_grapple_flag_and_palette_reported() {
+        let mut w = world();
+        w.set(IVec3::new(24, 20, 20), 8);
+        w.set_no_grapple(IVec3::new(24, 20, 20), true);
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let hit = w.raycast(origin, Vec3::X, 10.0).expect("hit");
+        assert!(hit.no_grapple);
+        assert_eq!(hit.palette, 8);
+    }
+
+    #[test]
+    fn miss_returns_none() {
+        let w = world();
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        assert!(w.raycast(origin, Vec3::Y, 10.0).is_none());
+        assert!(w.raycast(origin, Vec3::ZERO, 10.0).is_none());
+        assert!(w.raycast(origin, Vec3::X, 0.0).is_none());
+    }
+
+    #[test]
+    fn ground_height_highest_below_semantics() {
+        let mut w = world();
+        // Floor top at y=1.0 (voxels 0..3).
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        // Pedestal column at cell (10, *, 10): solid voxels 0..7 => top 2.0.
+        w.fill_box(IVec3::new(10, 0, 10), IVec3::new(10, 7, 10), 5);
+
+        // Above everything over the pedestal: its top, not the floor.
+        let g = w
+            .ground_height(Vec3::new(2.625, 0.0, 2.625), 5.0)
+            .expect("pedestal top");
+        assert!((g - 2.0).abs() < 1e-4, "g={g}");
+
+        // Over plain floor.
+        let g = w
+            .ground_height(Vec3::new(5.125, 0.0, 5.125), 5.0)
+            .expect("floor");
+        assert!((g - 1.0).abs() < 1e-4, "g={g}");
+
+        // Exactly on a surface returns that surface.
+        let g = w
+            .ground_height(Vec3::new(5.125, 0.0, 5.125), 1.0)
+            .expect("on floor");
+        assert!((g - 1.0).abs() < 1e-4, "g={g}");
+
+        // from_y inside the top floor voxel (top 1.25 > from_y 1.1): the
+        // surface above from_y must NOT be returned; highest below is 1.0.
+        let g = w
+            .ground_height(Vec3::new(5.125, 0.0, 5.125), 1.1)
+            .expect("below from_y");
+        assert!((g - 1.0).abs() < 1e-4, "g={g} must be <= 1.1");
+
+        // Nothing within 4 m below from_y => None.
+        assert!(
+            w.ground_height(Vec3::new(5.125, 0.0, 5.125), 10.0)
+                .is_none()
+        );
     }
 }
