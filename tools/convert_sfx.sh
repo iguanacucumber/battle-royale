@@ -58,7 +58,9 @@ mkdir -p "$OUT_DIR"
 # measured-values dance per file -- see ffmpeg loudnorm docs).
 LOUDNORM_ARGS="loudnorm=I=-16:TP=-1.5:LRA=11"
 SILENCE_TRIM="silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02,areverse,silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.02,areverse"
-FADES="afade=t=in:st=0:d=0.01,afade=t=out:st=-0.01:d=0.01"
+# Fade-out via reverse trick: afade st=-0.01 is rejected by ffmpeg >= 8
+# (start time must be >= 0), so fade in, reverse, fade in, reverse back.
+FADES="afade=t=in:st=0:d=0.01,areverse,afade=t=in:st=0:d=0.01,areverse"
 
 converted=0
 for src in "$SRC_DIR"/*.wav "$SRC_DIR"/*.mp3 "$SRC_DIR"/*.ogg "$SRC_DIR"/*.flac; do
