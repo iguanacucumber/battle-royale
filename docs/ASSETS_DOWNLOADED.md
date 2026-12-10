@@ -220,3 +220,181 @@ page; `license=CC0`, `license_url=https://creativecommons.org/publicdomain/zero/
   `5b3960083a94e18ee47bc84376615a476debc884b18f25b93ea4b6ab3f278e4f`;
   multi-shot recordings split by onset detection into 16 single shots
   (SKS→rifle, Mosin→sniper, CZ-52→sidearm, shotgun), loudnorm mono ogg.
+
+## Round 3 (2026-12-10): ambience, whiz-by, surface footsteps, viewmodels, archetypes
+
+Scope unchanged (`assets/**`, this doc, `assets/MISSING.md`, README
+count line). No Rust code changed; nothing below is wired in code yet.
+Totals after round 3: **395 committed manifest files, 8,575,570 bytes**
+(42 added: 33 sfx `modified: yes` + 9 model `modified: no`). All
+licenses below were verified by fetching the source page myself; where
+a zip carries its own license file the stricter of page vs in-zip terms
+was committed (Tabasco precedent). Every new sound still needs
+auditioning by ear before wiring — descriptions/envelopes were
+inspected programmatically, not listened to.
+
+### Footsteps: genuine stone/metal sets, dirt remains a candidate gap
+
+- **Stone (CC0)** — OpenGameArt `fantozzis-footsteps-grasssand-stone`
+  (author Fantozzi; page license CC0), zip
+  `Fantozzi-footsteps.7z` sha256
+  `415d360e0911c1c1c5355ee94023b772e6f4044f59b9b580610e7dbffd1840fd`
+  (476,363 B; no in-zip license file). Committed the 6 FLAC stone
+  takes (L1/R1/L2/R2/L3/R3 interleaved) as
+  `footstep_stone_000`–`005.ogg`; the 6 sand takes as
+  `footstep_sand_000`–`005.ogg` (honestly labelled sand — a dirt
+  *alternate* candidate, not relabelled dirt). Sprint derives from
+  the walk set in code, as with grass/wood.
+- **Metal (CC0)** — OpenGameArt `metal-footsteps-on-concrete`
+  (author Thimras; page CC0), zip `metal_steps_48k24b.7z` sha256
+  `3df6f81f669dd2f5bf83b8dab46cd0942bd86e7d33cc4409f1ba8470a9df488d`
+  (672,381 B, 25 stereo WAVs, no in-zip license file). Committed 6
+  spread takes (`metal_steps_01/06/11/16/21/25`) as
+  `footstep_metal_000`–`005.ogg`. These are metal-on-concrete steps;
+  audition pending.
+- **Dirt candidate (CC-BY 3.0 by stricter terms)** — OpenGameArt
+  `footsteps-on-different-surfaces` (page author congusbongus, page
+  CC-BY 3.0), zip `footsteps_0.zip` sha256
+  `542564e7f6b3a0b89a0d08542438e030e77a46303855fe5bf1644a48185861e9`
+  (414,824 B). The gravel folder's in-zip `license.txt` says CC0
+  (derived from Ali_6868's Freesound gravel pack), which is *less*
+  strict than the page's CC-BY 3.0, so gravel was committed under
+  CC-BY 3.0 (attribution required, author Ali_6868 via congusbongus):
+  5 takes (`gravel/0,2,4,6,8.ogg`) as `footstep_gravel_000`–`004.ogg`.
+  The pack has no dirt folder (wood/boots/water/dog/metal/grass/
+  tile/gravel/bones/mech); gravel is the nearest loose-ground set and
+  stays labelled gravel. Its metal/tile folders were not committed
+  (CC-BY there too, and metal/tile needs are now covered by CC0 sets).
+
+### Bullet whiz-by (near miss) — Freesound, per-sound pages verified
+
+Individual sound pages were fetched and their license text read
+(Freesound CC0 = "copy, modify, distribute … even for commercial
+purposes, without asking permission"; CC-BY pages state attribution
+terms). Sources are Freesound **HQ preview MP3s** (the original WAV
+needs a Freesound account/API token; previews are the same licensed
+recording). Previews were envelope-checked (rise/fall pass-by shapes)
+but not listened to. Committed, converted mono per the standard
+pipeline:
+
+| File | Source sound | Author | License | Preview sha256 |
+|---|---|---|---|---|
+| `bullet_whizby_real_000.ogg` (0.08 s) | https://freesound.org/people/qubodup/sounds/855248/ "Real Bullet Flyby Sound" | qubodup | CC0 | `46a7506c5b5c5429ea81235146957584924cc00641cbad206ffa5890d057d8b5` |
+| `bullet_whizby_subsonic_000.ogg` (0.53 s after trim) | https://freesound.org/people/modusmogulus/sounds/789222/ "Fly-by whiz SFX (subsonic)" | modusmogulus | CC0 | `3d63db596f172f7df101484c951c556fd249d7db224b3a27b5ba87a9f2170849` |
+| `bullet_whizby_kmoon_002/003/004.ogg` (0.15–0.21 s) | https://freesound.org/people/kMoon/sounds/90782/ , /90783/ , /90784/ "Bullet_Flyby_2/3/4.wav" | kMoon | CC-BY 3.0 | `23330b5ee566fdb245939be6b3e4c7d5bf2538e961db1af88fce23a6cc15e317`, `839e8de1f83a8bed54ae6dbd27e69e253a943a8862be2ac39cc6812b3627db27`, `bc9b0cc707305d215db8c4691767a1553f362776dfc5b3765db6bccbc028c129` |
+| `bullet_whizby_cgeffex_000.ogg` (0.67 s after trim) | https://freesound.org/people/CGEffex/sounds/123222/ "Bullet_whiz.wav" | CGEffex | CC-BY 4.0 | `50ed8f0280f07e0884c89ff0a529501d8872592bed141c1330b66d6b71b103ed` |
+
+Not committed: Audionautics "Bullet passbys.wav" (CC-BY 3.0,
+https://freesound.org/people/Audionautics/sounds/134024/, HQ preview
+sha256 `4c0629ba246f6f3c6d8504a43ea09bbdded75f03affb78a2835afe8e7b2fea9e`)
+— ~13 pass-by events in one 15.8 s file; usable only after onset
+splitting like Tabasco, deferred rather than rushed. LiamG_SFX
+"Futuristic Bullet Flyby" (323076) is CC-BY-NC — rejected. Kenney
+Sci-fi Sounds (zip sha256
+`119340f351a5098ad814f78719438c0da355a9ce8a4c8a3af6a8d48aa3d49e04`,
+CC0 page + in-zip License.txt verified) was downloaded and inventoried
+(70 files: lasers, engines, explosions, doors) — it contains **no**
+bullet whiz-by and no ambience loop, so no files were taken from it.
+
+### Ambience loops + menu music (stereo conversion deviation)
+
+Loop files were converted with loudnorm only (48 kHz, Ogg q5,
+channels preserved; **no silence trim and no fades**, which would
+break the author's loop seam). Loop points were not auditioned;
+audition pending for all. Committed:
+
+| File | Source | Author | License | Length |
+|---|---|---|---|---|
+| `ambience_wind_loop.ogg` | https://opengameart.org/content/wind-loop (`wind-01_0.ogg` sha256 `46fb46bd4b4a89ae523a2f4de781e9a1552fc8febaa2b2b6f039990648240121`) — original by InspectorJ, looped by AntumDeluge | InspectorJ via AntumDeluge | CC-BY 3.0 | 48.9 s stereo |
+| `ambience_crickets_loop.ogg` | https://opengameart.org/content/crickets-ambient-noise-loopable (`crickets_1.mp3` sha256 `5b5bd1f744087888c5623543c3ff80be9c2ce106093993e7c8a8492b0280b2c0`); author says loopable. Page author Wolfgang_; an "(optional) Ted Kerr" copyright notice also appears on the page — CC0 either way | Wolfgang_ | CC0 | 11.5 s stereo |
+| `ambience_cyber_city_loop.ogg` | https://opengameart.org/content/scifi-city-ambient-loop (`busy_cyberworld.ogg` sha256 `db06a538d562b031771f791fe1f5798037030f97dc13d94664b1d7087018ac51`); author: "loops (kinda) seamlessly" | TinyWorlds | CC0 | 29.4 s mono (source mono 22.05 kHz) |
+| `music_menu_loop.ogg` | https://opengameart.org/content/menu-music-loop (`Menu Music.ogg` sha256 `a674a28eedf4fec4110567a2c185f52571e4327ea4917671fd792c0e3f43a56b`); "a short loop used in a little game" | HorrorPen | CC-BY 3.0 | 35.6 s stereo |
+
+Inspected but **not** committed (quality/size/seam reasons):
+IgnasD `wind.zip` (CC0, sha256
+`8f6185f6eb836a5c35c492e8dabd276e507ba3e4dca0e7d551d04c689d0c0d63`;
+6.6 s gusts — repeats too obviously), SketchMan3 wind-woosh loop
+(CC0, 6.0 s, sha256 `0cfdbd3f21ed449689a9024264edf267d0037a6495813a7010827672ec191dac`), pmiller wind-chimes loops (CC0,
+3×~180 s sparse loops, zip sha256 `db5e24a8f6b8e63fd78cbc6d524a3b48545a23e254296acadd0cd5c5ad18443f` — oversized for this
+need), yd dungeon ambience (CC0, 206 s music piece, sha256
+`18da6d6c4492d744f5ebde5bb128a636770df4197d2d4a0b5e8d65df6e27f57b` — no loop claim; small-room/large-hall rows stay missing),
+marcelofg55 "Airy Ambience" (CC-BY 3.0 FLAC, 236 s / 38 MB, sha256
+`b70767fb74c3b786cb08091a0cd4c56212ef5da60fa7b987c538c65f68e42061`), mrpoly "Menu Music" (CC0 wav `awesomeness.wav`,
+sha256 `8fa296fe15051c7030ae16f61f825c83ef50c9d25fa0a9dfc7bf7e38769e1ee7`; HorrorPen's explicit loop preferred). Kenney's
+audio catalogue (casino/digital/impact/interface/music-jingles/
+rpg/sci-fi/ui) contains no ambience pack — category page inventoried.
+
+### Weapon viewmodels — Kenney Blaster Kit candidates (not voxel)
+
+Kenney Blaster Kit (https://kenney.nl/assets/blaster-kit): page tag
+"CC0 licensed" **and** in-zip `License.txt` "(Creative Commons Zero,
+CC0)" verified; zip sha256
+`91e3093e95427d59625e7e2ce2d0399b861600160fd0b4ada7714796b67cea8c`
+(1,724,676 B, 220 entries). Committed GLB only, byte-identical
+(`modified: no`), mirroring Blocky Characters (external texture kept:
+`assets/models/blaster-kit/Textures/colormap.png`, GLB uri
+`Textures/colormap.png` resolves unchanged). Five of 18 blasters were
+chosen by inspected preview silhouettes + geometry (node/vertex/bbox
+stats + preview PNGs) as *provisional* assignments — these are
+low-poly toy blasters, **not voxel** and not modern firearms, so the
+`PLACEHOLDER_viewmodel_*` rows in MISSING.md stay open:
+
+| File | Provisional weapon | Why |
+|---|---|---|
+| `blaster-e.glb` (1,386 verts, z≈1.64, scope+magazine nodes) | sniper | longest gun in kit, scoped |
+| `blaster-f.glb` (1,328 verts, z≈1.31, scope+magazine) | rifle | long scoped gun |
+| `blaster-o.glb` (1,116 verts, widest) | shotgun | preview shows twin muzzles |
+| `blaster-b.glb` (632 verts, shortest z≈0.42) | smg | stubby short gun |
+| `blaster-h.glb` (516 verts, tube body) | grapple | weakest match — generic launcher tube; no grapple-shaped model in kit |
+
+Dimensions are per-GLB accessor bounds (units differ per pack;
+normalise on load). Visual/FP-pass check pending at wiring time.
+
+### Skin archetypes — Quaternius via Poly Pizza candidates (not voxel)
+
+Each Poly Pizza page was fetched and its license badge verified
+individually (Poly Pizza mixes CC0 and CC-BY per model — e.g. the
+other Quaternius "Soldier" page oAArCNHjFB is CC-BY and was **not**
+used). Direct GLB URLs are on `static.poly.pizza`. Committed
+byte-identical (`modified: no`), self-contained GLBs (no external
+textures):
+
+| File | Page (verified CC0: "Public Domain (CC0)" + zero/1.0 link) | Intended archetype | sha256 |
+|---|---|---|---|
+| `assets/models/archetypes/quaternius-ninja.glb` (447 KB) | https://poly.pizza/m/xGYmeDpfTu | ninja | `f9d38ed5156252a675b40a16c8a01795c16b78b464edbde1ab9fc46951ae420e` |
+| `assets/models/archetypes/quaternius-robot.glb` (392 KB) | https://poly.pizza/m/QCm7qe9uNJ | mecha_pilot | `54f1a6999cca701cdc2f8fb67bcd9a283e1154cb80cac356f031bed7c2e74cbe` |
+| `assets/models/archetypes/quaternius-soldier.glb` (1.3 MB) | https://poly.pizza/m/PpLF4rt4ah | space_marine | `06597e2cd20840eee8bed03790f32138e379ba3d6c7f61eb87e29f0c672d4d54` |
+
+Honest limits: all three are **skeletally skinned low-poly** models
+(1 skin, 14 embedded animations each; soldier 18 meshes/14 materials),
+**not** voxel rigid-part models, and have no weapon node. They do not
+satisfy the MISSING.md archetype spec (rigid head/torso/armL/armR/
+legL/legR/weapon, ≤32 palette colours) — those rows stay open; the
+files are downloaded candidates for the integrator to accept, reject,
+or use as silhouette/animation reference. Scale is unchecked
+(accessor extents suggest cm-scale exports for ninja) — normalise on
+load. No verified CC0 **magical_girl** or **cyber_samurai** model was
+found (Quaternius Witch QBEOV9ZUT8 is CC-BY 3.0 and is a witch, not a
+magical girl — not taken); those rows remain missing.
+
+### Proposed event → file mapping (for the wiring agent, not yet wired)
+
+| Event / need | Proposed file(s) | Status |
+|---|---|---|
+| Footstep stone (walk; sprint derived) | `footstep_stone_000`–`005.ogg` | Pack-labelled stone (Fantozzi CC0); audition pending |
+| Footstep metal (walk; sprint derived) | `footstep_metal_000`–`005.ogg` | Pack-labelled metal-on-concrete (Thimras CC0); audition pending |
+| Footstep dirt (walk; sprint derived) | `footstep_gravel_000`–`004.ogg` first choice, `footstep_sand_000`–`005.ogg` alternate | **Candidate only** — no dedicated dirt set found; audition both, keep gravel labelling if used |
+| Bullet whiz-by | `bullet_whizby_real_000`, `bullet_whizby_subsonic_000`, `bullet_whizby_kmoon_002`–`004`, `bullet_whizby_cgeffex_000` | Labelled flybys (CC0 ×2 + CC-BY ×4); audition pending |
+| Outdoor wind ambience loop | `ambience_wind_loop.ogg` | Author-looped (CC-BY 3.0); seam audition pending |
+| Distant outdoor ambience loop | `ambience_crickets_loop.ogg`, `ambience_cyber_city_loop.ogg` | Loopable claims by authors (CC0); seam audition pending |
+| Small-room / large-hall ambience loops | — | **Still missing** (candidates inspected were music pieces without loop claims, or oversized) |
+| Menu music loop | `music_menu_loop.ogg` | Author-stated loop (CC-BY 3.0); seam audition pending. Win/lose stingers unchanged from round 1 |
+| Weapon viewmodels rifle/shotgun/sniper/smg/grapple | `blaster-f/o/e/b/h.glb` (+ shared `Textures/colormap.png`) | Provisional silhouette assignments; not voxel, visual check pending |
+| Skin archetypes ninja/mecha_pilot/space_marine | `quaternius-ninja/robot/soldier.glb` | Skinned low-poly candidates; not voxel rigid-part spec |
+| Skin archetypes magical_girl/cyber_samurai | — | **Still missing** — no verified CC0 match found |
+
+Rejected on license during this round: Red Eclipse sounds (OGA,
+CC-BY-SA 3.0 — share-alike not in allowed set), Crystal Cave ambience
+(CC-BY-SA/GPL), Dark Ambience Loop (CC-BY/GPL — skipped in favour of
+cleaner sources), Futuristic Bullet Flyby (CC-BY-NC). Zip/file hashes
+for rejected-but-inspected sources cited above where downloaded.
