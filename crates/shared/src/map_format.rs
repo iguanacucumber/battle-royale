@@ -174,7 +174,10 @@ impl fmt::Display for MapFormatError {
         match self {
             Self::BadMagic => write!(f, "bad magic: not a BRMP map file"),
             Self::UnsupportedVersion(v) => {
-                write!(f, "unsupported BRMP format version {v} (expected {MAP_FORMAT_VERSION})")
+                write!(
+                    f,
+                    "unsupported BRMP format version {v} (expected {MAP_FORMAT_VERSION})"
+                )
             }
             Self::Truncated => write!(f, "truncated map file"),
             Self::InvalidRle => write!(f, "invalid voxel RLE stream"),
@@ -502,10 +505,7 @@ fn encode_rle(voxels: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_rle_runs(
-    rle: &[u8],
-    expected_voxels: u64,
-) -> Result<Vec<(u32, u8)>, MapFormatError> {
+fn decode_rle_runs(rle: &[u8], expected_voxels: u64) -> Result<Vec<(u32, u8)>, MapFormatError> {
     if rle.len() % 5 != 0 {
         return Err(MapFormatError::InvalidRle);
     }
@@ -651,7 +651,14 @@ mod tests {
             [0, 255, 0, 128],
             [10, 20, 30, 40],
         ];
-        (VoxelGrid { dims, voxels, no_grapple }, palette)
+        (
+            VoxelGrid {
+                dims,
+                voxels,
+                no_grapple,
+            },
+            palette,
+        )
     }
 
     fn sample_map() -> MapData {
@@ -763,12 +770,7 @@ mod tests {
     #[test]
     fn from_grid_forces_reserved_palette_entry_zero() {
         let (grid, _) = sample_grid();
-        let data = MapData::from_grid(
-            &grid,
-            "x",
-            vec![[9, 9, 9, 255], [255, 0, 0, 255]],
-            vec![],
-        );
+        let data = MapData::from_grid(&grid, "x", vec![[9, 9, 9, 255], [255, 0, 0, 255]], vec![]);
         assert_eq!(data.palette[0], [0, 0, 0, 0]);
         assert_eq!(data.palette[1], [255, 0, 0, 255]);
     }
@@ -914,10 +916,8 @@ mod tests {
         let mut data = sample_map();
         // Cm-exact points so the reloaded struct compares exactly equal.
         data.spawn_points = vec![[0.0, 0.25, -1.23]];
-        let path = std::env::temp_dir().join(format!(
-            "brmp-map-format-test-{}.brmp",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("brmp-map-format-test-{}.brmp", std::process::id()));
         save_map(&path, &data).unwrap();
         let loaded = load_map(&path).unwrap();
         let _ = std::fs::remove_file(&path);
