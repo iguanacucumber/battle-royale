@@ -13,3 +13,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
 ] }
 shared.workspace = true
 glam.workspace = true
+# Fake-lag transport queues for UDP mode + bot harness (tools crate).
+tools = { path = "../tools" }
+# Parse data/weapons.ron (+ skins/config) with hardcoded fallbacks in sim.rs.
+ron.workspace = true

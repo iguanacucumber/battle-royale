@@ -1,0 +1,2039 @@
+//! Authoritative server simulation (pure-ish: no Bevy, no sockets).
+//!
+//! Owns per-player input queues, movement via the shared `step()` (never
+//! accepts a client position), lag-compensated hitscan, zone, match end and
+//! the stub wallet/shop. Transport (UDP, fake lag) lives in `main.rs`;
+//! bot clients for the headless harness live at the bottom of this file.
+//!
+//! World: deterministic builder below (flat floor + cover/towers/stairs via
+//! the shared `VoxelGrid` API). NOTE: a shared `build_test_map` builder will
+//! replace `build_server_world` post-merge when the movement owner lands it;
+//! nothing here depends on builder internals beyond `WorldQuery`.
+
+use glam::{IVec3, Vec3};
+use shared::combat::{apply_damage, weapon_damage};
+use shared::movement::{GrapplePhase, MoveState, PlayerInput, PlayerState, step, validate_grapple};
+use shared::netcode::LagCompHistory;
+use shared::protocol::{
+    AckState, ClientMsg, ReliableClientEvent, ReliableServerEvent, ServerMsg, SnapshotPlayer,
+    encode_server, grapple_phase_id, quantize_cm, quantize_vel, quantize_yaw,
+};
+use shared::voxel::VoxelGrid;
+use shared::world::WorldQuery;
+use shared::zone::ZoneState;
+use shared::{Config, SkinDef, WeaponDef};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+use tools::LagQueue;
+
+// ---------------------------------------------------------------------------
+// World builder
+// ---------------------------------------------------------------------------
+
+/// World is 1280x32x1280 voxels at 0.25 m = 320 m x 8 m x 320 m, centred
+/// at (160, 160) in xz. Floor top surface is y = 1.0 m.
+pub const WORLD_CENTER: Vec3 = Vec3::new(160.0, 1.0, 160.0);
+/// Landmark grapple tower near the spawn ring's south-west (for tests/bots).
+#[allow(dead_code)] // used by tests in this binary crate
+pub const GRAPPLE_TOWER_A: Vec3 = Vec3::new(51.0, 4.5, 51.0);
+/// Landmark grapple tower near map centre (bots aim here).
+pub const GRAPPLE_TOWER_B: Vec3 = Vec3::new(173.0, 4.5, 173.0);
+
+pub fn build_server_world() -> VoxelGrid {
+    let mut g = VoxelGrid::empty(IVec3::new(1280, 32, 1280));
+    // Flat floor: voxels y 0..=3 -> top at y=1.0 m.
+    g.fill_box(IVec3::new(0, 0, 0), IVec3::new(1279, 3, 1279), 1);
+    // Perimeter walls (keep players/bots on the map; voxel x/z out of
+    // bounds is empty in the shared grid).
+    let wall = |g: &mut VoxelGrid, min: IVec3, max: IVec3| g.fill_box(min, max, 3);
+    wall(&mut g, IVec3::new(0, 4, 0), IVec3::new(1279, 11, 3));
+    wall(&mut g, IVec3::new(0, 4, 1276), IVec3::new(1279, 11, 1279));
+    wall(&mut g, IVec3::new(0, 4, 0), IVec3::new(3, 11, 1279));
+    wall(&mut g, IVec3::new(1276, 4, 0), IVec3::new(1279, 11, 1279));
+
+    let v = IVec3::new;
+    // Cover boxes (2 m crates) in a deterministic pattern.
+    for &(x, z) in &[
+        (120, 300),
+        (200, 380),
+        (320, 240),
+        (420, 420),
+        (560, 320),
+        (700, 500),
+        (860, 380),
+        (980, 620),
+        (1080, 440),
+        (240, 760),
+        (480, 860),
+        (760, 900),
+        (1020, 980),
+        (340, 1080),
+        (640, 1180),
+        (940, 1120),
+    ] {
+        g.fill_box(v(x, 4, z), v(x + 7, 11, z + 7), 2);
+    }
+    // Long low walls.
+    g.fill_box(v(200, 4, 560), v(320, 9, 567), 3);
+    g.fill_box(v(700, 4, 200), v(707, 9, 340), 3);
+    g.fill_box(v(900, 4, 800), v(1040, 9, 807), 3);
+    // A NoGrapple slab (palette 5): solid, but grapple anchors rejected.
+    g.fill_box(v(560, 4, 640), v(620, 7, 650), 5);
+    for z in 640..=650 {
+        for y in 4..=7 {
+            for x in 560..=620 {
+                g.set_no_grapple(v(x, y, z), true);
+            }
+        }
+    }
+    // Towers: pillars with a cap platform.
+    let tower = |g: &mut VoxelGrid, cx: i32, cz: i32, top: i32| {
+        g.fill_box(v(cx, 4, cz), v(cx + 15, top, cz + 15), 4);
+        g.fill_box(v(cx - 4, top + 1, cz - 4), v(cx + 19, top + 1, cz + 19), 4);
+    };
+    tower(&mut g, 200, 196, 27); // grapple tower A (world x~50, z~49..53)
+    tower(&mut g, 688, 688, 27); // grapple tower B near centre (x~172)
+    tower(&mut g, 1000, 240, 23);
+    tower(&mut g, 240, 1000, 23);
+    // Stairs up to a platform near centre-west: 8 ascending steps.
+    for i in 0..8i32 {
+        let x = 400 + i * 8;
+        g.fill_box(v(x, 4, 600), v(x + 7, 4 + i * 2, 631), 2);
+    }
+    g
+}
+
+/// Deterministic spawn spread: golden-angle spiral around map centre,
+/// radius 25..125 m, facing the centre. `index` is the 0-based join order.
+pub fn spawn_position_for(index: usize) -> (Vec3, f32) {
+    let angle = index as f32 * 2.399_963; // golden angle
+    let radius = 25.0 + ((index * 37) % 100) as f32;
+    let pos = Vec3::new(
+        WORLD_CENTER.x + angle.cos() * radius,
+        1.0,
+        WORLD_CENTER.z + angle.sin() * radius,
+    );
+    let to_centre = WORLD_CENTER - pos;
+    let yaw = (-to_centre.x).atan2(-to_centre.z);
+    (pos, yaw)
+}
+
+// ---------------------------------------------------------------------------
+// Data tables (weapons / skins): parse data/*.ron if found, else defaults
+// matching data/weapons.ron and data/skins.ron at skeleton commit ce2ce7a.
+// ---------------------------------------------------------------------------
+
+fn candidate_paths(name: &str) -> Vec<std::path::PathBuf> {
+    vec![
+        std::path::PathBuf::from(format!("data/{name}")),
+        std::path::PathBuf::from(format!("../../data/{name}")),
+        std::path::PathBuf::from(format!("../data/{name}")),
+    ]
+}
+
+pub fn default_weapons() -> Vec<WeaponDef> {
+    let mk = |id: &str,
+              name: &str,
+              damage: f32,
+              hs: f32,
+              interval: f32,
+              mag: u32,
+              reload: f32,
+              range: f32,
+              pellets: u32,
+              auto: bool| WeaponDef {
+        id: id.into(),
+        name: name.into(),
+        damage,
+        headshot_mult: hs,
+        fire_interval_s: interval,
+        mag_size: mag,
+        reload_s: reload,
+        range_m: range,
+        pellets,
+        automatic: auto,
+    };
+    vec![
+        mk("rifle", "Rifle", 25.0, 2.0, 0.12, 30, 1.6, 200.0, 1, true),
+        mk(
+            "shotgun",
+            "Scattergun",
+            9.0,
+            1.5,
+            0.9,
+            6,
+            2.2,
+            60.0,
+            8,
+            false,
+        ),
+        mk(
+            "sniper", "Longshot", 95.0, 2.0, 1.4, 5, 2.8, 400.0, 1, false,
+        ),
+        mk(
+            "smg",
+            "Ripper SMG",
+            14.0,
+            1.8,
+            0.07,
+            40,
+            1.8,
+            120.0,
+            1,
+            true,
+        ),
+    ]
+}
+
+pub fn default_skins() -> Vec<SkinDef> {
+    // Mirrors data/skins.ron (ids/prices only matter server-side).
+    let mk = |id: &str, price: u64| SkinDef {
+        id: id.into(),
+        name: id.into(),
+        archetype: String::new(),
+        rarity: shared::Rarity::Common,
+        price_tokens: price,
+        mesh_ref: String::new(),
+        palette_index: 0,
+        atlas_index: 0,
+        licensed: false,
+        license_ref: String::new(),
+    };
+    vec![
+        mk("ninja_base", 0),
+        mk("ninja_crimson", 300),
+        mk("mecha_base", 800),
+        mk("magical_girl_base", 800),
+        mk("marine_base", 400),
+        mk("samurai_base", 1500),
+    ]
+}
+
+fn load_weapons() -> Vec<WeaponDef> {
+    for p in candidate_paths("weapons.ron") {
+        if let Ok(s) = std::fs::read_to_string(&p)
+            && let Ok(v) = ron::from_str::<Vec<WeaponDef>>(&s)
+            && !v.is_empty()
+        {
+            return v;
+        }
+    }
+    default_weapons()
+}
+
+fn load_skins() -> Vec<SkinDef> {
+    for p in candidate_paths("skins.ron") {
+        if let Ok(s) = std::fs::read_to_string(&p)
+            && let Ok(v) = ron::from_str::<Vec<SkinDef>>(&s)
+            && !v.is_empty()
+        {
+            return v;
+        }
+    }
+    default_skins()
+}
+
+fn load_config() -> Config {
+    for p in candidate_paths("config.ron") {
+        if let Ok(c) = Config::load(&p) {
+            return c;
+        }
+    }
+    Config::default()
+}
+
+// ---------------------------------------------------------------------------
+// Small deterministic RNG (xorshift64*) — no rand crate on the server.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Lcg(pub u64);
+
+impl Lcg {
+    pub fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// Uniform in [0, n); n==0 returns 0.
+    pub fn next_range(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next_u64() % n }
+    }
+    pub fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing routing
+// ---------------------------------------------------------------------------
+
+/// A server message addressed to one player (the transport looks the
+/// player up by id; see `main.rs`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    pub to: u16,
+    pub msg: ServerMsg,
+}
+
+impl Outgoing {
+    fn new(to: u16, msg: ServerMsg) -> Self {
+        Self { to, msg }
+    }
+}
+
+/// Encode a server message into one or more <=1200 B packets. Snapshots
+/// are chunked by splitting the players vec (each chunk re-encoded);
+/// any other oversize message is dropped with a log line.
+pub fn encode_server_chunked(msg: &ServerMsg) -> Vec<Vec<u8>> {
+    let bytes = encode_server(msg);
+    if bytes.len() <= shared::MAX_PACKET_BYTES {
+        return vec![bytes];
+    }
+    if let ServerMsg::Snapshot {
+        server_time,
+        players,
+    } = msg
+    {
+        let mut out = Vec::new();
+        let mut chunk: Vec<SnapshotPlayer> = Vec::new();
+        for p in players {
+            chunk.push(p.clone());
+            let probe = ServerMsg::Snapshot {
+                server_time: *server_time,
+                players: chunk.clone(),
+            };
+            if encode_server(&probe).len() > shared::MAX_PACKET_BYTES {
+                chunk.pop();
+                if chunk.is_empty() {
+                    eprintln!("[server] dropping single oversize snapshot player");
+                    continue;
+                }
+                out.push(encode_server(&ServerMsg::Snapshot {
+                    server_time: *server_time,
+                    players: std::mem::take(&mut chunk),
+                }));
+                chunk.push(p.clone());
+            }
+        }
+        if !chunk.is_empty() {
+            out.push(encode_server(&ServerMsg::Snapshot {
+                server_time: *server_time,
+                players: chunk,
+            }));
+        }
+        return out;
+    }
+    eprintln!("[server] dropping oversize packet ({} bytes)", bytes.len());
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Players
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // addr/spawn_index are transport/API surface for main.rs
+pub struct PlayerEntry {
+    pub id: u16,
+    pub name: String,
+    pub addr: Option<SocketAddr>,
+    pub state: PlayerState,
+    /// Accepted, not-yet-processed inputs (seq order).
+    pub input_queue: VecDeque<PlayerInput>,
+    /// Next expected input seq; None until the first accepted input.
+    pub next_seq: Option<u32>,
+    pub last_input: Option<PlayerInput>,
+    pub last_processed_seq: u32,
+    pub has_processed: bool,
+    /// Consecutive ticks spent repeating `last_input` (cap 5, then neutral).
+    pub repeat_count: u32,
+    pub violations: u32,
+    /// Rate-limit budget for the current tick window.
+    pub budget_tick: u64,
+    pub accepted_this_tick: u32,
+    /// Grapple bookkeeping.
+    pub last_grapple_held: bool,
+    pub last_grapple_reject_tick: Option<u64>,
+    pub grapple_attempts: u32,
+    pub grapple_confirms: u32,
+    pub grapple_rejects: u32,
+    pub grapple_rejects_suppressed: u32,
+    /// Per-weapon last accepted shot tick (fire-rate enforcement).
+    pub last_shot_by_weapon: HashMap<String, u64>,
+    pub shots_fired: u32,
+    pub shots_hit: u32,
+    pub kills: u32,
+    pub spawn_index: usize,
+}
+
+impl PlayerEntry {
+    fn new(
+        id: u16,
+        name: String,
+        addr: Option<SocketAddr>,
+        state: PlayerState,
+        spawn_index: usize,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            addr,
+            state,
+            input_queue: VecDeque::new(),
+            next_seq: None,
+            last_input: None,
+            last_processed_seq: 0,
+            has_processed: false,
+            repeat_count: 0,
+            violations: 0,
+            budget_tick: 0,
+            accepted_this_tick: 0,
+            last_grapple_held: false,
+            last_grapple_reject_tick: None,
+            grapple_attempts: 0,
+            grapple_confirms: 0,
+            grapple_rejects: 0,
+            grapple_rejects_suppressed: 0,
+            last_shot_by_weapon: HashMap::new(),
+            shots_fired: 0,
+            shots_hit: 0,
+            kills: 0,
+            spawn_index,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ServerSim
+// ---------------------------------------------------------------------------
+
+/// Authoritative simulation. Drive with `handle_client_msg` for network
+/// traffic and `tick()` once per 1/60 s.
+pub struct ServerSim {
+    pub cfg: Config,
+    pub world: VoxelGrid,
+    pub zone: ZoneState,
+    /// BTreeMap: deterministic iteration order (bots reproducibility).
+    pub players: BTreeMap<u16, PlayerEntry>,
+    pub tick_count: u64,
+    pub history: LagCompHistory,
+    pub weapons: Vec<WeaponDef>,
+    pub skins: Vec<SkinDef>,
+    /// Stub economy: seeded 1000 tokens/player. Post-merge wiring: replace
+    /// with the economy owner's `Store` trait impl (SQLite) behind this
+    /// same check; `ShopPurchase` validation logic stays identical.
+    pub wallet: HashMap<String, u64>,
+    pub owned: HashMap<u16, Vec<String>>,
+    pub match_ended: bool,
+    pub death_count: u64,
+    next_id: u16,
+    snapshot_round: u64,
+}
+
+impl ServerSim {
+    pub fn new() -> Self {
+        Self::with_data(load_config(), load_weapons(), load_skins())
+    }
+
+    pub fn with_data(cfg: Config, weapons: Vec<WeaponDef>, skins: Vec<SkinDef>) -> Self {
+        let zone = ZoneState::new(&cfg, WORLD_CENTER);
+        Self {
+            cfg,
+            world: build_server_world(),
+            zone,
+            players: BTreeMap::new(),
+            tick_count: 0,
+            history: LagCompHistory::default(),
+            weapons,
+            skins,
+            wallet: HashMap::new(),
+            owned: HashMap::new(),
+            match_ended: false,
+            death_count: 0,
+            next_id: 1,
+            snapshot_round: 0,
+        }
+    }
+
+    pub fn server_time(&self) -> f32 {
+        self.tick_count as f32 * self.cfg.tick_dt()
+    }
+
+    pub fn dt(&self) -> f32 {
+        self.cfg.tick_dt()
+    }
+
+    /// Join a player at the next deterministic spawn slot. Returns None
+    /// when the match is full (`Config::max_players`).
+    pub fn add_player(&mut self, name: String, addr: Option<SocketAddr>) -> Option<u16> {
+        if self.players.len() >= self.cfg.max_players {
+            eprintln!(
+                "[server] join rejected: match full ({})",
+                self.cfg.max_players
+            );
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let spawn_index = self.players.len();
+        let (pos, yaw) = spawn_position_for(spawn_index);
+        let state = PlayerState::spawn(pos, yaw, &self.cfg);
+        self.players
+            .insert(id, PlayerEntry::new(id, name, addr, state, spawn_index));
+        self.wallet.insert(id.to_string(), 1000);
+        self.owned.insert(id, Vec::new());
+        Some(id)
+    }
+
+    #[allow(dead_code)] // API for transport disconnect handling
+    pub fn remove_player(&mut self, id: u16) {
+        self.players.remove(&id);
+        self.wallet.remove(&id.to_string());
+        self.owned.remove(&id);
+    }
+
+    pub fn player(&self, id: u16) -> Option<&PlayerEntry> {
+        self.players.get(&id)
+    }
+
+    #[allow(dead_code)] // used by tests / future economy wiring
+    pub fn wallet_balance(&self, id: u16) -> u64 {
+        self.wallet.get(&id.to_string()).copied().unwrap_or(0)
+    }
+
+    #[allow(dead_code)]
+    pub fn alive_count(&self) -> usize {
+        self.players.values().filter(|p| p.state.alive).count()
+    }
+
+    // -- client messages ----------------------------------------------------
+
+    /// Handle one decoded client message from player `id`. Returns
+    /// addressed server messages (Welcome/acks are tick-driven; this
+    /// returns immediate replies: Pong, Resync, ShopResult, fire verdicts,
+    /// and Death/MatchEnd caused by a shot).
+    pub fn handle_client_msg(&mut self, id: u16, msg: &ClientMsg) -> Vec<Outgoing> {
+        match msg {
+            ClientMsg::Hello { version, name } => {
+                if *version != shared::PROTOCOL_VERSION {
+                    eprintln!(
+                        "[server] kick player {id}: protocol {version} != {}",
+                        shared::PROTOCOL_VERSION
+                    );
+                    return Vec::new(); // kick: no reply (see main.rs)
+                }
+                match self.players.get_mut(&id) {
+                    Some(p) => {
+                        if !name.is_empty() {
+                            p.name = name.clone();
+                        }
+                        vec![Outgoing::new(
+                            id,
+                            ServerMsg::Welcome {
+                                player_id: id,
+                                protocol: shared::PROTOCOL_VERSION,
+                                tick_rate: self.cfg.tick_rate,
+                            },
+                        )]
+                    }
+                    None => {
+                        // Unknown id + valid Hello: create the player here
+                        // (transport pre-creates when it has an addr).
+                        match self.add_player(name.clone(), None) {
+                            Some(new_id) => vec![Outgoing::new(
+                                new_id,
+                                ServerMsg::Welcome {
+                                    player_id: new_id,
+                                    protocol: shared::PROTOCOL_VERSION,
+                                    tick_rate: self.cfg.tick_rate,
+                                },
+                            )],
+                            None => Vec::new(),
+                        }
+                    }
+                }
+            }
+            ClientMsg::InputBatch { inputs } => {
+                self.enqueue_inputs(id, inputs);
+                Vec::new()
+            }
+            ClientMsg::Fire {
+                seq,
+                server_time_estimate,
+                origin,
+                dir,
+                weapon_id,
+            } => self.handle_fire(id, *seq, *server_time_estimate, *origin, *dir, weapon_id),
+            ClientMsg::Ping { t } => vec![Outgoing::new(
+                id,
+                ServerMsg::Pong {
+                    t: *t,
+                    server_time: self.server_time(),
+                },
+            )],
+            ClientMsg::Reliable(ev) => self.handle_reliable(id, ev),
+        }
+    }
+
+    fn handle_reliable(&mut self, id: u16, ev: &ReliableClientEvent) -> Vec<Outgoing> {
+        match ev {
+            ReliableClientEvent::RequestResync => {
+                let Some(p) = self.players.get(&id) else {
+                    return Vec::new();
+                };
+                let pos = p.state.pos;
+                vec![Outgoing::new(
+                    id,
+                    ServerMsg::Reliable(ReliableServerEvent::Resync {
+                        pos_cm: [quantize_cm(pos.x), quantize_cm(pos.y), quantize_cm(pos.z)],
+                    }),
+                )]
+            }
+            ReliableClientEvent::Ready => Vec::new(),
+            ReliableClientEvent::ShopPurchase { skin_id } => {
+                // Stub wiring (see `wallet` field docs): validate balance
+                // server-side, grant ownership. Prices are cosmetic-only.
+                let result = |ok: bool, reason: &str| {
+                    Outgoing::new(
+                        id,
+                        ServerMsg::Reliable(ReliableServerEvent::ShopResult {
+                            skin_id: skin_id.clone(),
+                            ok,
+                            reason: reason.to_string(),
+                        }),
+                    )
+                };
+                let Some(def) = self.skins.iter().find(|s| &s.id == skin_id).cloned() else {
+                    return vec![result(false, "unknown skin")];
+                };
+                if self.owned.get(&id).is_some_and(|v| v.contains(skin_id)) {
+                    return vec![result(false, "already owned")];
+                }
+                let key = id.to_string();
+                let balance = self.wallet.get(&key).copied().unwrap_or(0);
+                if balance < def.price_tokens {
+                    return vec![result(false, "insufficient funds")];
+                }
+                self.wallet.insert(key, balance - def.price_tokens);
+                self.owned.entry(id).or_default().push(skin_id.clone());
+                vec![result(true, "ok")]
+            }
+        }
+    }
+
+    /// Input queue logic (inline, plan NETCODE/Server):
+    /// strict seq order, duplicates/old ignored, seq jump > 60 rejected
+    /// and flagged, at most 2 new inputs accepted per tick window.
+    fn enqueue_inputs(&mut self, id: u16, inputs: &[PlayerInput]) {
+        let tick = self.tick_count;
+        let cap = self.cfg.pending_cap;
+        let Some(entry) = self.players.get_mut(&id) else {
+            return;
+        };
+        if entry.budget_tick != tick {
+            entry.budget_tick = tick;
+            entry.accepted_this_tick = 0;
+        }
+        for raw in inputs {
+            let inp = raw.sanitized();
+            if let Some(expected) = entry.next_seq {
+                if inp.seq < expected {
+                    continue; // duplicate / old: ignore silently
+                }
+                if inp.seq - expected > 60 {
+                    entry.violations += 1;
+                    eprintln!(
+                        "[server] player {id} seq jump {} -> {} rejected (violation {})",
+                        expected, inp.seq, entry.violations
+                    );
+                    continue;
+                }
+            }
+            if entry.accepted_this_tick >= 2 {
+                entry.violations += 1;
+                eprintln!(
+                    "[server] player {id} input flood: >2 inputs/tick rejected (violation {})",
+                    entry.violations
+                );
+                continue;
+            }
+            if entry.input_queue.len() >= cap {
+                entry.violations += 1;
+                eprintln!("[server] player {id} input queue full, rejected");
+                continue;
+            }
+            entry.next_seq = Some(inp.seq.wrapping_add(1));
+            entry.accepted_this_tick += 1;
+            entry.input_queue.push_back(inp);
+        }
+    }
+
+    /// Hitscan fire resolution with lag compensation (plan SHOOTING):
+    /// rewind clamped to `Config::max_rewind_ms` (250 ms), origin checked
+    /// against the shooter's server eye position (1 m tolerance), static
+    /// world raycast compared against rewound body/head AABBs by distance,
+    /// per-weapon fire rate enforced.
+    fn handle_fire(
+        &mut self,
+        id: u16,
+        seq: u32,
+        server_time_estimate: f32,
+        origin: Vec3,
+        dir: Vec3,
+        weapon_id: &str,
+    ) -> Vec<Outgoing> {
+        let Some(weapon) = self.weapons.iter().find(|w| w.id == weapon_id).cloned() else {
+            eprintln!("[server] player {id} fire unknown weapon {weapon_id:?}");
+            return vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+            )];
+        };
+        let (shooter_eye, shooter_alive) = match self.players.get(&id) {
+            Some(p) => (p.state.eye_pos(), p.state.alive),
+            None => return Vec::new(),
+        };
+        if !shooter_alive {
+            return Vec::new();
+        }
+        if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-6 {
+            return vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+            )];
+        }
+        let dir = dir.normalize();
+        // Origin validation: within 1 m of server eye, else retract.
+        if origin.distance(shooter_eye) > 1.0 {
+            eprintln!(
+                "[server] player {id} fire origin spoof: {:?} vs eye {:?}",
+                origin, shooter_eye
+            );
+            if let Some(p) = self.players.get_mut(&id) {
+                p.violations += 1;
+            }
+            return vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+            )];
+        }
+        // Fire rate per weapon.
+        let interval_ticks = ((weapon.fire_interval_s / self.cfg.tick_dt()).ceil() as u64).max(1);
+        {
+            let p = self.players.get_mut(&id).expect("shooter exists");
+            if let Some(&last) = p.last_shot_by_weapon.get(&weapon.id)
+                && self.tick_count.saturating_sub(last) < interval_ticks
+            {
+                p.violations += 1;
+                eprintln!("[server] player {id} fire-rate violation ({weapon_id})");
+                return vec![Outgoing::new(
+                    id,
+                    ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+                )];
+            }
+            p.last_shot_by_weapon
+                .insert(weapon.id.clone(), self.tick_count);
+            p.shots_fired += 1;
+        }
+
+        // Rewind: render_time = estimate - interp delay, clamped (plan).
+        let now = self.server_time();
+        let estimate = if server_time_estimate.is_finite() {
+            server_time_estimate
+        } else {
+            now
+        };
+        let interp_s = self.cfg.interp_delay_ms / 1000.0;
+        let max_rewind_s = self.cfg.max_rewind_ms / 1000.0;
+        let render_time = estimate - interp_s;
+        let requested = now - render_time;
+        if requested > max_rewind_s + 1e-4 {
+            eprintln!(
+                "[server] player {id} rewind {:.0}ms clamped to {:.0}ms",
+                requested * 1000.0,
+                max_rewind_s * 1000.0
+            );
+        }
+        let rewind_time = self.history.rewind_time(now, render_time, max_rewind_s);
+        let boxes: Vec<(u16, Vec3, Vec3)> = self
+            .history
+            .at(rewind_time)
+            .cloned()
+            .unwrap_or_else(|| self.current_boxes());
+
+        // Static world blocks by distance.
+        let world_dist = self
+            .world
+            .raycast(origin, dir, weapon.range_m)
+            .map(|h| h.dist)
+            .unwrap_or(f32::INFINITY);
+
+        // Nearest rewound AABB hit (body+head boxes; head half.y < 0.5).
+        let mut best: Option<(f32, u16, bool)> = None;
+        for (target_id, centre, half) in &boxes {
+            if *target_id == id {
+                continue;
+            }
+            // Skip targets dead now (a corpse cannot be re-killed).
+            if !self.players.get(target_id).is_some_and(|p| p.state.alive) {
+                continue;
+            }
+            let Some(t) = ray_box(origin, dir, *centre, *half) else {
+                continue;
+            };
+            if t > weapon.range_m {
+                continue;
+            }
+            let is_head = half.y < 0.5;
+            if best.is_none_or(|(bt, _, _)| t < bt) {
+                best = Some((t, *target_id, is_head));
+            }
+        }
+
+        let mut out = Vec::new();
+        let Some((dist, target_id, headshot)) = best else {
+            return out; // clean miss: no verdict packet (client retracts its own tentative marker)
+        };
+        if dist >= world_dist {
+            return out; // blocked by static world
+        }
+
+        // Apply per-pellet damage (deterministic same-direction pellets).
+        let dmg_per_pellet = weapon_damage(&weapon, headshot, dist);
+        let mut total = 0.0f32;
+        let mut killed = false;
+        for _ in 0..weapon.pellets.max(1) {
+            let Some(target) = self.players.get_mut(&target_id) else {
+                break;
+            };
+            if !target.state.alive {
+                killed = true;
+                break;
+            }
+            let (h, s, dead) =
+                apply_damage(target.state.health, target.state.shield, dmg_per_pellet);
+            target.state.health = h;
+            target.state.shield = s;
+            total += dmg_per_pellet;
+            if dead {
+                target.state.alive = false;
+                target.state.move_state = MoveState::Dead;
+                target.state.vel = Vec3::ZERO;
+                target.state.grapple.phase = GrapplePhase::Cooldown;
+                target.state.grapple.cooldown_timer = self.cfg.grapple_cooldown;
+                killed = true;
+                break;
+            }
+        }
+        if total <= 0.0 {
+            return out;
+        }
+        if let Some(p) = self.players.get_mut(&id) {
+            p.shots_hit += 1;
+            if killed {
+                p.kills += 1;
+            }
+        }
+        out.push(Outgoing::new(
+            id,
+            ServerMsg::Reliable(ReliableServerEvent::HitConfirm {
+                seq,
+                damage: total,
+                killed,
+            }),
+        ));
+        if killed {
+            self.death_count += 1;
+            out.push(Outgoing::new(
+                target_id,
+                ServerMsg::Reliable(ReliableServerEvent::Death {
+                    cause: format!("weapon:{}", weapon.id),
+                }),
+            ));
+            out.extend(self.check_match_end());
+        }
+        out
+    }
+
+    fn current_boxes(&self) -> Vec<(u16, Vec3, Vec3)> {
+        let mut v = Vec::new();
+        for p in self.players.values() {
+            if p.state.alive {
+                v.extend(player_hit_boxes(p.id, &p.state));
+            }
+        }
+        v
+    }
+
+    /// Match end: <=1 alive after >=1 death, emitted exactly once.
+    fn check_match_end(&mut self) -> Vec<Outgoing> {
+        if self.match_ended || self.death_count == 0 {
+            return Vec::new();
+        }
+        let alive: Vec<u16> = self
+            .players
+            .values()
+            .filter(|p| p.state.alive)
+            .map(|p| p.id)
+            .collect();
+        if alive.len() > 1 {
+            return Vec::new();
+        }
+        self.match_ended = true;
+        let winner_id = alive.first().copied().unwrap_or(0);
+        self.players
+            .keys()
+            .map(|&to| {
+                Outgoing::new(
+                    to,
+                    ServerMsg::Reliable(ReliableServerEvent::MatchEnd { winner_id }),
+                )
+            })
+            .collect()
+    }
+
+    // -- tick ---------------------------------------------------------------
+
+    /// Advance the simulation one fixed tick (60 Hz). Returns addressed
+    /// Ack (30 Hz), Snapshot (20 Hz, interest-managed), grapple verdicts,
+    /// zone warnings, deaths and the match-end event.
+    pub fn tick(&mut self) -> Vec<Outgoing> {
+        self.tick_count += 1;
+        let dt = self.cfg.tick_dt();
+        let tick = self.tick_count;
+        let mut out: Vec<Outgoing> = Vec::new();
+
+        // Zone.
+        let stage_before = self.zone.stage;
+        self.zone.update(dt, &self.cfg);
+        if self.zone.stage != stage_before {
+            let radius = self.zone.target_radius;
+            for &pid in self.players.keys() {
+                out.push(Outgoing::new(
+                    pid,
+                    ServerMsg::Reliable(ReliableServerEvent::ZoneWarning { new_radius: radius }),
+                ));
+            }
+        }
+        let zone_dps = self.zone.damage_per_second(&self.cfg);
+
+        // Players: one queued input per tick (plan), repeat-last <=5.
+        for (&pid, entry) in self.players.iter_mut() {
+            let cfg = &self.cfg;
+            let world = &self.world;
+            // --- choose input to apply ---
+            let prev_held = entry.last_grapple_held;
+            let input: PlayerInput = if let Some(inp) = entry.input_queue.pop_front() {
+                entry.repeat_count = 0;
+                entry.last_input = Some(inp);
+                entry.last_processed_seq = inp.seq;
+                entry.has_processed = true;
+                inp
+            } else if entry.repeat_count < 5 {
+                entry.repeat_count += 1;
+                match entry.last_input {
+                    Some(mut r) => {
+                        r.seq = entry.last_processed_seq;
+                        r
+                    }
+                    None => PlayerInput::neutral(entry.last_processed_seq),
+                }
+            } else {
+                entry.repeat_count += 1;
+                PlayerInput::neutral(entry.last_processed_seq)
+            };
+
+            // Facing comes from aim_dir (shared step uses state yaw).
+            let aim = input.aim_dir;
+            if aim.is_finite() && Vec3::new(aim.x, 0.0, aim.z).length_squared() > 1e-6 {
+                entry.state.yaw = (-aim.x).atan2(-aim.z);
+                entry.state.pitch = aim.y.clamp(-1.0, 1.0).asin();
+            }
+
+            // --- grapple verdict on the held-transition ---
+            if entry.state.alive && input.grapple_held && !prev_held {
+                entry.grapple_attempts += 1;
+                let (verdict, anchor) = validate_grapple(&entry.state, &input, world, cfg);
+                if verdict == shared::GrappleVerdict::Ok {
+                    entry.grapple_confirms += 1;
+                    out.push(Outgoing::new(
+                        pid,
+                        ServerMsg::Reliable(ReliableServerEvent::GrappleConfirm {
+                            anchor: anchor.unwrap_or(entry.state.pos),
+                        }),
+                    ));
+                } else {
+                    let throttled = entry
+                        .last_grapple_reject_tick
+                        .is_some_and(|t| tick.saturating_sub(t) < 60);
+                    if throttled {
+                        entry.grapple_rejects_suppressed += 1;
+                    } else {
+                        entry.grapple_rejects += 1;
+                        entry.last_grapple_reject_tick = Some(tick);
+                        out.push(Outgoing::new(
+                            pid,
+                            ServerMsg::Reliable(ReliableServerEvent::GrappleReject),
+                        ));
+                    }
+                }
+            }
+
+            // --- authoritative step (never a client position) ---
+            entry.state = step(&entry.state, &input, dt, world, cfg);
+            entry.last_grapple_held = input.grapple_held;
+
+            // Speed audit (step already hard-caps; flag grapple outliers).
+            let hs = Vec3::new(entry.state.vel.x, 0.0, entry.state.vel.z).length();
+            let cap = cfg.sprint_speed * cfg.speed_hard_cap_mult;
+            if hs > cap * 1.05 && entry.state.grapple.phase != GrapplePhase::Attached {
+                entry.violations += 1;
+                eprintln!(
+                    "[server] player {pid} speed {:.2} m/s over cap {:.2} (violation {})",
+                    hs, cap, entry.violations
+                );
+            }
+
+            // --- zone damage ---
+            if entry.state.alive && self.zone.is_outside(entry.state.pos) {
+                let (h, s, dead) =
+                    apply_damage(entry.state.health, entry.state.shield, zone_dps * dt);
+                entry.state.health = h;
+                entry.state.shield = s;
+                if dead {
+                    entry.state.alive = false;
+                    entry.state.move_state = MoveState::Dead;
+                    entry.state.vel = Vec3::ZERO;
+                    entry.state.grapple.phase = GrapplePhase::Cooldown;
+                    entry.state.grapple.cooldown_timer = cfg.grapple_cooldown;
+                    out.push(Outgoing::new(
+                        pid,
+                        ServerMsg::Reliable(ReliableServerEvent::Death {
+                            cause: "zone".to_string(),
+                        }),
+                    ));
+                }
+            }
+        }
+        self.count_zone_deaths();
+        out.extend(self.check_match_end());
+
+        // Lag-comp history: one sample per tick, alive players only.
+        let boxes = self.current_boxes();
+        self.history.push(self.server_time(), boxes);
+
+        // Ack 30 Hz.
+        if tick.is_multiple_of(2) {
+            for p in self.players.values() {
+                out.push(Outgoing::new(
+                    p.id,
+                    ServerMsg::Ack(AckState {
+                        last_seq: p.last_processed_seq,
+                        pos_cm: [
+                            quantize_cm(p.state.pos.x),
+                            quantize_cm(p.state.pos.y),
+                            quantize_cm(p.state.pos.z),
+                        ],
+                        vel_q: [
+                            quantize_vel(p.state.vel.x),
+                            quantize_vel(p.state.vel.y),
+                            quantize_vel(p.state.vel.z),
+                        ],
+                        yaw_q: quantize_yaw(p.state.yaw),
+                        move_state: move_state_id(p.state.move_state),
+                        grapple_phase: grapple_phase_id(p.state.grapple.phase),
+                        health: p.state.health.clamp(0.0, 255.0) as u8,
+                        shield: p.state.shield.clamp(0.0, 255.0) as u8,
+                        alive: p.state.alive,
+                    }),
+                ));
+            }
+        }
+
+        // Snapshot 20 Hz with interest management: players >80 m from the
+        // recipient are only included every 6th snapshot round.
+        if tick.is_multiple_of(3) {
+            self.snapshot_round += 1;
+            let round = self.snapshot_round;
+            let all: Vec<SnapshotPlayer> = self.players.values().map(snapshot_player).collect();
+            let positions: BTreeMap<u16, Vec3> =
+                self.players.values().map(|p| (p.id, p.state.pos)).collect();
+            let server_time = self.server_time();
+            for (&recipient, rpos) in &positions {
+                let included: Vec<SnapshotPlayer> = all
+                    .iter()
+                    .filter(|sp| {
+                        if sp.id == recipient {
+                            return true;
+                        }
+                        let tp = positions[&sp.id];
+                        let d = Vec3::new(tp.x - rpos.x, 0.0, tp.z - rpos.z).length();
+                        d <= 80.0 || round.is_multiple_of(6)
+                    })
+                    .cloned()
+                    .collect();
+                out.push(Outgoing::new(
+                    recipient,
+                    ServerMsg::Snapshot {
+                        server_time,
+                        players: included,
+                    },
+                ));
+            }
+        }
+
+        out
+    }
+
+    /// `death_count` is a high-water mark over dead players: fire deaths
+    /// increment it in `handle_fire`; this picks up zone deaths from the
+    /// tick loop (where `players` is borrowed). Never double-counts.
+    fn count_zone_deaths(&mut self) {
+        let dead_total = self.players.values().filter(|p| !p.state.alive).count() as u64;
+        if dead_total > self.death_count {
+            self.death_count = dead_total;
+        }
+    }
+}
+
+fn move_state_id(m: MoveState) -> u8 {
+    match m {
+        MoveState::Walk => 0,
+        MoveState::Sprint => 1,
+        MoveState::Airborne => 2,
+        MoveState::Sliding => 3,
+        MoveState::Mantling => 4,
+        MoveState::Dead => 5,
+    }
+}
+
+fn snapshot_player(p: &PlayerEntry) -> SnapshotPlayer {
+    SnapshotPlayer {
+        id: p.id,
+        pos_cm: [
+            quantize_cm(p.state.pos.x),
+            quantize_cm(p.state.pos.y),
+            quantize_cm(p.state.pos.z),
+        ],
+        vel_q: [
+            quantize_vel(p.state.vel.x),
+            quantize_vel(p.state.vel.y),
+            quantize_vel(p.state.vel.z),
+        ],
+        yaw_q: quantize_yaw(p.state.yaw),
+        health: p.state.health.clamp(0.0, 255.0) as u8,
+        shield: p.state.shield.clamp(0.0, 255.0) as u8,
+        move_state: move_state_id(p.state.move_state),
+        grappling: p.state.grapple.phase == GrapplePhase::Attached,
+    }
+}
+
+/// Body + head hitboxes for one player: (id, centre, half-extents).
+/// Non-overlapping vertical split of the 1.8 m capsule: body 0..1.3 m,
+/// head 1.3..1.8 m (head half.y=0.25 marks the headshot region).
+pub fn player_hit_boxes(id: u16, state: &PlayerState) -> Vec<(u16, Vec3, Vec3)> {
+    vec![
+        (
+            id,
+            state.pos + Vec3::new(0.0, 0.65, 0.0),
+            Vec3::new(0.4, 0.65, 0.4),
+        ),
+        (
+            id,
+            state.pos + Vec3::new(0.0, 1.55, 0.0),
+            Vec3::new(0.22, 0.25, 0.22),
+        ),
+    ]
+}
+
+/// Ray vs AABB (slab method). `dir` must be normalized. Returns entry t.
+pub fn ray_box(origin: Vec3, dir: Vec3, centre: Vec3, half: Vec3) -> Option<f32> {
+    let min = centre - half;
+    let max = centre + half;
+    let mut t_min = 0.0f32;
+    let mut t_max = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = match axis {
+            0 => (origin.x, dir.x, min.x, max.x),
+            1 => (origin.y, dir.y, min.y, max.y),
+            _ => (origin.z, dir.z, min.z, max.z),
+        };
+        if d.abs() < 1e-8 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t1 = (lo - o) * inv;
+            let mut t2 = (hi - o) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_max < t_min {
+                return None;
+            }
+        }
+    }
+    if t_max < 0.0 {
+        None
+    } else {
+        Some(t_min.max(0.0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bot clients + headless harness (plan tools: server + N bots, one process)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // name is harness/API surface
+pub struct BotClient {
+    pub id: u16,
+    pub name: String,
+    pub seq: u32,
+    pub fire_seq: u32,
+    /// Locally predicted state (shared `step`, same as a real client).
+    pub predicted: PlayerState,
+    pub last_server_pos: Option<Vec3>,
+    /// Last known server positions of everyone (from Acks/Snapshots).
+    pub known: BTreeMap<u16, Vec3>,
+    pub dest: Vec3,
+    pub rng: Lcg,
+    pub next_fire_tick: u64,
+    pub next_grapple_tick: u64,
+    pub grapple_attempts: u32,
+    pub grapple_confirms: u32,
+    pub grapple_rejects: u32,
+    pub shots_attempted: u32,
+    pub shots_hit: u32,
+}
+
+impl BotClient {
+    pub fn new(id: u16, name: String, initial: PlayerState, seed: u64) -> Self {
+        let mut rng = Lcg::new(seed ^ (id as u64).wrapping_mul(0x9E37_79B9));
+        let ang = rng.next_f32() * std::f32::consts::TAU;
+        let rad = 10.0 + rng.next_f32() * 40.0;
+        let dest = Vec3::new(
+            WORLD_CENTER.x + ang.cos() * rad,
+            1.0,
+            WORLD_CENTER.z + ang.sin() * rad,
+        );
+        Self {
+            id,
+            name,
+            seq: 0,
+            fire_seq: 0,
+            predicted: initial,
+            last_server_pos: None,
+            known: BTreeMap::new(),
+            dest,
+            rng,
+            next_fire_tick: 0,
+            next_grapple_tick: 120 + (id as u64 * 37 % 240),
+            grapple_attempts: 0,
+            grapple_confirms: 0,
+            grapple_rejects: 0,
+            shots_attempted: 0,
+            shots_hit: 0,
+        }
+    }
+
+    /// Generate this tick's input: sprint toward the bot's destination,
+    /// occasionally grapple at the centre tower, rarely jump/slide.
+    /// Advances local prediction with the shared `step()`.
+    pub fn generate_input(&mut self, world: &VoxelGrid, cfg: &Config, tick: u64) -> PlayerInput {
+        if !self.predicted.alive {
+            let inp = PlayerInput::neutral(self.seq);
+            self.seq += 1;
+            return inp;
+        }
+        // New destination when arrived (deterministic via bot LCG).
+        let to_dest = Vec3::new(
+            self.dest.x - self.predicted.pos.x,
+            0.0,
+            self.dest.z - self.predicted.pos.z,
+        );
+        if to_dest.length() < 3.0 {
+            let ang = self.rng.next_f32() * std::f32::consts::TAU;
+            let rad = 5.0 + self.rng.next_f32() * 55.0;
+            self.dest = Vec3::new(
+                WORLD_CENTER.x + ang.cos() * rad,
+                1.0,
+                WORLD_CENTER.z + ang.sin() * rad,
+            );
+        }
+        let mut aim_dir = if to_dest.length_squared() > 1e-6 {
+            to_dest.normalize()
+        } else {
+            Vec3::NEG_Z
+        };
+        let mut grapple_held = false;
+        if tick >= self.next_grapple_tick {
+            grapple_held = true;
+            self.grapple_attempts += 1;
+            let eye = self.predicted.eye_pos();
+            aim_dir = (GRAPPLE_TOWER_B - eye).normalize_or_zero();
+            if aim_dir == Vec3::ZERO {
+                aim_dir = Vec3::Y;
+            }
+            self.next_grapple_tick = tick + 300 + self.rng.next_range(240);
+        }
+        let mut inp = PlayerInput {
+            seq: self.seq,
+            move_vec: glam::Vec2::new(0.0, 1.0),
+            jump: self.predicted.grounded && self.rng.next_f32() < 0.004,
+            slide: self.rng.next_f32() < 0.01,
+            sprint: true,
+            grapple_held,
+            aim_dir,
+        };
+        self.seq += 1;
+        inp = inp.sanitized();
+        // Mirror the server's yaw-from-aim, then predict locally.
+        if Vec3::new(inp.aim_dir.x, 0.0, inp.aim_dir.z).length_squared() > 1e-6 {
+            self.predicted.yaw = (-inp.aim_dir.x).atan2(-inp.aim_dir.z);
+            self.predicted.pitch = inp.aim_dir.y.clamp(-1.0, 1.0).asin();
+        }
+        self.predicted = step(&self.predicted, &inp, cfg.tick_dt(), world, cfg);
+        inp
+    }
+
+    /// Generate a fire request at the nearest known opponent in range,
+    /// aimed from the predicted eye at their last snapshot centre.
+    pub fn generate_fire(&mut self, tick: u64, dt: f32) -> Option<ClientMsg> {
+        if tick < self.next_fire_tick || !self.predicted.alive {
+            return None;
+        }
+        let eye = self.predicted.eye_pos();
+        let mut best: Option<(f32, Vec3)> = None;
+        for (&oid, &opos) in &self.known {
+            if oid == self.id {
+                continue;
+            }
+            let centre = opos + Vec3::new(0.0, 0.9, 0.0);
+            let d = eye.distance(centre);
+            if d < 70.0 && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, centre));
+            }
+        }
+        let Some((_, centre)) = best else {
+            self.next_fire_tick = tick + 30;
+            return None;
+        };
+        let dir = (centre - eye).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            self.next_fire_tick = tick + 30;
+            return None;
+        }
+        self.fire_seq += 1;
+        self.shots_attempted += 1;
+        self.next_fire_tick = tick + 24 + self.rng.next_range(10);
+        Some(ClientMsg::Fire {
+            seq: self.fire_seq,
+            // Bot shares the harness tick clock (a synced client clock).
+            server_time_estimate: tick as f32 * dt,
+            origin: eye,
+            dir,
+            weapon_id: "rifle".to_string(),
+        })
+    }
+
+    pub fn on_server_msg(&mut self, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Ack(ack) => {
+                let pos = Vec3::new(
+                    shared::protocol::dequantize_cm(ack.pos_cm[0]),
+                    shared::protocol::dequantize_cm(ack.pos_cm[1]),
+                    shared::protocol::dequantize_cm(ack.pos_cm[2]),
+                );
+                self.last_server_pos = Some(pos);
+                self.known.insert(self.id, pos);
+            }
+            ServerMsg::Snapshot { players, .. } => {
+                for p in players {
+                    if p.id != self.id {
+                        self.known.insert(
+                            p.id,
+                            Vec3::new(
+                                shared::protocol::dequantize_cm(p.pos_cm[0]),
+                                shared::protocol::dequantize_cm(p.pos_cm[1]),
+                                shared::protocol::dequantize_cm(p.pos_cm[2]),
+                            ),
+                        );
+                    }
+                }
+            }
+            ServerMsg::Reliable(ReliableServerEvent::HitConfirm { .. }) => {
+                self.shots_hit += 1;
+            }
+            ServerMsg::Reliable(ReliableServerEvent::GrappleConfirm { .. }) => {
+                self.grapple_confirms += 1;
+            }
+            ServerMsg::Reliable(ReliableServerEvent::GrappleReject) => {
+                self.grapple_rejects += 1;
+            }
+            ServerMsg::Reliable(ReliableServerEvent::Death { .. }) => {
+                self.predicted.alive = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotFinalStats {
+    pub id: u16,
+    pub final_pos: Vec3,
+    pub alive: bool,
+    pub dist_traveled: f32,
+    pub grapple_attempts: u32,
+    pub grapple_confirms: u32,
+    pub grapple_rejects: u32,
+    pub shots_attempted: u32,
+    pub shots_fired: u32,
+    pub shots_hit_server: u32,
+    pub shots_hit_client: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BotRunStats {
+    pub ticks: u64,
+    pub positions_hash: u64,
+    pub dropped_up: u64,
+    pub dropped_down: u64,
+    pub bots: Vec<BotFinalStats>,
+}
+
+fn ms_to_ticks(ms: u32) -> u32 {
+    ((ms as f32 / 1000.0) * 60.0).round() as u32
+}
+
+/// Enqueue with fake lag: per-packet jitter (mutates the queue delay,
+/// tools' LagQueue semantics) and probabilistic loss via the harness LCG.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_with_lag(
+    q: &mut LagQueue<Vec<u8>>,
+    tick: u64,
+    bytes: Vec<u8>,
+    base_ms: u32,
+    jitter_ms: u32,
+    loss_pct: u32,
+    rng: &mut Lcg,
+    dropped: &mut u64,
+) {
+    if loss_pct > 0 && rng.next_range(100) < loss_pct as u64 {
+        *dropped += 1;
+        return;
+    }
+    let jitter_ticks = ms_to_ticks(jitter_ms);
+    q.delay_ticks = ms_to_ticks(base_ms)
+        + if jitter_ticks > 0 {
+            rng.next_range(jitter_ticks as u64 + 1) as u32
+        } else {
+            0
+        };
+    q.push(tick, bytes);
+}
+
+/// Headless bot harness: ServerSim + N `BotClient`s in one process, all
+/// traffic through per-bot `LagQueue<Vec<u8>>`s (encoded wire bytes, so
+/// decode/encode and the <=1200 B chunking are exercised too). Prints a
+/// stats block; deterministic for a given seed. Corrections are
+/// impossible by construction: the server never accepts a position.
+#[allow(clippy::too_many_arguments)] // harness config knobs, grouped in main
+pub fn run_bots(
+    n_bots: usize,
+    seconds: u64,
+    seed: u64,
+    lag_ms_up: u32,
+    lag_ms_down: u32,
+    jitter_ms: u32,
+    loss_pct: u32,
+) -> BotRunStats {
+    let mut sim = ServerSim::new();
+    let dt = sim.dt();
+    let total_ticks = seconds * 60;
+    let mut bots: Vec<BotClient> = Vec::new();
+    let mut up: Vec<LagQueue<Vec<u8>>> = Vec::new();
+    let mut down: Vec<LagQueue<Vec<u8>>> = Vec::new();
+    let mut id_to_idx: BTreeMap<u16, usize> = BTreeMap::new();
+    for i in 0..n_bots {
+        let name = format!("bot-{i}");
+        let Some(id) = sim.add_player(name.clone(), None) else {
+            eprintln!("[bots] could not add bot {i} (match full)");
+            break;
+        };
+        id_to_idx.insert(id, bots.len());
+        let initial = sim.player(id).expect("just added").state;
+        bots.push(BotClient::new(id, name, initial, seed));
+        up.push(LagQueue::new(0));
+        down.push(LagQueue::new(0));
+    }
+    let mut rng = Lcg::new(seed ^ 0xB07_5EED);
+    let mut dropped_up = 0u64;
+    let mut dropped_down = 0u64;
+    let mut prev_pos: BTreeMap<u16, Vec3> =
+        sim.players.values().map(|p| (p.id, p.state.pos)).collect();
+    let mut path_len: BTreeMap<u16, f32> = BTreeMap::new();
+
+    let route_outgoing = |outs: Vec<Outgoing>,
+                          down: &mut Vec<LagQueue<Vec<u8>>>,
+                          id_to_idx: &BTreeMap<u16, usize>,
+                          rng: &mut Lcg,
+                          dropped: &mut u64,
+                          tick: u64| {
+        for o in outs {
+            let Some(&idx) = id_to_idx.get(&o.to) else {
+                continue;
+            };
+            for chunk in encode_server_chunked(&o.msg) {
+                enqueue_with_lag(
+                    &mut down[idx],
+                    tick,
+                    chunk,
+                    lag_ms_down,
+                    jitter_ms,
+                    loss_pct,
+                    rng,
+                    dropped,
+                );
+            }
+        }
+    };
+
+    // Bot predictions step against a clone of the (static) world/config
+    // so the mutable server sim can be driven in the same loop.
+    let bot_world = sim.world.clone();
+    let bot_cfg = sim.cfg.clone();
+    for tick in 0..total_ticks {
+        // 1) Bots generate inputs/fire from predicted + snapshot state.
+        for (i, bot) in bots.iter_mut().enumerate() {
+            let inp = bot.generate_input(&bot_world, &bot_cfg, tick);
+            let bytes =
+                shared::protocol::encode_client(&ClientMsg::InputBatch { inputs: vec![inp] });
+            enqueue_with_lag(
+                &mut up[i],
+                tick,
+                bytes,
+                lag_ms_up,
+                jitter_ms,
+                loss_pct,
+                &mut rng,
+                &mut dropped_up,
+            );
+            if let Some(fire) = bot.generate_fire(tick, dt) {
+                let bytes = shared::protocol::encode_client(&fire);
+                enqueue_with_lag(
+                    &mut up[i],
+                    tick,
+                    bytes,
+                    lag_ms_up,
+                    jitter_ms,
+                    loss_pct,
+                    &mut rng,
+                    &mut dropped_up,
+                );
+            }
+        }
+        // 2) Deliver due client packets to the server.
+        for i in 0..bots.len() {
+            while let Some(bytes) = up[i].poll(tick) {
+                let id = bots[i].id;
+                if let Ok(msg) = shared::protocol::decode_client(&bytes) {
+                    let outs = sim.handle_client_msg(id, &msg);
+                    route_outgoing(
+                        outs,
+                        &mut down,
+                        &id_to_idx,
+                        &mut rng,
+                        &mut dropped_down,
+                        tick,
+                    );
+                }
+            }
+        }
+        // 3) Deliver due server packets to bots.
+        for (i, bot) in bots.iter_mut().enumerate() {
+            while let Some(bytes) = down[i].poll(tick) {
+                if let Ok(msg) = shared::protocol::decode_server(&bytes) {
+                    bot.on_server_msg(&msg);
+                }
+            }
+        }
+        // 4) Server tick; outputs re-enter the down lag queues.
+        let outs = sim.tick();
+        route_outgoing(
+            outs,
+            &mut down,
+            &id_to_idx,
+            &mut rng,
+            &mut dropped_down,
+            tick,
+        );
+        // Server-observed path length per player.
+        for p in sim.players.values() {
+            if let Some(prev) = prev_pos.get(&p.id) {
+                *path_len.entry(p.id).or_insert(0.0) += prev.distance(p.state.pos);
+            }
+            prev_pos.insert(p.id, p.state.pos);
+        }
+    }
+
+    // FNV-1a over quantized final positions (sorted by id via BTreeMap).
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut stats: Vec<BotFinalStats> = Vec::new();
+    for bot in &bots {
+        let entry = sim.player(bot.id);
+        let (final_pos, alive, g_conf, g_rej, fired, hit_srv) = match entry {
+            Some(e) => (
+                e.state.pos,
+                e.state.alive,
+                e.grapple_confirms,
+                e.grapple_rejects,
+                e.shots_fired,
+                e.shots_hit,
+            ),
+            None => (Vec3::ZERO, false, 0, 0, 0, 0),
+        };
+        for v in [final_pos.x, final_pos.y, final_pos.z] {
+            let q = quantize_cm(v) as u32;
+            for b in q.to_le_bytes() {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        stats.push(BotFinalStats {
+            id: bot.id,
+            final_pos,
+            alive,
+            dist_traveled: path_len.get(&bot.id).copied().unwrap_or(0.0),
+            grapple_attempts: bot.grapple_attempts,
+            grapple_confirms: g_conf,
+            grapple_rejects: g_rej,
+            shots_attempted: bot.shots_attempted,
+            shots_fired: fired,
+            shots_hit_server: hit_srv,
+            shots_hit_client: bot.shots_hit,
+        });
+    }
+
+    println!(
+        "bot_harness ticks={} bots={} seed={} lag_up_ms={} lag_down_ms={} jitter_ms={} loss_pct={} dropped_up={} dropped_down={} positions_hash={:#018x}",
+        sim.tick_count,
+        stats.len(),
+        seed,
+        lag_ms_up,
+        lag_ms_down,
+        jitter_ms,
+        loss_pct,
+        dropped_up,
+        dropped_down,
+        hash
+    );
+    for s in &stats {
+        println!(
+            "bot id={} alive={} pos=({:.2},{:.2},{:.2}) dist_traveled={:.2}m grapple_attempts={} grapple_confirm={} grapple_reject={} shots_attempted={} shots_fired_server={} shots_hit_server={} shots_hit_client={}",
+            s.id,
+            s.alive,
+            s.final_pos.x,
+            s.final_pos.y,
+            s.final_pos.z,
+            s.dist_traveled,
+            s.grapple_attempts,
+            s.grapple_confirms,
+            s.grapple_rejects,
+            s.shots_attempted,
+            s.shots_fired,
+            s.shots_hit_server,
+            s.shots_hit_client
+        );
+    }
+    BotRunStats {
+        ticks: sim.tick_count,
+        positions_hash: hash,
+        dropped_up,
+        dropped_down,
+        bots: stats,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sim_with(n: usize) -> (ServerSim, Vec<u16>) {
+        let mut sim = ServerSim::new();
+        let mut ids = Vec::new();
+        for i in 0..n {
+            ids.push(
+                sim.add_player(format!("p{i}"), None)
+                    .expect("join should succeed"),
+            );
+        }
+        (sim, ids)
+    }
+
+    fn input(seq: u32) -> PlayerInput {
+        let mut i = PlayerInput::neutral(seq);
+        i.move_vec = glam::Vec2::new(0.0, 1.0);
+        i.sprint = true;
+        i
+    }
+
+    fn has_reject(outs: &[Outgoing], id: u16) -> bool {
+        outs.iter().any(|o| {
+            o.to == id
+                && matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::GrappleReject)
+                )
+        })
+    }
+
+    #[test]
+    fn spoofed_grapple_aim_sky_rejected_not_attached() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Known flat spot; aim straight up (nothing in range).
+        sim.players.get_mut(&id).unwrap().state.pos = Vec3::new(40.0, 1.0, 40.0);
+        let mut inp = input(1);
+        inp.grapple_held = true;
+        inp.aim_dir = Vec3::Y;
+        inp.move_vec = glam::Vec2::ZERO;
+        let _ = sim.handle_client_msg(id, &ClientMsg::InputBatch { inputs: vec![inp] });
+        let outs = sim.tick();
+        let p = sim.player(id).unwrap();
+        assert_ne!(p.state.grapple.phase, GrapplePhase::Attached);
+        assert!(has_reject(&outs, id), "expected GrappleReject in {outs:?}");
+        assert_eq!(p.grapple_attempts, 1);
+        assert_eq!(p.grapple_confirms, 0);
+    }
+
+    #[test]
+    fn valid_grapple_at_tower_confirms_and_attaches() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // 10 m west of grapple tower A (west face x=50), facing +X.
+        sim.players.get_mut(&id).unwrap().state.pos = GRAPPLE_TOWER_A + Vec3::new(-11.0, -3.5, 0.0);
+        let mut inp = input(1);
+        inp.grapple_held = true;
+        inp.move_vec = glam::Vec2::ZERO;
+        inp.aim_dir = Vec3::X;
+        let _ = sim.handle_client_msg(id, &ClientMsg::InputBatch { inputs: vec![inp] });
+        let outs = sim.tick();
+        let confirmed = outs.iter().any(|o| {
+            o.to == id
+                && matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::GrappleConfirm { .. })
+                )
+        });
+        assert!(confirmed, "expected GrappleConfirm in {outs:?}");
+        assert_eq!(
+            sim.player(id).unwrap().state.grapple.phase,
+            GrapplePhase::Attached
+        );
+    }
+
+    #[test]
+    fn duplicate_and_old_seq_ignored() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        let _ = sim.handle_client_msg(
+            id,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(1)],
+            },
+        );
+        let _ = sim.handle_client_msg(
+            id,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(1), input(0)],
+            },
+        );
+        let p = sim.player(id).unwrap();
+        assert_eq!(p.input_queue.len(), 1);
+        assert_eq!(p.next_seq, Some(2));
+        assert_eq!(p.violations, 0);
+    }
+
+    #[test]
+    fn seq_jump_1000_rejected_and_flagged() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        let _ = sim.handle_client_msg(
+            id,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(1)],
+            },
+        );
+        let _ = sim.handle_client_msg(
+            id,
+            &ClientMsg::InputBatch {
+                inputs: vec![input(1001)],
+            },
+        );
+        let p = sim.player(id).unwrap();
+        assert_eq!(p.input_queue.len(), 1, "jumped input must not enqueue");
+        assert_eq!(p.next_seq, Some(2));
+        assert_eq!(p.violations, 1);
+    }
+
+    /// Build a history with `target` boxes at `line_pos` at t_line and at
+    /// `away_pos` at t_away, then fire from `shooter_eye` along +X at the
+    /// given server_time_estimate. Returns (outgoing, target health).
+    fn fire_with_history(
+        sim: &mut ServerSim,
+        shooter: u16,
+        target: u16,
+        line_pos: Vec3,
+        away_pos: Vec3,
+        t_line: f32,
+        t_away: f32,
+        estimate: f32,
+    ) -> (Vec<Outgoing>, f32) {
+        let mk_state = |pos: Vec3| {
+            let mut s = sim.player(target).unwrap().state;
+            s.pos = pos;
+            s
+        };
+        let line_boxes = player_hit_boxes(target, &mk_state(line_pos));
+        let away_boxes = player_hit_boxes(target, &mk_state(away_pos));
+        sim.history.push(t_line, line_boxes);
+        sim.history.push(t_away, away_boxes);
+        let eye = sim.player(shooter).unwrap().state.eye_pos();
+        // Aim at the target's chest where it was on the firing line
+        // (a horizontal eye-level ray would legitimately hit the head box).
+        let dir = (line_pos + Vec3::new(0.0, 0.9, 0.0) - eye).normalize();
+        let outs = sim.handle_client_msg(
+            shooter,
+            &ClientMsg::Fire {
+                seq: 7,
+                server_time_estimate: estimate,
+                origin: eye,
+                dir,
+                weapon_id: "rifle".to_string(),
+            },
+        );
+        let health = sim.player(target).unwrap().state.health;
+        (outs, health)
+    }
+
+    #[test]
+    fn fire_at_strafing_target_with_rewind_registers() {
+        let (mut sim, ids) = sim_with(2);
+        let (shooter, target) = (ids[0], ids[1]);
+        // Settle both onto the floor for 60 ticks (server_time = 1.0 s).
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        for _ in 0..60 {
+            let _ = sim.tick();
+        }
+        // Shooter back at a known eye (neutral ticks did not move anyone).
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&target).unwrap().state.shield = 0.0;
+        // At t=0.75 (250 ms ago) target was on the +X line z=50; now it
+        // has strafed to z=55. Estimate 0.85 -> render 0.75 -> hit.
+        let (outs, health) = fire_with_history(
+            &mut sim,
+            shooter,
+            target,
+            Vec3::new(15.0, 1.0, 50.0),
+            Vec3::new(15.0, 1.0, 55.0),
+            0.75,
+            1.0,
+            0.85,
+        );
+        assert!(
+            outs.iter().any(|o| matches!(
+                o.msg,
+                ServerMsg::Reliable(ReliableServerEvent::HitConfirm { killed: false, .. })
+            )),
+            "expected HitConfirm, got {outs:?}"
+        );
+        assert!(
+            (health - 75.0).abs() < 1e-4,
+            "health={health} (rifle 25 dmg)"
+        );
+    }
+
+    #[test]
+    fn rewind_400ms_is_clamped_and_misses() {
+        let (mut sim, ids) = sim_with(2);
+        let (shooter, target) = (ids[0], ids[1]);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        for _ in 0..60 {
+            let _ = sim.tick();
+        }
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&target).unwrap().state.shield = 0.0;
+        // Target was on the firing line only at t=0.60 (400 ms ago) and
+        // away by t=0.75. Estimate 0.70 -> render 0.60 requested, but the
+        // 250 ms clamp rewinds only to 0.75 -> clean miss, no damage.
+        let (outs, health) = fire_with_history(
+            &mut sim,
+            shooter,
+            target,
+            Vec3::new(15.0, 1.0, 50.0),
+            Vec3::new(15.0, 1.0, 55.0),
+            0.60,
+            0.75,
+            0.70,
+        );
+        assert!(
+            !outs.iter().any(|o| matches!(
+                o.msg,
+                ServerMsg::Reliable(ReliableServerEvent::HitConfirm { .. })
+            )),
+            "clamped shot must not register, got {outs:?}"
+        );
+        assert!((health - 100.0).abs() < 1e-4, "health={health}");
+    }
+
+    #[test]
+    fn fire_origin_spoof_retracted() {
+        let (mut sim, ids) = sim_with(2);
+        let shooter = ids[0];
+        let eye = sim.player(shooter).unwrap().state.eye_pos();
+        let outs = sim.handle_client_msg(
+            shooter,
+            &ClientMsg::Fire {
+                seq: 3,
+                server_time_estimate: sim.server_time(),
+                origin: eye + Vec3::new(5.0, 0.0, 0.0), // 5 m from server eye
+                dir: Vec3::X,
+                weapon_id: "rifle".to_string(),
+            },
+        );
+        assert!(outs.iter().any(|o| matches!(
+            o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq: 3 })
+        )));
+        assert_eq!(sim.player(shooter).unwrap().shots_fired, 0);
+    }
+
+    #[test]
+    fn zone_kills_outside_player() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Map corner is ~226 m from centre: outside the 200 m start zone.
+        let p = sim.players.get_mut(&id).unwrap();
+        p.state.pos = Vec3::new(2.0, 1.0, 2.0);
+        p.state.health = 0.1;
+        p.state.shield = 0.0;
+        let mut saw_death = false;
+        for _ in 0..30 {
+            for o in sim.tick() {
+                if o.to == id
+                    && matches!(
+                        o.msg,
+                        ServerMsg::Reliable(ReliableServerEvent::Death { cause })
+                            if cause == "zone"
+                    )
+                {
+                    saw_death = true;
+                }
+            }
+        }
+        assert!(saw_death, "expected zone Death event");
+        assert!(!sim.player(id).unwrap().state.alive);
+    }
+
+    #[test]
+    fn winner_declared_once_when_one_left() {
+        let (mut sim, ids) = sim_with(2);
+        let (winner, loser) = (ids[0], ids[1]);
+        // Winner near centre, loser outside the zone with minimal health.
+        sim.players.get_mut(&winner).unwrap().state.pos = WORLD_CENTER + Vec3::new(0.0, 0.0, 0.0);
+        let l = sim.players.get_mut(&loser).unwrap();
+        l.state.pos = Vec3::new(2.0, 1.0, 2.0);
+        l.state.health = 0.1;
+        l.state.shield = 0.0;
+        // MatchEnd is broadcast to every player; count emission rounds.
+        let mut match_end_rounds = 0u32;
+        let mut winner_seen = None;
+        for _ in 0..40 {
+            let mut round_seen = false;
+            for o in sim.tick() {
+                if let ServerMsg::Reliable(ReliableServerEvent::MatchEnd { winner_id }) = o.msg {
+                    round_seen = true;
+                    winner_seen = Some(winner_id);
+                }
+            }
+            if round_seen {
+                match_end_rounds += 1;
+            }
+        }
+        assert_eq!(match_end_rounds, 1, "MatchEnd must fire exactly once");
+        assert_eq!(winner_seen, Some(winner));
+        assert!(sim.match_ended);
+    }
+
+    #[test]
+    fn shop_purchase_validates_balance_stub() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        assert_eq!(sim.wallet_balance(id), 1000);
+        // Affordable skin (300): debit + grant.
+        let outs = sim.handle_client_msg(
+            id,
+            &ClientMsg::Reliable(ReliableClientEvent::ShopPurchase {
+                skin_id: "ninja_crimson".to_string(),
+            }),
+        );
+        assert!(outs.iter().any(|o| matches!(
+            &o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::ShopResult { ok: true, .. })
+        )));
+        assert_eq!(sim.wallet_balance(id), 700);
+        // Too expensive now (1500 > 700): rejected, balance unchanged.
+        let outs = sim.handle_client_msg(
+            id,
+            &ClientMsg::Reliable(ReliableClientEvent::ShopPurchase {
+                skin_id: "samurai_base".to_string(),
+            }),
+        );
+        assert!(outs.iter().any(|o| matches!(
+            &o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::ShopResult { ok: false, .. })
+        )));
+        assert_eq!(sim.wallet_balance(id), 700);
+    }
+
+    #[test]
+    fn bot_harness_short_run_deterministic() {
+        let a = run_bots(2, 1, 4242, 75, 75, 0, 0);
+        let b = run_bots(2, 1, 4242, 75, 75, 0, 0);
+        assert_eq!(a.ticks, 60);
+        assert_eq!(a.positions_hash, b.positions_hash);
+        assert_eq!(a.bots.len(), 2);
+        for s in &a.bots {
+            assert!(
+                s.dist_traveled > 0.5,
+                "bot {} barely moved: {}",
+                s.id,
+                s.dist_traveled
+            );
+        }
+    }
+}
