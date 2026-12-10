@@ -10,6 +10,8 @@ use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
 use bevy::window::WindowResolution;
 use bevy_seedling::prelude::*;
 
+mod game;
+mod hud;
 mod render;
 
 #[derive(Resource, Default)]
@@ -127,5 +129,8 @@ fn main() {
     .add_systems(Update, update_overlay);
     // === SUBAGENT WIRING (append your install() line here) ===
     render::install(&mut app);
+    game::install(&mut app);
+    hud::install(&mut app);
     app.run();
 }
+

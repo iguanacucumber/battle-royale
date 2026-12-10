@@ -1,0 +1,1376 @@
+//! Client gameplay: FPS camera, fixed-tick prediction + reconciliation,
+//! UDP netcode, remote players, grapple rope, viewmodel, tracers, fire.
+//!
+//! Map ownership note: this module builds its OWN local map
+//! ([`build_game_map`], 160x32x160 voxels = 40x8x40 m) for collision and
+//! prediction. The render agent builds a `WorldGrid(Arc<VoxelGrid>)` in
+//! `render.rs` (parallel branch, not merged) and the server uses its own
+//! map too, so local prediction and the authoritative server world can
+//! diverge until post-merge all three converge on ONE shared
+//! `build_test_map()` (swap [`LocalWorld`]'s grid construction then).
+//!
+//! Clock sync: the shared netcode `ClockSync` is not merged on this branch,
+//! so a minimal median-of-last-5 offset (from Ping/Pong) is implemented
+//! locally in [`NetClient`]; replace with shared ClockSync post-merge.
+
+use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
+use bevy::input::mouse::MouseMotion;
+use bevy::light::PointLight;
+use bevy::math::EulerRot;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use glam::{IVec3, Vec2, Vec3};
+use shared::config::Config;
+use shared::data::WeaponDef;
+use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
+use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
+use shared::protocol::{
+    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
+    decode_server, dequantize_cm, dequantize_vel, encode_client,
+};
+use shared::voxel::VoxelGrid;
+use shared::world::WorldQuery;
+use std::collections::HashMap;
+use std::net::UdpSocket;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const LOCAL_SPAWN: Vec3 = Vec3::new(8.0, 1.0, 32.0);
+const MOUSE_SENS: f32 = 0.0022;
+const TRACER_POOL: usize = 32;
+const TRACER_LIFE_S: f32 = 0.06;
+const HITMARKER_S: f32 = 0.1;
+const RECON_DECAY_S: f32 = 0.1;
+const INTERP_DELAY_S: f32 = 0.1;
+const REMOTE_DESPAWN_S: f32 = 2.0;
+
+// ---------------------------------------------------------------------------
+// Local prediction map (see module doc: swap to shared map post-merge).
+// ---------------------------------------------------------------------------
+
+/// Flat floor + boxes/stairs/tower for collision/prediction only.
+pub fn build_game_map() -> VoxelGrid {
+    let mut g = VoxelGrid::empty(IVec3::new(160, 32, 160));
+    // Floor: y 0..3 voxels -> top surface at 1.0 m.
+    g.fill_box(IVec3::new(0, 0, 0), IVec3::new(159, 3, 159), 1);
+    // Low perimeter lip so players cannot walk off the test area.
+    g.fill_box(IVec3::new(0, 4, 0), IVec3::new(159, 7, 0), 2);
+    g.fill_box(IVec3::new(0, 4, 159), IVec3::new(159, 7, 159), 2);
+    g.fill_box(IVec3::new(0, 4, 0), IVec3::new(0, 7, 159), 2);
+    g.fill_box(IVec3::new(159, 4, 0), IVec3::new(159, 7, 159), 2);
+    // Big block west, tall block mid.
+    g.fill_box(IVec3::new(32, 4, 32), IVec3::new(47, 11, 47), 2);
+    g.fill_box(IVec3::new(64, 4, 80), IVec3::new(79, 19, 95), 3);
+    // Stairs rising east to a platform on pillars.
+    for i in 0..8i32 {
+        let x0 = 96 + i * 4;
+        g.fill_box(IVec3::new(x0, 4, 96), IVec3::new(x0 + 3, 4 + i * 2, 111), 2);
+    }
+    g.fill_box(IVec3::new(128, 20, 96), IVec3::new(143, 23, 111), 3);
+    g.fill_box(IVec3::new(128, 4, 96), IVec3::new(131, 19, 99), 2);
+    g.fill_box(IVec3::new(140, 4, 108), IVec3::new(143, 19, 111), 2);
+    // Tower south-west; its top layer is tagged NoGrapple.
+    g.fill_box(IVec3::new(32, 4, 120), IVec3::new(47, 31, 135), 3);
+    for z in 120..=135 {
+        for x in 32..=47 {
+            g.set_no_grapple(IVec3::new(x, 31, z), true);
+        }
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+/// Rebindable keys (plan MOVEMENT: input is rebindable). Defaults per spec.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct KeyBindings {
+    pub forward: KeyCode,
+    pub back: KeyCode,
+    pub left: KeyCode,
+    pub right: KeyCode,
+    pub jump: KeyCode,
+    pub slide: KeyCode,
+    pub sprint: KeyCode,
+    pub grapple_alt: KeyCode,
+    pub reload: KeyCode,
+    pub debug: KeyCode,
+    pub help: KeyCode,
+}
+
+impl Default for KeyBindings {
+    fn default() -> Self {
+        Self {
+            forward: KeyCode::KeyW,
+            back: KeyCode::KeyS,
+            left: KeyCode::KeyA,
+            right: KeyCode::KeyD,
+            jump: KeyCode::Space,
+            slide: KeyCode::KeyC,
+            sprint: KeyCode::ShiftLeft,
+            grapple_alt: KeyCode::KeyF,
+            reload: KeyCode::KeyR,
+            debug: KeyCode::F1,
+            help: KeyCode::KeyH,
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct LocalWorld {
+    pub grid: Arc<VoxelGrid>,
+    pub cfg: Config,
+}
+
+#[derive(Resource)]
+pub struct LocalPlayer {
+    pub state: PlayerState,
+    pub pending: PendingBuffer,
+    pub seq: u32,
+    pub acked_seq: u32,
+    pub visual_offset: Vec3,
+    pub last_recon_error_m: f32,
+    pub corrections_window: u32,
+    pub corrections_per_sec: f32,
+    pub ammo: u32,
+    /// Seconds of reload remaining; 0 = not reloading.
+    pub reloading: f32,
+    pub fire_cooldown: f32,
+    pub recoil: f32,
+    pub muzzle_timer: f32,
+    pub hitmarker_timer: f32,
+    pub tentative_hitmarker: bool,
+    pub grapple_rejected_timer: f32,
+    pub death_cause: Option<String>,
+    pub need_snap: bool,
+    pub last_ack_pos: Vec3,
+    pub pending_tracers: Vec<(Vec3, Vec3)>,
+    pub bob_phase: f32,
+    pub weapon: WeaponDef,
+}
+
+#[derive(Resource, Clone, Copy)]
+pub struct CameraState {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub locked: bool,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            yaw: 0.0,
+            pitch: 0.0,
+            locked: false,
+        }
+    }
+}
+
+#[derive(Resource)]
+pub struct NetClient {
+    socket: Option<UdpSocket>,
+    started: Instant,
+    hello_sent: bool,
+    pub player_id: Option<u16>,
+    pub ping_ms: f32,
+    pub sent_inputs: u64,
+    pub acked_seq_high: u32,
+    pub bytes_in_window: u64,
+    pub bytes_out_window: u64,
+    pub bandwidth_kb_s: f32,
+    pub loss_est_pct: f32,
+    ping_timer: f32,
+    window_timer: f32,
+    rtt_samples_ms: Vec<f32>,
+    clock_offsets_s: Vec<f32>,
+    last_server_time: f32,
+    last_server_recv_client_t: f32,
+    pub server_addr: String,
+}
+
+impl NetClient {
+    pub fn now(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    /// Estimated server clock now: median Ping/Pong offset if available,
+    /// else last snapshot time extrapolated by local elapsed time.
+    pub fn server_now_estimate(&self) -> f32 {
+        if let Some(off) = median(&self.clock_offsets_s) {
+            self.now() + off
+        } else if self.last_server_time > 0.0 {
+            self.last_server_time + (self.now() - self.last_server_recv_client_t)
+        } else {
+            self.now()
+        }
+    }
+
+    fn send(&mut self, msg: &ClientMsg) {
+        let Some(sock) = &self.socket else { return };
+        let bytes = encode_client(msg);
+        self.bytes_out_window += bytes.len() as u64;
+        if let Err(e) = sock.send(&bytes) {
+            // Non-blocking WouldBlock / ICMP unreachable on localhost: drop.
+            if e.kind() != std::io::ErrorKind::WouldBlock {
+                eprintln!("client net send: {e}");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct RemoteVisual {
+    pub root: Entity,
+    pub leg_l: Entity,
+    pub leg_r: Entity,
+    pub arm_l: Entity,
+    pub arm_r: Entity,
+}
+
+#[derive(Resource, Default)]
+pub struct RemotePlayers {
+    pub buffers: HashMap<u16, SnapshotBuffer>,
+    pub yaw: HashMap<u16, f32>,
+    pub health: HashMap<u16, u8>,
+    pub last_seen: HashMap<u16, f32>,
+    pub entities: HashMap<u16, RemoteVisual>,
+}
+
+/// Shared handles created once at Startup. Materials are shared per palette
+/// colour across all remote players (no per-player unique materials).
+#[derive(Resource, Default)]
+pub struct RemoteAssets {
+    pub leg: Option<Handle<Mesh>>,
+    pub torso: Option<Handle<Mesh>>,
+    pub arm: Option<Handle<Mesh>>,
+    pub head: Option<Handle<Mesh>>,
+    pub body: Option<Handle<Mesh>>,
+    pub barrel: Option<Handle<Mesh>>,
+    pub grip: Option<Handle<Mesh>>,
+    pub unit: Option<Handle<Mesh>>,
+    pub palette: Vec<Handle<StandardMaterial>>,
+    pub viewmodel_mat: Option<Handle<StandardMaterial>>,
+    pub tracer_mat: Option<Handle<StandardMaterial>>,
+}
+
+impl RemoteAssets {
+    pub fn ready(&self) -> bool {
+        self.leg.is_some() && !self.palette.is_empty()
+    }
+    fn mat(&self, idx: usize) -> Handle<StandardMaterial> {
+        let i = idx % self.palette.len().max(1);
+        self.palette.get(i).cloned().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Tracer {
+    pub entity: Entity,
+    pub from: Vec3,
+    pub to: Vec3,
+    pub age: f32,
+    pub active: bool,
+}
+
+#[derive(Resource, Default)]
+pub struct TracerPool {
+    pub items: Vec<Tracer>,
+    pub next: usize,
+}
+
+#[derive(Resource, Default)]
+pub struct Viewmodel {
+    pub parts: Vec<Entity>,
+    pub muzzle_light: Option<Entity>,
+}
+
+// ---------------------------------------------------------------------------
+// Install
+// ---------------------------------------------------------------------------
+
+pub fn install(app: &mut App) {
+    let cfg = Config::default();
+    let server_addr = std::env::var("BR_SERVER").unwrap_or_else(|_| "127.0.0.1:7777".into());
+    let socket = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => {
+            s.set_nonblocking(true).ok();
+            match s.connect(&server_addr) {
+                Ok(()) => Some(s),
+                Err(e) => {
+                    eprintln!("client net connect {server_addr}: {e}");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("client net bind: {e}");
+            None
+        }
+    };
+    let weapon = WeaponDef::default();
+    let ammo = weapon.mag_size;
+    let state = PlayerState::spawn(LOCAL_SPAWN, 0.0, &cfg);
+
+    app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
+        .insert_resource(LocalWorld {
+            grid: Arc::new(build_game_map()),
+            cfg: cfg.clone(),
+        })
+        .insert_resource(KeyBindings::default())
+        .insert_resource(LocalPlayer {
+            state,
+            pending: PendingBuffer::default(),
+            seq: 0,
+            acked_seq: 0,
+            visual_offset: Vec3::ZERO,
+            last_recon_error_m: 0.0,
+            corrections_window: 0,
+            corrections_per_sec: 0.0,
+            ammo,
+            reloading: 0.0,
+            fire_cooldown: 0.0,
+            recoil: 0.0,
+            muzzle_timer: 0.0,
+            hitmarker_timer: 0.0,
+            tentative_hitmarker: false,
+            grapple_rejected_timer: 0.0,
+            death_cause: None,
+            need_snap: false,
+            last_ack_pos: LOCAL_SPAWN,
+            pending_tracers: Vec::new(),
+            bob_phase: 0.0,
+            weapon,
+        })
+        .insert_resource(CameraState::default())
+        .insert_resource(NetClient {
+            socket,
+            started: Instant::now(),
+            hello_sent: false,
+            player_id: None,
+            ping_ms: 0.0,
+            sent_inputs: 0,
+            acked_seq_high: 0,
+            bytes_in_window: 0,
+            bytes_out_window: 0,
+            bandwidth_kb_s: 0.0,
+            loss_est_pct: 0.0,
+            ping_timer: 0.0,
+            window_timer: 0.0,
+            rtt_samples_ms: Vec::new(),
+            clock_offsets_s: Vec::new(),
+            last_server_time: 0.0,
+            last_server_recv_client_t: 0.0,
+            server_addr,
+        })
+        .insert_resource(RemotePlayers::default())
+        .insert_resource(RemoteAssets::default())
+        .insert_resource(TracerPool::default())
+        .insert_resource(Viewmodel::default())
+        .add_systems(Startup, setup_visuals)
+        .add_systems(FixedUpdate, fixed_tick)
+        .add_systems(
+            Update,
+            (
+                net_recv,
+                net_stats_tick,
+                camera_input,
+                update_camera,
+                update_remotes,
+                update_viewmodel,
+                update_tracers,
+                draw_grapple,
+            )
+                .chain(),
+        );
+}
+
+// ---------------------------------------------------------------------------
+// Startup visuals: shared assets, tracer pool, viewmodel, muzzle light
+// ---------------------------------------------------------------------------
+
+fn setup_visuals(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut assets: ResMut<RemoteAssets>,
+    mut pool: ResMut<TracerPool>,
+    mut viewmodel: ResMut<Viewmodel>,
+) {
+    // Shared palette (indices reused by every remote player).
+    let colors = [
+        (0.85, 0.65, 0.45), // skin
+        (0.85, 0.30, 0.25), // red shirt
+        (0.25, 0.35, 0.85), // blue pants
+        (0.30, 0.80, 0.35), // green shirt
+        (0.90, 0.80, 0.25), // yellow
+        (0.60, 0.35, 0.90), // purple
+        (0.30, 0.30, 0.35), // dark grey
+        (0.95, 0.95, 0.95), // white
+    ];
+    assets.palette = colors
+        .iter()
+        .map(|&(r, g, b)| {
+            materials.add(StandardMaterial {
+                base_color: Color::srgb(r, g, b),
+                ..default()
+            })
+        })
+        .collect();
+    let vm_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.18, 0.18, 0.22),
+        ..default()
+    });
+    let tracer_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.85, 0.4),
+        emissive: Color::srgb(1.0, 0.7, 0.25).into(),
+        ..default()
+    });
+    assets.viewmodel_mat = Some(vm_mat.clone());
+    assets.tracer_mat = Some(tracer_mat.clone());
+    assets.leg = Some(meshes.add(Cuboid::new(0.22, 0.75, 0.22)));
+    assets.torso = Some(meshes.add(Cuboid::new(0.62, 0.70, 0.34)));
+    assets.arm = Some(meshes.add(Cuboid::new(0.18, 0.65, 0.18)));
+    assets.head = Some(meshes.add(Cuboid::new(0.42, 0.42, 0.42)));
+    assets.body = Some(meshes.add(Cuboid::new(0.09, 0.15, 0.52)));
+    assets.barrel = Some(meshes.add(Cuboid::new(0.05, 0.05, 0.34)));
+    assets.grip = Some(meshes.add(Cuboid::new(0.07, 0.16, 0.09)));
+    assets.unit = Some(meshes.add(Cuboid::new(1.0, 1.0, 1.0)));
+
+    // Tracer pool (thin unit boxes stretched per-shot; thickness shrink is
+    // the fade proxy because the material is shared, not per-tracer).
+    for i in 0..TRACER_POOL {
+        let e = commands
+            .spawn((
+                Mesh3d(assets.unit.clone().unwrap()),
+                MeshMaterial3d(tracer_mat.clone()),
+                Transform::from_xyz(0.0, -100.0, 0.0),
+                Visibility::Hidden,
+                Name::new(format!("Tracer{i}")),
+            ))
+            .id();
+        pool.items.push(Tracer {
+            entity: e,
+            from: Vec3::ZERO,
+            to: Vec3::ZERO,
+            age: 0.0,
+            active: false,
+        });
+    }
+
+    // Viewmodel parts (positioned from the camera each frame; own-FOV pass
+    // is not possible here, so it shares the world camera/FOV — limitation).
+    let mut parts = Vec::new();
+    for (name, mesh) in [
+        ("ViewmodelBody", assets.body.clone().unwrap()),
+        ("ViewmodelBarrel", assets.barrel.clone().unwrap()),
+        ("ViewmodelGrip", assets.grip.clone().unwrap()),
+    ] {
+        parts.push(
+            commands
+                .spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(vm_mat.clone()),
+                    Transform::from_xyz(0.0, -100.0, 0.0),
+                    Name::new(name),
+                ))
+                .id(),
+        );
+    }
+    viewmodel.parts = parts;
+    viewmodel.muzzle_light = Some(
+        commands
+            .spawn((
+                PointLight {
+                    color: Color::srgb(1.0, 0.75, 0.4),
+                    intensity: 0.0,
+                    range: 8.0,
+                    ..default()
+                },
+                Transform::from_xyz(0.0, -100.0, 0.0),
+                Name::new("MuzzleFlash"),
+            ))
+            .id(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// FixedUpdate: sample input, predict, fire, send batches
+// ---------------------------------------------------------------------------
+
+fn aim_dir(yaw: f32, pitch: f32) -> Vec3 {
+    let (sy, cy) = yaw.sin_cos();
+    let cp = pitch.cos();
+    Vec3::new(-sy * cp, pitch.sin(), -cy * cp)
+}
+
+fn wrap_yaw(yaw: f32) -> f32 {
+    let t = yaw.rem_euclid(std::f32::consts::TAU);
+    if t > std::f32::consts::PI {
+        t - std::f32::consts::TAU
+    } else {
+        t
+    }
+}
+
+fn dequant_yaw(q: u16) -> f32 {
+    wrap_yaw(q as f32 / 65536.0 * std::f32::consts::TAU)
+}
+
+fn deadzone(v: f32) -> f32 {
+    if v.abs() < 0.15 {
+        0.0
+    } else {
+        v.signum() * ((v.abs() - 0.15) / 0.85).clamp(0.0, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fixed_tick(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    gamepads: Query<&Gamepad>,
+    cam: Res<CameraState>,
+    bindings: Res<KeyBindings>,
+    world: Res<LocalWorld>,
+    remotes: Res<RemotePlayers>,
+    mut local: ResMut<LocalPlayer>,
+    mut net: ResMut<NetClient>,
+) {
+    let dt = world.cfg.tick_dt();
+    if !net.hello_sent && net.socket.is_some() {
+        net.send(&ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: std::env::var("BR_NAME").unwrap_or_else(|_| "player1".into()),
+        });
+        net.hello_sent = true;
+    }
+
+    // Timers (fixed dt).
+    local.fire_cooldown = (local.fire_cooldown - dt).max(0.0);
+    if local.reloading > 0.0 {
+        local.reloading = (local.reloading - dt).max(0.0);
+        if local.reloading <= 0.0 {
+            local.ammo = local.weapon.mag_size;
+        }
+    }
+    if local.ammo == 0 && local.reloading <= 0.0 && local.state.alive {
+        local.reloading = local.weapon.reload_s;
+    }
+    if keys.just_pressed(bindings.reload)
+        && local.ammo < local.weapon.mag_size
+        && local.reloading <= 0.0
+    {
+        local.reloading = local.weapon.reload_s;
+    }
+
+    // Sample input.
+    let mut mv = Vec2::new(
+        (keys.pressed(bindings.right) as i32 - keys.pressed(bindings.left) as i32) as f32,
+        (keys.pressed(bindings.forward) as i32 - keys.pressed(bindings.back) as i32) as f32,
+    );
+    let mut jump = keys.pressed(bindings.jump);
+    let mut slide = keys.pressed(bindings.slide);
+    let mut sprint = keys.pressed(bindings.sprint) || keys.pressed(KeyCode::ShiftRight);
+    let mut grapple_held = mouse.pressed(MouseButton::Right) || keys.pressed(bindings.grapple_alt);
+    let mut pad_fire_edge = false;
+    if let Some(pad) = gamepads.iter().next() {
+        let lx = deadzone(pad.get(GamepadAxis::LeftStickX).unwrap_or(0.0));
+        // Convention: LeftStickY up = positive = forward.
+        let ly = deadzone(pad.get(GamepadAxis::LeftStickY).unwrap_or(0.0));
+        mv += Vec2::new(lx, ly);
+        jump |= pad.pressed(GamepadButton::South);
+        slide |= pad.pressed(GamepadButton::East);
+        sprint |= pad.pressed(GamepadButton::LeftTrigger2)
+            || pad.get(GamepadButton::LeftTrigger2).unwrap_or(0.0) > 0.3;
+        grapple_held |= pad.pressed(GamepadButton::LeftTrigger);
+        pad_fire_edge = pad.just_pressed(GamepadButton::RightTrigger);
+    }
+    if mv.length_squared() > 1.0 {
+        mv = mv.normalize();
+    }
+    if !local.state.alive {
+        mv = Vec2::ZERO;
+        jump = false;
+        slide = false;
+        grapple_held = false;
+    }
+
+    let seq = local.seq;
+    local.seq = local.seq.wrapping_add(1);
+    let input = PlayerInput {
+        seq,
+        move_vec: mv,
+        jump,
+        slide,
+        sprint,
+        grapple_held,
+        aim_dir: aim_dir(cam.yaw, cam.pitch),
+    };
+
+    // Predict with the exact shared step used by the server.
+    local.state.yaw = cam.yaw;
+    local.state.pitch = cam.pitch;
+    let predicted = shared::movement::step(&local.state, &input, dt, &*world.grid, &world.cfg);
+    local.state = predicted;
+    local.pending.push(PendingEntry {
+        input,
+        resulting: predicted,
+    });
+    if local.pending.len() > world.cfg.pending_cap {
+        local.pending.entries.clear();
+        local.need_snap = true;
+        net.send(&ClientMsg::Reliable(ReliableClientEvent::RequestResync));
+        eprintln!("client: pending buffer overflow, RequestResync sent");
+    }
+    local.bob_phase += Vec3::new(predicted.vel.x, 0.0, predicted.vel.z).length() * dt * 1.6;
+
+    // Fire: click edge (mouse left / gamepad RT), fire-interval + ammo gated.
+    // NOTE: edge-only per spec even though WeaponDef::rifle is automatic;
+    // holding the trigger does not stream shots locally (limitation).
+    let want_fire = mouse.just_pressed(MouseButton::Left) || pad_fire_edge;
+    if want_fire
+        && cam.locked
+        && local.state.alive
+        && local.fire_cooldown <= 0.0
+        && local.reloading <= 0.0
+        && local.ammo > 0
+    {
+        local.ammo -= 1;
+        local.fire_cooldown = local.weapon.fire_interval_s;
+        local.recoil = 1.0;
+        local.muzzle_timer = 0.08;
+        let origin = local.state.eye_pos();
+        let dir = input.aim_dir;
+        let world_end = world
+            .grid
+            .raycast(origin, dir, local.weapon.range_m)
+            .map(|h| h.point);
+        let mut end = world_end.unwrap_or(origin + dir * local.weapon.range_m);
+        let mut remote_hit = false;
+        let render_t = net.server_now_estimate();
+        if let Some(my_id) = net.player_id {
+            for (id, buf) in &remotes.buffers {
+                if *id == my_id {
+                    continue;
+                }
+                let Some(p) = buf.sample_at(render_t, INTERP_DELAY_S) else {
+                    continue;
+                };
+                let center = p + Vec3::new(0.0, 0.9, 0.0);
+                let to_c = center - origin;
+                let along = to_c.dot(dir);
+                if along <= 0.0 || along >= local.weapon.range_m {
+                    continue;
+                }
+                let closest = origin + dir * along;
+                if (center - closest).length() < 0.55
+                    && origin.distance(center) < origin.distance(end) + 0.55
+                {
+                    end = closest;
+                    remote_hit = true;
+                }
+            }
+        } else {
+            // No Welcome yet: still check every buffer.
+            for buf in remotes.buffers.values() {
+                let Some(p) = buf.sample_at(render_t, INTERP_DELAY_S) else {
+                    continue;
+                };
+                let center = p + Vec3::new(0.0, 0.9, 0.0);
+                let along = (center - origin).dot(dir);
+                if along > 0.0 && (center - (origin + dir * along)).length() < 0.55 {
+                    end = origin + dir * along;
+                    remote_hit = true;
+                }
+            }
+        }
+        if remote_hit {
+            local.tentative_hitmarker = true;
+            local.hitmarker_timer = HITMARKER_S;
+        }
+        local.pending_tracers.push((origin + dir * 0.6, end));
+        let server_t_est = net.server_now_estimate();
+        net.send(&ClientMsg::Fire {
+            seq: input.seq,
+            server_time_estimate: server_t_est,
+            origin,
+            dir,
+            weapon_id: "rifle".into(),
+        });
+    }
+
+    // InputBatch every 2 ticks (30 Hz) carrying last 3 unacked inputs.
+    if seq % 2 == 0 {
+        let inputs = local.pending.last_unacked(local.acked_seq);
+        net.sent_inputs += inputs.len() as u64;
+        net.send(&ClientMsg::InputBatch { inputs });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update: networking
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn net_recv(
+    mut commands: Commands,
+    world: Res<LocalWorld>,
+    assets: Res<RemoteAssets>,
+    mut local: ResMut<LocalPlayer>,
+    mut net: ResMut<NetClient>,
+    mut remotes: ResMut<RemotePlayers>,
+) {
+    // Drain socket first so the borrow ends before processing mutates net.
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    if let Some(sock) = &net.socket {
+        let mut buf = [0u8; 2048];
+        loop {
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) => packets.push(buf[..n].to_vec()),
+                Err(_) => break,
+            }
+        }
+    }
+    for bytes in &packets {
+        net.bytes_in_window += bytes.len() as u64;
+        let Ok(msg) = decode_server(bytes) else {
+            continue;
+        };
+        match msg {
+            ServerMsg::Welcome { player_id, .. } => {
+                net.player_id = Some(player_id);
+            }
+            ServerMsg::Ack(ack) => {
+                let ack_pos = Vec3::new(
+                    dequantize_cm(ack.pos_cm[0]),
+                    dequantize_cm(ack.pos_cm[1]),
+                    dequantize_cm(ack.pos_cm[2]),
+                );
+                let err = local
+                    .pending
+                    .at_seq(ack.last_seq)
+                    .map(|e| (e.resulting.pos - ack_pos).length());
+                let mut visual = local.visual_offset;
+                let action = reconcile(
+                    &mut local.pending,
+                    &ack,
+                    &world.cfg,
+                    &*world.grid,
+                    &mut visual,
+                );
+                local.visual_offset = visual;
+                local.acked_seq = local.acked_seq.max(ack.last_seq);
+                net.acked_seq_high = net.acked_seq_high.max(ack.last_seq);
+                let replayed = !matches!(action, ReconAction::Ignore) && !local.pending.is_empty();
+                if let Some(e) = err {
+                    local.last_recon_error_m = e;
+                }
+                if matches!(action, ReconAction::Replay { .. } | ReconAction::Snap) {
+                    local.corrections_window += 1;
+                }
+                // Scalars the shared reconcile does not fully reconstruct.
+                local.state.health = ack.health as f32;
+                local.state.shield = ack.shield as f32;
+                local.state.alive = ack.alive;
+                local.last_ack_pos = ack_pos;
+                if !replayed || local.need_snap {
+                    if local.need_snap {
+                        local.state.pos = ack_pos;
+                        local.state.vel = Vec3::new(
+                            dequantize_vel(ack.vel_q[0]),
+                            dequantize_vel(ack.vel_q[1]),
+                            dequantize_vel(ack.vel_q[2]),
+                        );
+                        local.pending.entries.clear();
+                        local.visual_offset = Vec3::ZERO;
+                        local.need_snap = false;
+                    }
+                    local.state.grapple.phase = match ack.grapple_phase {
+                        1 => GrapplePhase::Attached,
+                        2 => GrapplePhase::Cooldown,
+                        _ => GrapplePhase::Ready,
+                    };
+                    if !replayed && !local.need_snap {
+                        // No replay happened above: trust ack kinematics too.
+                        // (need_snap already handled; this covers Ignore path.)
+                        if matches!(action, ReconAction::Ignore) {
+                            local.state.pos = ack_pos;
+                            local.state.vel = Vec3::new(
+                                dequantize_vel(ack.vel_q[0]),
+                                dequantize_vel(ack.vel_q[1]),
+                                dequantize_vel(ack.vel_q[2]),
+                            );
+                        }
+                    }
+                }
+                if matches!(action, ReconAction::Snap) {
+                    local.visual_offset = Vec3::ZERO;
+                }
+                if !ack.alive && local.death_cause.is_none() {
+                    local.death_cause = Some("server".into());
+                }
+            }
+            ServerMsg::Snapshot {
+                server_time,
+                players,
+            } => {
+                net.last_server_time = server_time;
+                net.last_server_recv_client_t = net.now();
+                for p in players {
+                    if Some(p.id) == net.player_id {
+                        continue;
+                    }
+                    let pos = Vec3::new(
+                        dequantize_cm(p.pos_cm[0]),
+                        dequantize_cm(p.pos_cm[1]),
+                        dequantize_cm(p.pos_cm[2]),
+                    );
+                    let vel = Vec3::new(
+                        dequantize_vel(p.vel_q[0]),
+                        dequantize_vel(p.vel_q[1]),
+                        dequantize_vel(p.vel_q[2]),
+                    );
+                    remotes
+                        .buffers
+                        .entry(p.id)
+                        .or_insert_with(SnapshotBuffer::new)
+                        .push(server_time, pos, vel);
+                    remotes.yaw.insert(p.id, dequant_yaw(p.yaw_q));
+                    remotes.health.insert(p.id, p.health);
+                    remotes.last_seen.insert(p.id, net.now());
+                    if !remotes.entities.contains_key(&p.id) && assets.ready() {
+                        if let Some(v) = spawn_remote(&mut commands, &assets, p.id) {
+                            remotes.entities.insert(p.id, v);
+                        }
+                    }
+                }
+            }
+            ServerMsg::Pong { t, server_time } => {
+                let rtt_s = net.now() - t;
+                if rtt_s >= 0.0 && rtt_s < 10.0 {
+                    let rtt_ms = rtt_s * 1000.0;
+                    net.rtt_samples_ms.push(rtt_ms);
+                    while net.rtt_samples_ms.len() > 5 {
+                        net.rtt_samples_ms.remove(0);
+                    }
+                    net.ping_ms = median(&net.rtt_samples_ms).unwrap_or(rtt_ms);
+                    let offset = server_time - (net.now() - rtt_s * 0.5);
+                    net.clock_offsets_s.push(offset);
+                    while net.clock_offsets_s.len() > 5 {
+                        net.clock_offsets_s.remove(0);
+                    }
+                }
+            }
+            ServerMsg::Reliable(ev) => match ev {
+                ReliableServerEvent::HitConfirm {
+                    seq,
+                    damage,
+                    killed,
+                } => {
+                    local.hitmarker_timer = HITMARKER_S;
+                    local.tentative_hitmarker = false;
+                    eprintln!("client: HitConfirm seq={seq} dmg={damage:.0} killed={killed}");
+                }
+                ReliableServerEvent::HitRetract { seq } => {
+                    if local.tentative_hitmarker {
+                        local.hitmarker_timer = 0.0;
+                    }
+                    local.tentative_hitmarker = false;
+                    eprintln!("client: HitRetract seq={seq}");
+                }
+                ReliableServerEvent::GrappleConfirm { anchor } => {
+                    local.state.grapple.phase = GrapplePhase::Attached;
+                    local.state.grapple.anchor = anchor;
+                }
+                ReliableServerEvent::GrappleReject => {
+                    local.grapple_rejected_timer = 0.6;
+                    local.state.grapple.phase = GrapplePhase::Cooldown;
+                    local.state.grapple.cooldown_timer = world.cfg.grapple_cooldown;
+                }
+                ReliableServerEvent::Death { cause } => {
+                    local.state.alive = false;
+                    local.state.vel = Vec3::ZERO;
+                    local.death_cause = Some(cause);
+                }
+                ReliableServerEvent::Resync { pos_cm } => {
+                    local.state.pos = Vec3::new(
+                        dequantize_cm(pos_cm[0]),
+                        dequantize_cm(pos_cm[1]),
+                        dequantize_cm(pos_cm[2]),
+                    );
+                    local.state.vel = Vec3::ZERO;
+                    local.pending.entries.clear();
+                    local.visual_offset = Vec3::ZERO;
+                    local.need_snap = false;
+                }
+                ReliableServerEvent::MatchEnd { winner_id } => {
+                    eprintln!("client: MatchEnd winner={winner_id}");
+                }
+                ReliableServerEvent::ZoneWarning { new_radius } => {
+                    eprintln!("client: ZoneWarning radius={new_radius:.1}");
+                }
+                ReliableServerEvent::ShopResult {
+                    skin_id,
+                    ok,
+                    reason,
+                } => {
+                    eprintln!("client: ShopResult {skin_id} ok={ok} ({reason})");
+                }
+            },
+        }
+    }
+}
+
+fn net_stats_tick(time: Res<Time>, mut net: ResMut<NetClient>, mut local: ResMut<LocalPlayer>) {
+    let dt = time.delta_secs();
+    net.ping_timer += dt;
+    if net.ping_timer >= 2.0 {
+        net.ping_timer = 0.0;
+        let ping_t = net.now();
+        net.send(&ClientMsg::Ping { t: ping_t });
+    }
+    net.window_timer += dt;
+    if net.window_timer >= 1.0 {
+        let w = net.window_timer;
+        net.bandwidth_kb_s = (net.bytes_in_window + net.bytes_out_window) as f32 / 1024.0 / w;
+        net.bytes_in_window = 0;
+        net.bytes_out_window = 0;
+        // Crude honest estimate: share of all inputs ever sent that are
+        // not yet acked. Labelled "loss est" in HUD, not a true loss rate.
+        net.loss_est_pct = if net.sent_inputs > 0 {
+            let unacked = net
+                .sent_inputs
+                .saturating_sub(net.acked_seq_high as u64 + 1);
+            (unacked as f32 / net.sent_inputs as f32 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        local.corrections_per_sec = local.corrections_window as f32 / w;
+        local.corrections_window = 0;
+        net.window_timer = 0.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote players
+// ---------------------------------------------------------------------------
+
+fn spawn_remote(commands: &mut Commands, assets: &RemoteAssets, id: u16) -> Option<RemoteVisual> {
+    let root = commands
+        .spawn((
+            Transform::from_xyz(0.0, -100.0, 0.0),
+            Visibility::Inherited,
+            Name::new(format!("Remote{id}")),
+        ))
+        .id();
+    let part = |commands: &mut Commands,
+                mesh: &Handle<Mesh>,
+                mat: Handle<StandardMaterial>,
+                xyz: Vec3,
+                name: &str|
+     -> Entity {
+        commands
+            .spawn((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(mat),
+                Transform::from_xyz(xyz.x, xyz.y, xyz.z),
+                ChildOf(root),
+                Name::new(name.to_string()),
+            ))
+            .id()
+    };
+    let leg_l = part(
+        commands,
+        assets.leg.as_ref()?,
+        assets.mat(2),
+        Vec3::new(-0.15, 0.375, 0.0),
+        "LegL",
+    );
+    let leg_r = part(
+        commands,
+        assets.leg.as_ref()?,
+        assets.mat(2),
+        Vec3::new(0.15, 0.375, 0.0),
+        "LegR",
+    );
+    let torso = part(
+        commands,
+        assets.torso.as_ref()?,
+        assets.mat(id as usize + 1),
+        Vec3::new(0.0, 1.10, 0.0),
+        "Torso",
+    );
+    let arm_l = part(
+        commands,
+        assets.arm.as_ref()?,
+        assets.mat(id as usize + 1),
+        Vec3::new(-0.42, 1.08, 0.0),
+        "ArmL",
+    );
+    let arm_r = part(
+        commands,
+        assets.arm.as_ref()?,
+        assets.mat(id as usize + 1),
+        Vec3::new(0.42, 1.08, 0.0),
+        "ArmR",
+    );
+    let _head = part(
+        commands,
+        assets.head.as_ref()?,
+        assets.mat(0),
+        Vec3::new(0.0, 1.66, 0.0),
+        "Head",
+    );
+    let _ = torso;
+    Some(RemoteVisual {
+        root,
+        leg_l,
+        leg_r,
+        arm_l,
+        arm_r,
+    })
+}
+
+fn update_remotes(
+    mut commands: Commands,
+    time: Res<Time>,
+    net: Res<NetClient>,
+    mut remotes: ResMut<RemotePlayers>,
+    mut transforms: Query<&mut Transform>,
+    mut visibility: Query<&mut Visibility>,
+) {
+    let now = net.now();
+    let render_t = net.server_now_estimate();
+    let ids: Vec<u16> = remotes.entities.keys().copied().collect();
+    for id in ids {
+        let Some(vis) = remotes.entities.get(&id).copied() else {
+            continue;
+        };
+        let stale = now - remotes.last_seen.get(&id).copied().unwrap_or(now) > REMOTE_DESPAWN_S;
+        if stale {
+            commands.entity(vis.root).despawn();
+            remotes.entities.remove(&id);
+            remotes.buffers.remove(&id);
+            remotes.yaw.remove(&id);
+            remotes.health.remove(&id);
+            remotes.last_seen.remove(&id);
+            continue;
+        }
+        let Some(buf) = remotes.buffers.get(&id) else {
+            continue;
+        };
+        let Some(pos) = buf.sample_at(render_t, INTERP_DELAY_S) else {
+            continue;
+        };
+        // Velocity for facing/anim: last sample velocity.
+        let vel = buf.samples.last().map(|s| s.2).unwrap_or(Vec3::ZERO);
+        let hspeed = Vec3::new(vel.x, 0.0, vel.z).length();
+        let yaw = if hspeed > 0.1 {
+            vel.x.atan2(vel.z) + std::f32::consts::PI
+            // Face velocity: fwd=(-sin,-cos) aligned with (vx,vz).
+            // atan2(-vx,-vz) == atan2(vx,vz)+PI (mod 2PI), wrapped below.
+        } else {
+            remotes.yaw.get(&id).copied().unwrap_or(0.0)
+        };
+        let yaw = wrap_yaw(yaw);
+        if hspeed > 0.1 {
+            remotes.yaw.insert(id, yaw);
+        }
+        if let Ok(mut tf) = transforms.get_mut(vis.root) {
+            tf.translation = pos;
+            tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, 0.0, 0.0);
+        }
+        let dead = remotes.health.get(&id).copied().unwrap_or(1) == 0;
+        if let Ok(mut v) = visibility.get_mut(vis.root) {
+            *v = if dead {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            };
+        }
+        // Procedural limb swing scaled by speed (parts rotate about centre;
+        // pivot-perfect voxel animation is a polish item).
+        let swing =
+            (time.elapsed_secs() * 9.0 + id as f32).sin() * (hspeed / 7.0).clamp(0.0, 1.0) * 0.6;
+        let set_rot = |transforms: &mut Query<&mut Transform>, e: Entity, rx: f32| {
+            if let Ok(mut tf) = transforms.get_mut(e) {
+                tf.rotation =
+                    Quat::from_euler(EulerRot::YXZ, 0.0, 0.0, 0.0) * Quat::from_rotation_x(rx);
+            }
+        };
+        set_rot(&mut transforms, vis.leg_l, swing);
+        set_rot(&mut transforms, vis.leg_r, -swing);
+        set_rot(&mut transforms, vis.arm_l, -swing * 0.8);
+        set_rot(&mut transforms, vis.arm_r, swing * 0.8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera: pointer lock, mouse/gamepad look, eye follows predicted state
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn camera_input(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut motions: MessageReader<MouseMotion>,
+    mut windows: Query<(&mut CursorOptions, &Window), With<PrimaryWindow>>,
+    gamepads: Query<&Gamepad>,
+    mut cam: ResMut<CameraState>,
+) {
+    let dt = time.delta_secs();
+    for (mut cursor, _win) in windows.iter_mut() {
+        if keys.just_pressed(KeyCode::Escape) && cam.locked {
+            cam.locked = false;
+            cursor.grab_mode = CursorGrabMode::None;
+            cursor.visible = true;
+        } else if mouse.just_pressed(MouseButton::Left) && !cam.locked {
+            cam.locked = true;
+            // Bevy 0.20 Window cursor API: CursorOptions.grab_mode on the
+            // primary window entity (Locked; X11 falls back to Confined).
+            cursor.grab_mode = CursorGrabMode::Locked;
+            cursor.visible = false;
+        }
+    }
+    let mut delta = Vec2::ZERO;
+    for m in motions.read() {
+        delta += m.delta;
+    }
+    if cam.locked {
+        cam.yaw -= delta.x * MOUSE_SENS;
+        cam.pitch = (cam.pitch - delta.y * MOUSE_SENS).clamp(-1.45, 1.45);
+    }
+    if let Some(pad) = gamepads.iter().next() {
+        let rx = deadzone(pad.get(GamepadAxis::RightStickX).unwrap_or(0.0));
+        let ry = deadzone(pad.get(GamepadAxis::RightStickY).unwrap_or(0.0));
+        if rx != 0.0 || ry != 0.0 {
+            cam.yaw -= rx * 2.4 * dt;
+            cam.pitch = (cam.pitch + ry * 2.4 * dt).clamp(-1.45, 1.45);
+        }
+    }
+    cam.yaw = wrap_yaw(cam.yaw);
+}
+
+/// Adopts the skeleton's static Camera3d (spawned in main.rs `spawn_scene`)
+/// and drives it from the predicted state each frame.
+fn update_camera(
+    time: Res<Time>,
+    cam: Res<CameraState>,
+    mut local: ResMut<LocalPlayer>,
+    mut cameras: Query<&mut Transform, With<Camera3d>>,
+) {
+    let dt = time.delta_secs();
+    // Visual (reconciliation) offset decays to zero over ~100 ms.
+    if local.visual_offset.length_squared() > 1e-8 {
+        let k = (1.0 - dt / RECON_DECAY_S).clamp(0.0, 1.0);
+        local.visual_offset *= k;
+        if local.visual_offset.length() < 0.002 {
+            local.visual_offset = Vec3::ZERO;
+        }
+    }
+    let eye = local.state.eye_pos() + local.visual_offset;
+    for mut tf in cameras.iter_mut() {
+        tf.translation = eye;
+        tf.rotation = Quat::from_euler(EulerRot::YXZ, cam.yaw, cam.pitch, 0.0);
+        break; // first Camera3d only
+    }
+}
+
+fn camera_basis(tf: &Transform) -> (Vec3, Vec3, Vec3) {
+    let r = tf.rotation;
+    (
+        r.mul_vec3(Vec3::NEG_Z),
+        r.mul_vec3(Vec3::X),
+        r.mul_vec3(Vec3::Y),
+    )
+}
+
+fn weapon_tip(tf: &Transform) -> Vec3 {
+    let (fwd, right, up) = camera_basis(tf);
+    tf.translation + right * 0.28 - up * 0.20 + fwd * 0.85
+}
+
+// ---------------------------------------------------------------------------
+// Viewmodel, muzzle flash, tracers, grapple rope
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn update_viewmodel(
+    time: Res<Time>,
+    mut local: ResMut<LocalPlayer>,
+    viewmodel: Res<Viewmodel>,
+    // One Transform query (camera found via Option<&Camera3d>): separate
+    // &Transform and &mut Transform queries in one system conflict (B0001).
+    mut transforms: Query<(&mut Transform, Option<&Camera3d>)>,
+    mut visibility: Query<&mut Visibility>,
+    mut lights: Query<&mut PointLight>,
+) {
+    let dt = time.delta_secs();
+    local.recoil = (local.recoil - dt * 5.0).max(0.0);
+    local.muzzle_timer = (local.muzzle_timer - dt).max(0.0);
+    local.hitmarker_timer = (local.hitmarker_timer - dt).max(0.0);
+    if local.hitmarker_timer <= 0.0 {
+        local.tentative_hitmarker = false;
+    }
+    local.grapple_rejected_timer = (local.grapple_rejected_timer - dt).max(0.0);
+
+    let mut cam_tf: Option<Transform> = None;
+    for (tf, cam) in transforms.iter() {
+        if cam.is_some() {
+            cam_tf = Some(*tf);
+            break;
+        }
+    }
+    let Some(cam_tf) = cam_tf else {
+        return;
+    };
+    let (fwd, right, up) = camera_basis(&cam_tf);
+    let speed = Vec3::new(local.state.vel.x, 0.0, local.state.vel.z).length();
+    let bob_amt = (speed / 7.0).clamp(0.0, 1.0);
+    let bob_y = (local.bob_phase * 2.0).sin() * 0.012 * bob_amt;
+    let bob_x = local.bob_phase.sin() * 0.008 * bob_amt;
+    let base = cam_tf.translation + right * (0.28 + bob_x) - up * (0.24 - bob_y) + fwd * 0.55
+        - fwd * local.recoil * 0.06
+        + up * local.recoil * 0.02;
+    let vis = if local.state.alive {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    let offsets = [
+        (Vec3::ZERO, 0),
+        (fwd * 0.38 + up * 0.04, 1),
+        (-fwd * 0.16 - up * 0.13, 2),
+    ];
+    for (i, part) in viewmodel.parts.iter().enumerate() {
+        let (off, _) = offsets.get(i).copied().unwrap_or((Vec3::ZERO, i));
+        if let Ok((mut tf, _)) = transforms.get_mut(*part) {
+            tf.translation = base + off;
+            tf.rotation = cam_tf.rotation;
+        }
+        if let Ok(mut v) = visibility.get_mut(*part) {
+            *v = vis;
+        }
+    }
+    if let Some(light_e) = viewmodel.muzzle_light {
+        if let Ok((mut tf, _)) = transforms.get_mut(light_e) {
+            tf.translation = base + fwd * 0.6 + up * 0.05;
+            tf.rotation = cam_tf.rotation;
+        }
+        if let Ok(mut pl) = lights.get_mut(light_e) {
+            pl.intensity = if local.muzzle_timer > 0.0 {
+                4000.0 * (local.muzzle_timer / 0.08).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+fn update_tracers(
+    time: Res<Time>,
+    mut local: ResMut<LocalPlayer>,
+    mut pool: ResMut<TracerPool>,
+    mut transforms: Query<&mut Transform>,
+    mut visibility: Query<&mut Visibility>,
+) {
+    let dt = time.delta_secs();
+    // Activate queued shots round-robin from the pool.
+    let queued: Vec<(Vec3, Vec3)> = local.pending_tracers.drain(..).collect();
+    for (from, to) in queued {
+        if pool.items.is_empty() {
+            break;
+        }
+        let idx = pool.next % pool.items.len();
+        pool.next = pool.next.wrapping_add(1);
+        pool.items[idx].from = from;
+        pool.items[idx].to = to;
+        pool.items[idx].age = 0.0;
+        pool.items[idx].active = true;
+    }
+    for tr in pool.items.iter_mut() {
+        if !tr.active {
+            continue;
+        }
+        tr.age += dt;
+        let e = tr.entity;
+        if tr.age >= TRACER_LIFE_S {
+            tr.active = false;
+            if let Ok(mut v) = visibility.get_mut(e) {
+                *v = Visibility::Hidden;
+            }
+            continue;
+        }
+        let dir = tr.to - tr.from;
+        let len = dir.length().max(0.001);
+        let up = if dir.normalize().abs().dot(Vec3::Y) > 0.99 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let mid = (tr.from + tr.to) * 0.5;
+        let mut tf = Transform::from_translation(mid).looking_at(tr.to, up);
+        let thick = 0.03 * (1.0 - tr.age / TRACER_LIFE_S).max(0.1);
+        tf.scale = Vec3::new(thick, thick, len);
+        if let Ok(mut t) = transforms.get_mut(e) {
+            *t = tf;
+        }
+        if let Ok(mut v) = visibility.get_mut(e) {
+            *v = Visibility::Visible;
+        }
+    }
+}
+
+fn draw_grapple(
+    mut gizmos: bevy::gizmos::gizmos::Gizmos,
+    local: Res<LocalPlayer>,
+    cameras: Query<&Transform, With<Camera3d>>,
+) {
+    if local.state.grapple.phase != GrapplePhase::Attached {
+        return;
+    }
+    let Some(cam_tf) = cameras.iter().next() else {
+        return;
+    };
+    gizmos.line(
+        weapon_tip(cam_tf),
+        local.state.grapple.anchor,
+        Color::srgb(1.0, 0.62, 0.2),
+    );
+}
+
+fn median(samples: &[f32]) -> Option<f32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut s = samples.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = s.len();
+    Some(if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) * 0.5
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_map_is_160x32x160_with_floor() {
+        let g = build_game_map();
+        assert_eq!(g.dims, IVec3::new(160, 32, 160));
+        assert!(g.is_solid(IVec3::new(80, 0, 80)));
+        assert!(!g.is_solid(IVec3::new(80, 20, 80)));
+        assert!(g.is_solid(IVec3::new(40, 31, 127))); // tower top
+    }
+
+    #[test]
+    fn median_of_five() {
+        assert_eq!(median(&[10.0, 30.0, 20.0, 40.0, 50.0]), Some(30.0));
+        assert_eq!(median(&[]), None);
+    }
+}
