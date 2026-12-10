@@ -30,14 +30,26 @@ impl ZoneState {
     /// Advance one tick. Radius shrinks linearly to the next target over
     /// half the interval, then waits (simple, readable v1 curve).
     pub fn update(&mut self, dt: f32, cfg: &Config) {
+        // A negative/NaN/inf dt (bad caller, paused sim) must not rewind or
+        // poison the zone; treat it as no time passing.
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.timer_s += dt;
         let interval = cfg.zone_shrink_interval_s.max(0.01);
-        if self.timer_s >= interval {
+        // `while`, not `if`: one large dt (server hitch) spanning several
+        // intervals must advance every elapsed stage in this tick, not lag
+        // one stage per tick behind simulated time. Iteration-capped so a
+        // pathological dt/config pair cannot spin forever.
+        let mut guard = 0u32;
+        while self.timer_s >= interval {
             self.timer_s -= interval;
             self.stage += 1;
             let frac = 0.75f32.powi(self.stage as i32);
             self.target_radius = (cfg.zone_start_radius * frac).max(cfg.zone_end_radius);
             self.shrink_progress = 0.0;
+            guard += 1;
+            if guard >= 100_000 {
+                break;
+            }
         }
         if self.current_radius > self.target_radius {
             let shrink_time = interval * 0.5;
@@ -62,15 +74,126 @@ impl ZoneState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(z: &mut ZoneState, cfg: &Config, secs: f32) {
+        let dt = 1.0 / 60.0;
+        for _ in 0..(secs / dt) as u64 {
+            z.update(dt, cfg);
+        }
+    }
+
     #[test]
     fn zone_shrinks_after_interval() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
-        for _ in 0..(91 * 60) {
-            z.update(1.0 / 60.0, &cfg);
-        }
+        run(&mut z, &cfg, 91.0);
         assert_eq!(z.stage, 1);
         assert!(z.current_radius < cfg.zone_start_radius);
         assert!(z.current_radius >= z.target_radius);
+    }
+
+    #[test]
+    fn damage_scales_with_stage() {
+        let cfg = Config::default(); // zone_damage_per_stage = 5.0
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        // damage = 5 * (1 + stage): 5, 10, 15, ...
+        assert_eq!(z.damage_per_second(&cfg), 5.0);
+        z.stage = 1;
+        assert_eq!(z.damage_per_second(&cfg), 10.0);
+        z.stage = 2;
+        assert_eq!(z.damage_per_second(&cfg), 15.0);
+        z.stage = 9;
+        assert_eq!(z.damage_per_second(&cfg), 50.0);
+        // Scaling follows the configured per-stage value, not a literal.
+        let cfg2 = Config {
+            zone_damage_per_stage: 2.5,
+            ..Config::default()
+        };
+        z.stage = 3;
+        assert_eq!(z.damage_per_second(&cfg2), 10.0);
+    }
+
+    #[test]
+    fn damage_scaling_through_real_updates() {
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 91.0); // crosses first 90 s interval
+        assert_eq!(z.stage, 1);
+        assert_eq!(z.damage_per_second(&cfg), 10.0);
+        run(&mut z, &cfg, 90.0); // crosses second interval
+        assert_eq!(z.stage, 2);
+        assert_eq!(z.damage_per_second(&cfg), 15.0);
+    }
+
+    #[test]
+    fn shrink_completes_to_target_then_holds() {
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        // Interval (90 s) + shrink window (half interval = 45 s) < 136 s.
+        run(&mut z, &cfg, 136.0);
+        assert_eq!(z.stage, 1);
+        assert!(
+            (z.current_radius - z.target_radius).abs() < 0.01,
+            "current {} target {}",
+            z.current_radius,
+            z.target_radius
+        );
+        // Stage 1 target = 200 * 0.75 = 150.
+        assert!((z.target_radius - 150.0).abs() < 0.01);
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // still before next interval at 180 s
+        assert_eq!(z.stage, 1);
+        assert_eq!(z.current_radius, settled);
+    }
+
+    #[test]
+    fn large_dt_advances_multiple_stages() {
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        z.update(200.0, &cfg); // > 2 intervals of 90 s
+        assert_eq!(z.stage, 2, "both elapsed stages applied in one tick");
+        assert!(z.timer_s < cfg.zone_shrink_interval_s);
+        // Radius has moved off the start radius toward the stage-2 target.
+        assert!(z.current_radius < cfg.zone_start_radius);
+        assert!(z.current_radius >= z.target_radius);
+    }
+
+    #[test]
+    fn bad_dt_is_noop() {
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        for dt in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0] {
+            z.update(dt, &cfg);
+            assert_eq!(z.stage, 0, "dt={dt}");
+            assert_eq!(z.timer_s, 0.0, "dt={dt}");
+            assert_eq!(z.current_radius, cfg.zone_start_radius, "dt={dt}");
+        }
+    }
+
+    #[test]
+    fn outside_check_edges() {
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::new(10.0, 0.0, -20.0));
+        let r = cfg.zone_start_radius; // 200
+                                       // Center and interior are inside.
+        assert!(!z.is_outside(Vec3::new(10.0, 0.0, -20.0)));
+        assert!(!z.is_outside(Vec3::new(10.0, 0.0, -20.0 + r - 0.01)));
+        // Exactly on the boundary is still inside (strict `>` check).
+        assert!(!z.is_outside(Vec3::new(10.0 + r, 0.0, -20.0)));
+        assert!(!z.is_outside(Vec3::new(10.0, 0.0, -20.0 - r)));
+        // Just past the boundary (axis and diagonal) is outside.
+        assert!(z.is_outside(Vec3::new(10.0 + r + 0.01, 0.0, -20.0)));
+        let d = r * 0.8;
+        assert!(z.is_outside(Vec3::new(10.0 + d, 0.0, -20.0 + d))); // diag dist ~1.13r
+        assert!(!z.is_outside(Vec3::new(10.0 + d * 0.7, 0.0, -20.0 + d * 0.7)));
+        // Y is ignored: the zone is a vertical cylinder.
+        assert!(!z.is_outside(Vec3::new(10.0, 9999.0, -20.0)));
+        assert!(z.is_outside(Vec3::new(10.0 + r + 1.0, -9999.0, -20.0)));
+
+        // Shrinking: points near the old edge become outside once the
+        // current radius passes them.
+        z.current_radius = 50.0;
+        assert!(z.is_outside(Vec3::new(10.0 + 50.01, 0.0, -20.0)));
+        assert!(!z.is_outside(Vec3::new(10.0 + 49.99, 0.0, -20.0)));
     }
 }
