@@ -2,7 +2,7 @@
 //! The grid IS the collision world (plan ART STYLE). No runtime editing in v1.
 
 use crate::world::WorldQuery;
-use glam::{IVec3, Vec3};
+use glam::{IVec2, IVec3, Vec3};
 
 pub const VOXEL_SIZE: f32 = 0.25;
 pub const CHUNK_SIZE: i32 = 32;
@@ -15,6 +15,55 @@ pub struct VoxelGrid {
     pub voxels: Vec<u8>,
     /// Voxels tagged NoGrapple (bitset parallel to voxels, 1 = no-grapple).
     pub no_grapple: Vec<bool>,
+}
+
+/// Borrowing iterator over the voxels of a single chunk.
+///
+/// Produced by [`VoxelGrid::chunk_voxels`]. It visits only the voxels inside
+/// the chunk's [`VoxelGrid::chunk_bounds_clamped`] range (the upstream
+/// [`VoxelGrid::chunk_bounds`] intersected with the grid dims), in
+/// deterministic order: `x` fastest, then `y`, then `z` — the same order
+/// [`VoxelGrid::fill_box`] traverses. It borrows the grid and does not
+/// allocate a copy of any voxels.
+#[derive(Debug, Clone)]
+pub struct ChunkVoxelIter<'a> {
+    grid: &'a VoxelGrid,
+    min: IVec3,
+    max_exclusive: IVec3,
+    cur: IVec3,
+    done: bool,
+}
+
+impl Iterator for ChunkVoxelIter<'_> {
+    /// `(grid coords, palette id)` for each voxel in the chunk.
+    type Item = (IVec3, u8);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done
+            || self.cur.x >= self.max_exclusive.x
+            || self.cur.y >= self.max_exclusive.y
+            || self.cur.z >= self.max_exclusive.z
+        {
+            self.done = true;
+            return None;
+        }
+        let coord = self.cur;
+        let palette = self.grid.get(coord);
+        // Advance x fastest, then y, then z.
+        self.cur.x += 1;
+        if self.cur.x >= self.max_exclusive.x {
+            self.cur.x = self.min.x;
+            self.cur.y += 1;
+            if self.cur.y >= self.max_exclusive.y {
+                self.cur.y = self.min.y;
+                self.cur.z += 1;
+                if self.cur.z >= self.max_exclusive.z {
+                    self.done = true;
+                }
+            }
+        }
+        Some((coord, palette))
+    }
 }
 
 impl VoxelGrid {
@@ -95,6 +144,161 @@ impl VoxelGrid {
             (dims.y.max(0) + CHUNK_SIZE - 1) / CHUNK_SIZE,
             (dims.z.max(0) + CHUNK_SIZE - 1) / CHUNK_SIZE,
         )
+    }
+
+    /// Voxel range of `chunk` as `(min_inclusive, max_exclusive)`, clamped
+    /// to this grid's `dims`: the upstream unclamped
+    /// [`VoxelGrid::chunk_bounds`] intersected with `0..dims` per axis.
+    /// A partial chunk at the far edge is cut short at `dims` (e.g. dims
+    /// x=50, chunk x=1 -> min x=32, max_exclusive x=50); a chunk entirely
+    /// outside the grid (negative, or at/beyond
+    /// [`VoxelGrid::chunks_for_dims`]) yields an empty range with
+    /// `min == max_exclusive` at the clamped boundary.
+    pub fn chunk_bounds_clamped(&self, chunk: IVec3) -> (IVec3, IVec3) {
+        let (min, max_exclusive) = Self::chunk_bounds(chunk);
+        let dims = self.dims.max(IVec3::ZERO);
+        (
+            min.clamp(IVec3::ZERO, dims),
+            max_exclusive.clamp(IVec3::ZERO, dims),
+        )
+    }
+
+    /// Centre of voxel `v` in world metres: the inverse of
+    /// [`VoxelGrid::world_to_voxel`], i.e.
+    /// `world_to_voxel(voxel_center(v)) == v`. Per axis the centre is
+    /// `(v + 0.5) * VOXEL_SIZE`. (Both are associated functions, like
+    /// `world_to_voxel`, so call them as `VoxelGrid::voxel_center(v)`.)
+    pub fn voxel_center(v: IVec3) -> Vec3 {
+        Vec3::new(
+            (v.x as f32 + 0.5) * VOXEL_SIZE,
+            (v.y as f32 + 0.5) * VOXEL_SIZE,
+            (v.z as f32 + 0.5) * VOXEL_SIZE,
+        )
+    }
+
+    /// Iterator over `(grid coords, palette id)` for the voxels of one
+    /// chunk only (clamped to the grid via
+    /// [`VoxelGrid::chunk_bounds_clamped`]), in `x`-fastest, then `y`,
+    /// then `z` order. Borrows the grid; does not allocate a copy.
+    /// Out-of-range chunks yield nothing.
+    pub fn chunk_voxels(&self, chunk: IVec3) -> ChunkVoxelIter<'_> {
+        let (min, max_exclusive) = self.chunk_bounds_clamped(chunk);
+        ChunkVoxelIter {
+            grid: self,
+            min,
+            max_exclusive,
+            cur: min,
+            done: false,
+        }
+    }
+
+    /// Call `f(coord, palette)` for each voxel of one chunk, in the same
+    /// order as [`VoxelGrid::chunk_voxels`], without allocating.
+    pub fn for_each_voxel_in_chunk(&self, chunk: IVec3, mut f: impl FnMut(IVec3, u8)) {
+        for (coord, palette) in self.chunk_voxels(chunk) {
+            f(coord, palette);
+        }
+    }
+
+    /// Fill a vertical (Y-axis) cylinder in voxel coords.
+    ///
+    /// Semantics: voxel `(x, y, z)` is set to `palette` iff it is inside
+    /// the grid, `y_min <= y <= y_max` (**both inclusive**, matching
+    /// [`VoxelGrid::fill_box`]'s `min..=max`), and
+    /// `(x - center_xz.x)^2 + (z - center_xz.y)^2 <= radius_voxels^2`
+    /// (boundary inclusive). `center_xz` is in voxel coords (`x`, `z`).
+    /// The fill is clipped to the grid, so centres/radii extending past
+    /// a border (or centred outside the grid) only affect in-bounds
+    /// voxels. `radius_voxels < 0` or `y_min > y_max` is a no-op;
+    /// `radius_voxels == 0` fills only the centre column. Passing
+    /// `palette == 0` erases, as with `fill_box`.
+    pub fn fill_cylinder_y(
+        &mut self,
+        center_xz: IVec2,
+        radius_voxels: i32,
+        y_min: i32,
+        y_max: i32,
+        palette: u8,
+    ) {
+        if radius_voxels < 0 || y_min > y_max {
+            return;
+        }
+        let r2 = radius_voxels as i64 * radius_voxels as i64;
+        let x_lo = center_xz.x.saturating_sub(radius_voxels).max(0);
+        let x_hi = center_xz
+            .x
+            .saturating_add(radius_voxels)
+            .min(self.dims.x - 1);
+        let z_lo = center_xz.y.saturating_sub(radius_voxels).max(0);
+        let z_hi = center_xz
+            .y
+            .saturating_add(radius_voxels)
+            .min(self.dims.z - 1);
+        let y_lo = y_min.max(0);
+        let y_hi = y_max.min(self.dims.y - 1);
+        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            return;
+        }
+        for z in z_lo..=z_hi {
+            let dz = (z - center_xz.y) as i64;
+            for y in y_lo..=y_hi {
+                for x in x_lo..=x_hi {
+                    let dx = (x - center_xz.x) as i64;
+                    if dx * dx + dz * dz <= r2 {
+                        self.set(IVec3::new(x, y, z), palette);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fill a sphere in voxel coords.
+    ///
+    /// Semantics: voxel `(x, y, z)` is set to `palette` iff it is inside
+    /// the grid and `(x - center.x)^2 + (y - center.y)^2 + (z - center.z)^2
+    /// <= radius_voxels^2` (boundary inclusive). `center` is in voxel
+    /// coords. The fill is clipped to the grid, so centres/radii
+    /// extending past a border (or centred outside the grid) only affect
+    /// in-bounds voxels. `radius_voxels < 0` is a no-op;
+    /// `radius_voxels == 0` fills only the centre voxel. Passing
+    /// `palette == 0` erases, as with `fill_box`.
+    pub fn fill_sphere(&mut self, center: IVec3, radius_voxels: i32, palette: u8) {
+        if radius_voxels < 0 {
+            return;
+        }
+        let r2 = radius_voxels as i64 * radius_voxels as i64;
+        let x_lo = center.x.saturating_sub(radius_voxels).max(0);
+        let x_hi = center.x.saturating_add(radius_voxels).min(self.dims.x - 1);
+        let y_lo = center.y.saturating_sub(radius_voxels).max(0);
+        let y_hi = center.y.saturating_add(radius_voxels).min(self.dims.y - 1);
+        let z_lo = center.z.saturating_sub(radius_voxels).max(0);
+        let z_hi = center.z.saturating_add(radius_voxels).min(self.dims.z - 1);
+        if x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            return;
+        }
+        for z in z_lo..=z_hi {
+            let dz = (z - center.z) as i64;
+            for y in y_lo..=y_hi {
+                let dy = (y - center.y) as i64;
+                for x in x_lo..=x_hi {
+                    let dx = (x - center.x) as i64;
+                    if dx * dx + dy * dy + dz * dz <= r2 {
+                        self.set(IVec3::new(x, y, z), palette);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Number of voxels with palette != 0 (non-empty).
+    pub fn count_nonempty(&self) -> usize {
+        self.voxels.iter().filter(|&&v| v != 0).count()
+    }
+
+    /// Number of voxels with exactly this palette id. `count_palette(0)`
+    /// counts the empty voxels.
+    pub fn count_palette(&self, palette: u8) -> usize {
+        self.voxels.iter().filter(|&&v| v == palette).count()
     }
 }
 
@@ -383,5 +587,233 @@ mod tests {
         // Ruin doorway cleared.
         assert_eq!(g.get(IVec3::new(113, 5, 177)), 0);
         assert_eq!(g.get(IVec3::new(100, 8, 177)), 7);
+    }
+}
+
+/// Tests for the helpers added on top of upstream: clamped chunk bounds,
+/// `voxel_center`, chunk iteration, cylinder/sphere fills, palette counts.
+/// (Upstream `chunk_of`/`chunk_bounds`/`chunks_for_dims` semantics are
+/// pinned by `tests::chunk_helpers` above.)
+#[cfg(test)]
+mod extra_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_bounds_clamped_to_dims() {
+        let grid = VoxelGrid::empty(IVec3::new(50, 32, 33));
+        // Upstream static bounds are unclamped.
+        assert_eq!(
+            VoxelGrid::chunk_bounds(IVec3::new(1, 0, 1)),
+            (IVec3::new(32, 0, 32), IVec3::new(64, 32, 64))
+        );
+        // Clamped variant cuts partial far-edge chunks short at dims.
+        assert_eq!(
+            grid.chunk_bounds_clamped(IVec3::new(0, 0, 0)),
+            (IVec3::new(0, 0, 0), IVec3::new(32, 32, 32))
+        );
+        assert_eq!(
+            grid.chunk_bounds_clamped(IVec3::new(1, 0, 1)),
+            (IVec3::new(32, 0, 32), IVec3::new(50, 32, 33))
+        );
+        // Fully past the far edge: empty range at the clamped boundary.
+        assert_eq!(
+            grid.chunk_bounds_clamped(IVec3::new(2, 1, 2)),
+            (IVec3::new(50, 32, 33), IVec3::new(50, 32, 33))
+        );
+        // Negative chunk: empty range, clamped to 0 on the negative axes.
+        assert_eq!(
+            grid.chunk_bounds_clamped(IVec3::new(-1, 0, -2)),
+            (IVec3::new(0, 0, 0), IVec3::new(0, 32, 0))
+        );
+    }
+
+    #[test]
+    fn voxel_center_round_trip() {
+        assert_eq!(
+            VoxelGrid::voxel_center(IVec3::new(1, 0, -1)),
+            Vec3::new(0.375, 0.125, -0.125)
+        );
+        let voxels = [
+            IVec3::new(0, 0, 0),
+            IVec3::new(1, 2, 3),
+            IVec3::new(-1, -2, -3),
+            IVec3::new(31, 32, 63),
+            IVec3::new(-32, -33, 100),
+            IVec3::new(-64, 64, -65),
+            IVec3::new(1000, -1000, 999),
+            IVec3::new(-1000, 1000, -999),
+        ];
+        for v in voxels {
+            assert_eq!(
+                VoxelGrid::world_to_voxel(VoxelGrid::voxel_center(v)),
+                v,
+                "round-trip failed for {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_iteration_visits_only_chunk_clamped() {
+        let mut grid = VoxelGrid::empty(IVec3::new(35, 3, 2));
+        grid.set(IVec3::new(31, 0, 0), 7);
+        grid.set(IVec3::new(32, 0, 0), 9);
+        grid.set(IVec3::new(34, 2, 1), 5);
+
+        // Chunk (1,0,0) is partial: x = 32..35 (3 wide), y = 0..3, z = 0..2.
+        let chunk1: Vec<(IVec3, u8)> = grid.chunk_voxels(IVec3::new(1, 0, 0)).collect();
+        assert_eq!(chunk1.len(), 3 * 3 * 2);
+        assert!(
+            chunk1
+                .iter()
+                .all(|(c, _)| VoxelGrid::chunk_of(*c) == IVec3::new(1, 0, 0))
+        );
+        // x fastest, then y, then z.
+        assert_eq!(chunk1[0].0, IVec3::new(32, 0, 0));
+        assert_eq!(chunk1[1].0, IVec3::new(33, 0, 0));
+        assert_eq!(chunk1[2].0, IVec3::new(34, 0, 0));
+        assert_eq!(chunk1[3].0, IVec3::new(32, 1, 0));
+        assert!(chunk1.contains(&(IVec3::new(32, 0, 0), 9)));
+        assert!(chunk1.contains(&(IVec3::new(34, 2, 1), 5)));
+        assert!(!chunk1.iter().any(|(c, _)| *c == IVec3::new(31, 0, 0)));
+
+        // Chunk (0,0,0) is full-width on x but short on y/z per dims.
+        let chunk0: Vec<(IVec3, u8)> = grid.chunk_voxels(IVec3::new(0, 0, 0)).collect();
+        assert_eq!(chunk0.len(), 32 * 3 * 2);
+        assert!(chunk0.contains(&(IVec3::new(31, 0, 0), 7)));
+        assert!(
+            chunk0
+                .iter()
+                .all(|(c, _)| VoxelGrid::chunk_of(*c) == IVec3::new(0, 0, 0))
+        );
+
+        // Out-of-range chunks iterate nothing.
+        assert_eq!(grid.chunk_voxels(IVec3::new(2, 0, 0)).count(), 0);
+        assert_eq!(grid.chunk_voxels(IVec3::new(-1, 0, 0)).count(), 0);
+        assert_eq!(grid.chunk_voxels(IVec3::new(0, 1, 0)).count(), 0);
+
+        // for_each visits the same voxels.
+        let mut count = 0usize;
+        let mut saw9 = false;
+        grid.for_each_voxel_in_chunk(IVec3::new(1, 0, 0), |coord, palette| {
+            count += 1;
+            if coord == IVec3::new(32, 0, 0) {
+                assert_eq!(palette, 9);
+                saw9 = true;
+            }
+        });
+        assert_eq!(count, chunk1.len());
+        assert!(saw9);
+    }
+
+    #[test]
+    fn fill_cylinder_y_interior_and_bounds() {
+        let mut grid = VoxelGrid::empty(IVec3::new(11, 6, 11));
+        // Radius 2 per layer (y = 2..=3 inclusive):
+        // dz=-2: 1, dz=-1: 3, dz=0: 5, dz=1: 3, dz=2: 1  => 13 per layer.
+        grid.fill_cylinder_y(IVec2::new(5, 5), 2, 2, 3, 4);
+        assert_eq!(grid.count_palette(4), 13 * 2);
+        assert_eq!(grid.count_nonempty(), 13 * 2);
+
+        assert_eq!(grid.get(IVec3::new(5, 2, 5)), 4); // centre
+        assert_eq!(grid.get(IVec3::new(5, 3, 5)), 4); // y_max inclusive
+        assert_eq!(grid.get(IVec3::new(7, 2, 5)), 4); // dx=2 boundary
+        assert_eq!(grid.get(IVec3::new(5, 2, 3)), 4); // dz=-2 boundary
+        assert_eq!(grid.get(IVec3::new(6, 2, 6)), 4); // dx=dz=1: 1+1 <= 4
+        assert_eq!(grid.get(IVec3::new(7, 2, 7)), 0); // dx=dz=2: 8 > 4
+        assert_eq!(grid.get(IVec3::new(5, 1, 5)), 0); // below y_min
+        assert_eq!(grid.get(IVec3::new(5, 4, 5)), 0); // above y_max
+
+        // Erasing with palette 0 over a single voxel works like fill_box.
+        grid.fill_cylinder_y(IVec2::new(5, 5), 0, 2, 2, 0);
+        assert_eq!(grid.get(IVec3::new(5, 2, 5)), 0);
+        assert_eq!(grid.count_palette(4), 13 * 2 - 1);
+    }
+
+    #[test]
+    fn fill_cylinder_y_clips_at_borders_and_noops() {
+        // Centre on the corner: only the in-grid quarter circle is filled.
+        // Per layer: z=0 -> x 0,1,2 (3); z=1 -> x 0,1 (2); z=2 -> x 0 (1) = 6.
+        let mut grid = VoxelGrid::empty(IVec3::new(5, 3, 5));
+        grid.fill_cylinder_y(IVec2::new(0, 0), 2, 0, 2, 3);
+        assert_eq!(grid.count_nonempty(), 6 * 3);
+        assert_eq!(grid.get(IVec3::new(2, 1, 0)), 3);
+        assert_eq!(grid.get(IVec3::new(0, 1, 2)), 3);
+        assert_eq!(grid.get(IVec3::new(2, 1, 1)), 0);
+        assert_eq!(grid.get(IVec3::new(2, 1, 2)), 0);
+
+        // Radius 0 fills only the centre column.
+        let mut single = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        single.fill_cylinder_y(IVec2::new(1, 1), 0, 1, 1, 8);
+        assert_eq!(single.count_nonempty(), 1);
+        assert_eq!(single.get(IVec3::new(1, 1, 1)), 8);
+
+        // Negative radius and inverted y range are no-ops.
+        let mut noop = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        noop.fill_cylinder_y(IVec2::new(2, 2), -1, 0, 3, 5);
+        noop.fill_cylinder_y(IVec2::new(2, 2), 2, 3, 0, 5);
+        assert_eq!(noop.count_nonempty(), 0);
+    }
+
+    #[test]
+    fn fill_sphere_interior_and_bounds() {
+        let mut grid = VoxelGrid::empty(IVec3::new(11, 11, 11));
+        // Radius 2, layers dy=-2..=2: 1 + 9 + 13 + 9 + 1 = 33 voxels.
+        grid.fill_sphere(IVec3::new(5, 5, 5), 2, 6);
+        assert_eq!(grid.count_palette(6), 33);
+        assert_eq!(grid.count_nonempty(), 33);
+
+        assert_eq!(grid.get(IVec3::new(5, 5, 5)), 6); // centre
+        assert_eq!(grid.get(IVec3::new(7, 5, 5)), 6); // +x boundary (4 <= 4)
+        assert_eq!(grid.get(IVec3::new(5, 5, 7)), 6); // +z boundary
+        assert_eq!(grid.get(IVec3::new(6, 6, 6)), 6); // 1+1+1 <= 4
+        assert_eq!(grid.get(IVec3::new(7, 7, 5)), 0); // 4+4 > 4
+        assert_eq!(grid.get(IVec3::new(7, 5, 6)), 0); // 4+1 > 4
+        assert_eq!(grid.get(IVec3::new(5, 3, 5)), 6); // dy=-2 boundary
+        assert_eq!(grid.get(IVec3::new(5, 2, 5)), 0); // dy=-3 outside
+    }
+
+    #[test]
+    fn fill_sphere_clips_at_borders_and_noops() {
+        // Centre on the corner, radius 1: centre + one step on each
+        // in-grid axis = 4 voxels.
+        let mut grid = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        grid.fill_sphere(IVec3::ZERO, 1, 2);
+        assert_eq!(grid.count_nonempty(), 4);
+        assert_eq!(grid.get(IVec3::new(1, 0, 0)), 2);
+        assert_eq!(grid.get(IVec3::new(0, 1, 0)), 2);
+        assert_eq!(grid.get(IVec3::new(0, 0, 1)), 2);
+        assert_eq!(grid.get(IVec3::new(1, 1, 0)), 0);
+
+        // Radius 0 fills only the centre voxel; negative radius is a no-op.
+        let mut single = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        single.fill_sphere(IVec3::new(1, 1, 1), 0, 9);
+        assert_eq!(single.count_nonempty(), 1);
+        assert_eq!(single.get(IVec3::new(1, 1, 1)), 9);
+        single.fill_sphere(IVec3::new(1, 1, 1), -3, 7);
+        assert_eq!(single.count_nonempty(), 1);
+        assert_eq!(single.count_palette(7), 0);
+    }
+
+    #[test]
+    fn counts() {
+        let mut grid = VoxelGrid::empty(IVec3::new(4, 3, 2)); // 24 voxels
+        assert_eq!(grid.count_nonempty(), 0);
+        assert_eq!(grid.count_palette(0), 24);
+        assert_eq!(grid.count_palette(1), 0);
+
+        grid.set(IVec3::new(0, 0, 0), 1);
+        grid.set(IVec3::new(0, 0, 0), 1); // overwrite same voxel: still 1
+        grid.set(IVec3::new(1, 0, 0), 1);
+        grid.set(IVec3::new(2, 0, 0), 2);
+        assert_eq!(grid.count_nonempty(), 3);
+        assert_eq!(grid.count_palette(1), 2);
+        assert_eq!(grid.count_palette(2), 1);
+        assert_eq!(grid.count_palette(0), 24 - 3);
+        assert_eq!(grid.count_palette(255), 0);
+
+        // Overwriting with 0 frees the voxel again.
+        grid.set(IVec3::new(2, 0, 0), 0);
+        assert_eq!(grid.count_nonempty(), 2);
+        assert_eq!(grid.count_palette(2), 0);
     }
 }

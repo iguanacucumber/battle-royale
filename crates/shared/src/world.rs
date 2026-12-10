@@ -228,6 +228,49 @@ pub trait WorldQuery {
             y -= 1;
         }
     }
+
+    /// Like [`WorldQuery::ground_height`] (same at-or-below-`from_y`
+    /// semantics, including `SURFACE_EPS`), but searches down at most
+    /// `max_down_m` metres instead of the fixed 4 m: no surface with top
+    /// below `from_y - max_down_m - SURFACE_EPS` is considered, so a
+    /// surface exactly `max_down_m` below `from_y` still counts.
+    /// `max_down_m <= 0` or NaN yields `None`; `f32::INFINITY` searches
+    /// until a solid voxel is found (or the bottom of the i32 cell
+    /// range). Additive default method: existing impls inherit it, and
+    /// `ground_height` keeps its upstream 4 m behaviour unchanged.
+    fn ground_height_within(&self, xz: Vec3, from_y: f32, max_down_m: f32) -> Option<f32> {
+        let vs = self.voxel_size();
+        if vs <= 0.0
+            || !vs.is_finite()
+            || !from_y.is_finite()
+            || max_down_m.is_nan()
+            || max_down_m <= 0.0
+        {
+            return None;
+        }
+        let cx = (xz.x / vs).floor() as i32;
+        let cz = (xz.z / vs).floor() as i32;
+        // Same scan as ground_height, with 4.0 replaced by max_down_m.
+        // i64 y (clamped per-cell to i32) only guards the unbounded
+        // (+inf range) case against i32 underflow; normal ranges are
+        // identical to ground_height's.
+        let limit = from_y - max_down_m - SURFACE_EPS;
+        let mut y = (from_y / vs).floor() as i64;
+        loop {
+            let cy = y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let top = (cy as f32 + 1.0) * vs;
+            if top < limit {
+                return None;
+            }
+            if top <= from_y + SURFACE_EPS && self.is_solid(IVec3::new(cx, cy, cz)) {
+                return Some(top);
+            }
+            if y <= i32::MIN as i64 {
+                return None;
+            }
+            y -= 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -426,5 +469,57 @@ mod tests {
             w.ground_height(Vec3::new(5.125, 0.0, 5.125), 10.0)
                 .is_none()
         );
+    }
+}
+
+/// Tests for the additive `ground_height_within` default method.
+/// (Upstream raycast / `ground_height` semantics are pinned by the
+/// `tests` module above.)
+#[cfg(test)]
+mod ground_within_tests {
+    use super::*;
+
+    struct OnlySolids(Vec<IVec3>);
+
+    impl WorldQuery for OnlySolids {
+        fn is_solid(&self, voxel: IVec3) -> bool {
+            self.0.contains(&voxel)
+        }
+    }
+
+    fn column(xz_y: i32) -> OnlySolids {
+        OnlySolids(vec![IVec3::new(2, xz_y, 2)])
+    }
+
+    #[test]
+    fn within_finds_ground_beyond_4m_and_respects_range() {
+        // Only solid is voxel y=0 (surface 0.25 m), ~19.75 m below from_y.
+        let world = column(0);
+        let xz = Vec3::new(0.625, 0.0, 0.625);
+        assert_eq!(world.ground_height(xz, 20.0), None); // upstream 4 m scan
+        assert_eq!(world.ground_height_within(xz, 20.0, 4.0), None);
+        assert_eq!(world.ground_height_within(xz, 20.0, 32.0), Some(0.25));
+        assert_eq!(world.ground_height_within(xz, 20.0, 0.0), None);
+        assert_eq!(world.ground_height_within(xz, 20.0, -1.0), None);
+        assert_eq!(world.ground_height_within(xz, 20.0, f32::NAN), None);
+
+        // A surface exactly max_down_m below from_y counts (top 4.0 is
+        // 16 m below 20.0); 15 m of range does not reach it.
+        let world = column(15);
+        assert_eq!(world.ground_height_within(xz, 20.0, 16.0), Some(4.0));
+        assert_eq!(world.ground_height_within(xz, 20.0, 15.0), None);
+    }
+
+    #[test]
+    fn within_at_or_below_semantics_match_ground_height() {
+        // Only solid is voxel y=2 (surface 0.75 m, spans 0.5..0.75).
+        let world = column(2);
+        let xz = Vec3::new(0.625, 0.0, 0.625);
+        // Exactly on the surface counts.
+        assert_eq!(world.ground_height_within(xz, 0.75, 2.0), Some(0.75));
+        // from_y inside the voxel: its top (0.75) is above from_y and
+        // must not be returned; nothing solid below it either.
+        assert_eq!(world.ground_height_within(xz, 0.6, 2.0), None);
+        assert_eq!(world.ground_height(xz, 0.6), None);
     }
 }
