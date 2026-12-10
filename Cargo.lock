@@ -5440,7 +5440,9 @@ version = "0.1.0"
 dependencies = [
  "bevy",
  "glam 0.33.12",
+ "ron",
  "shared",
+ "tools",
 ]
 
 [[package]]
