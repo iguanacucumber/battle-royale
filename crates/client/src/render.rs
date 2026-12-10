@@ -1,0 +1,1702 @@
+//! Voxel world rendering: deterministic map, greedy meshing with baked
+//! per-vertex AO, quality presets, built-in AA modes (SMAA/TAA/FXAA/CAS).
+//!
+//! Wiring (see `main.rs` SUBAGENT WIRING region): `render::install(&mut app);`
+//!
+//! Public surface for other client modules:
+//! - [`WorldGrid`] resource (`Arc<VoxelGrid>`) — inserted by [`install`],
+//!   available immediately. **Gameplay agent: look for `WorldGrid`.**
+//!   SWAP POINT: when the merged shared map lands, replace
+//!   `build_render_map()` with the shared loader; `WorldGrid` and the
+//!   mesher signature stay the same.
+//! - [`ChunkMaterial`] resource (`Handle<StandardMaterial>`, one shared
+//!   material, roughness 1 / metallic 0) — inserted at Startup.
+//! - [`QualitySettings`] resource: `{ preset, aa_mode, render_scale, .. }`.
+//! - [`RenderStats`] resource: chunk / vertex / index totals (logged).
+//! - [`AaMode`] enum: `Off | Smaa | Taa | Fxaa`.
+//! - Palette constants `PAL_*` / [`PALETTE_NAMES`] (index 0 = empty).
+//!
+//! Keys: F2 cycle quality preset, F3 cycle AA mode, F4 toggle CAS
+//! sharpening, F5 toggle wireframe, F6 cycle fog density.
+//! Env `AA_TEST=1` adds the AA test geometry (see `spawn_aa_test_geometry`).
+//!
+//! Bevy 0.20.1 APIs used here were verified against the local registry
+//! sources (bevy_anti_alias-0.20.1 smaa/taa/fxaa/CAS `mod.rs`, the
+//! `examples/3d/anti_aliasing.rs` example, bevy_render `settings.rs`
+//! `unpack_into` (RenderAdapterInfo is inserted into the *main* world),
+//! bevy_light `DirectionalLightShadowMap` (dynamic resource) and
+//! `CascadeShadowConfigBuilder`, bevy_window `WindowResolution`
+//! scale-factor override, bevy_pbr `wireframe::{WireframePlugin,
+//! WireframeConfig}`, `fog::{DistanceFog, FogFalloff}`).
+//!
+//! Limits (plan 7B follow-ups, DECISIONS.md): FSR upscaling, CMAA2 and
+//! frame generation are NOT implemented — built-in SMAA/TAA/FXAA/CAS only.
+//! True render-scale (separate render target + upscale pass) is not wired:
+//! the window physical-size fallback is used instead (see
+//! `apply_preset_side_effects`). TAA history reset is internal to Bevy
+//! (`TemporalAntiAliasing::reset`, auto-cleared each frame).
+
+use std::sync::Arc;
+
+use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
+use bevy::anti_alias::fxaa::Fxaa;
+use bevy::anti_alias::smaa::Smaa;
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::asset::RenderAssetUsages;
+use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
+use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
+use bevy::log::{info, warn};
+use bevy::mesh::Indices;
+use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
+use bevy::prelude::*;
+use bevy::render::camera::{MipBias, TemporalJitter};
+use bevy::render::render_resource::PrimitiveTopology;
+use bevy::render::renderer::RenderAdapterInfo;
+use bevy::window::PrimaryWindow;
+use glam::{IVec3, Vec3};
+use shared::config::QualityPreset;
+use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
+
+// ---------------------------------------------------------------------------
+// Palette (32 entries, index 0 = empty). Code constants, not assets.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)] // public palette API for other client modules (gameplay agent)
+pub const PALETTE_NAMES: [&str; 32] = [
+    "empty",         // 0
+    "grass",         // 1
+    "dirt",          // 2
+    "stone",         // 3
+    "stone_dark",    // 4
+    "sandstone",     // 5
+    "sand",          // 6
+    "wood_plank",    // 7
+    "wood_dark",     // 8
+    "trunk",         // 9
+    "leaf",          // 10
+    "brick",         // 11
+    "roof_red",      // 12
+    "roof_blue",     // 13
+    "concrete",      // 14
+    "arena_floor",   // 15
+    "arena_line",    // 16
+    "hazard_yellow", // 17
+    "metal",         // 18
+    "ice",           // 19
+    "snow",          // 20
+    "black",         // 21
+    "white",         // 22
+    "red",           // 23
+    "orange",        // 24
+    "yellow",        // 25
+    "green",         // 26
+    "cyan",          // 27
+    "blue",          // 28
+    "purple",        // 29
+    "pink",          // 30
+    "brown",         // 31
+];
+
+/// sRGB bytes per palette index (index 0 unused).
+pub const PALETTE_RGB: [[u8; 3]; 32] = [
+    [0, 0, 0],
+    [106, 176, 76],  // grass
+    [134, 96, 67],   // dirt
+    [128, 128, 130], // stone
+    [86, 86, 92],    // stone_dark
+    [196, 172, 122], // sandstone
+    [219, 203, 143], // sand
+    [172, 133, 84],  // wood_plank
+    [104, 74, 47],   // wood_dark
+    [91, 63, 40],    // trunk
+    [62, 122, 52],   // leaf
+    [156, 76, 64],   // brick
+    [168, 52, 52],   // roof_red
+    [58, 82, 160],   // roof_blue
+    [168, 168, 168], // concrete
+    [90, 92, 104],   // arena_floor
+    [238, 238, 238], // arena_line
+    [240, 196, 40],  // hazard_yellow
+    [150, 156, 168], // metal
+    [168, 216, 238], // ice
+    [242, 245, 248], // snow
+    [24, 24, 28],    // black
+    [245, 245, 245], // white
+    [205, 52, 52],   // red
+    [232, 130, 44],  // orange
+    [242, 205, 52],  // yellow
+    [62, 168, 80],   // green
+    [64, 196, 216],  // cyan
+    [52, 96, 205],   // blue
+    [140, 84, 200],  // purple
+    [238, 140, 190], // pink
+    [122, 84, 58],   // brown
+];
+
+pub const PAL_GRASS: u8 = 1;
+pub const PAL_DIRT: u8 = 2;
+pub const PAL_STONE: u8 = 3;
+pub const PAL_STONE_DARK: u8 = 4;
+pub const PAL_SANDSTONE: u8 = 5;
+pub const PAL_SAND: u8 = 6;
+pub const PAL_WOOD_PLANK: u8 = 7;
+pub const PAL_WOOD_DARK: u8 = 8;
+pub const PAL_TRUNK: u8 = 9;
+pub const PAL_LEAF: u8 = 10;
+pub const PAL_BRICK: u8 = 11;
+pub const PAL_ROOF_RED: u8 = 12;
+pub const PAL_ROOF_BLUE: u8 = 13;
+pub const PAL_CONCRETE: u8 = 14;
+pub const PAL_ARENA_FLOOR: u8 = 15;
+pub const PAL_ARENA_LINE: u8 = 16;
+pub const PAL_HAZARD: u8 = 17;
+#[allow(dead_code)] // public palette API for other client modules
+pub const PAL_METAL: u8 = 18;
+#[allow(dead_code)]
+pub const PAL_ICE: u8 = 19;
+#[allow(dead_code)]
+pub const PAL_SNOW: u8 = 20;
+pub const PAL_BLACK: u8 = 21;
+pub const PAL_WHITE: u8 = 22;
+#[allow(dead_code)]
+pub const PAL_RED: u8 = 23;
+pub const PAL_CYAN: u8 = 27;
+#[allow(dead_code)]
+pub const PAL_MAGENTA: u8 = 30; // pink doubles as respawn-cut marker
+
+fn palette_linear(idx: u8) -> [f32; 3] {
+    let rgb = PALETTE_RGB[(idx as usize).min(31)];
+    [
+        (rgb[0] as f32 / 255.0).powf(2.2),
+        (rgb[1] as f32 / 255.0).powf(2.2),
+        (rgb[2] as f32 / 255.0).powf(2.2),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Resources
+// ---------------------------------------------------------------------------
+
+/// The static voxel world. Gameplay/collision code should read the grid
+/// from here (`WorldGrid(pub Arc<VoxelGrid>)`).
+#[derive(Resource, Clone)]
+pub struct WorldGrid(pub Arc<VoxelGrid>);
+
+impl WorldGrid {
+    pub fn get(&self) -> &VoxelGrid {
+        &self.0
+    }
+}
+
+/// Handle to the ONE shared chunk material (roughness 1, metallic 0,
+/// vertex colours carry palette * AO * face shade).
+#[derive(Resource, Clone)]
+pub struct ChunkMaterial(pub Handle<StandardMaterial>);
+
+/// Anti-aliasing mode applied to Camera3d entities. Only one at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AaMode {
+    #[default]
+    Off,
+    Smaa,
+    Taa,
+    Fxaa,
+}
+
+impl AaMode {
+    pub fn next(self) -> Self {
+        match self {
+            AaMode::Off => AaMode::Smaa,
+            AaMode::Smaa => AaMode::Taa,
+            AaMode::Taa => AaMode::Fxaa,
+            AaMode::Fxaa => AaMode::Off,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            AaMode::Off => "Off",
+            AaMode::Smaa => "Smaa",
+            AaMode::Taa => "Taa",
+            AaMode::Fxaa => "Fxaa",
+        }
+    }
+}
+
+/// Default AA mode per preset (task spec): Low=Smaa, Medium=Taa, High=Taa.
+pub fn default_aa_for_preset(p: QualityPreset) -> AaMode {
+    match p {
+        QualityPreset::Low => AaMode::Smaa,
+        QualityPreset::Medium | QualityPreset::High => AaMode::Taa,
+    }
+}
+
+pub fn next_preset(p: QualityPreset) -> QualityPreset {
+    match p {
+        QualityPreset::Low => QualityPreset::Medium,
+        QualityPreset::Medium => QualityPreset::High,
+        QualityPreset::High => QualityPreset::Low,
+    }
+}
+
+pub fn preset_name(p: QualityPreset) -> &'static str {
+    match p {
+        QualityPreset::Low => "Low",
+        QualityPreset::Medium => "Medium",
+        QualityPreset::High => "High",
+    }
+}
+
+/// Fog density cycle for F6 (exponential falloff, world units).
+pub const FOG_DENSITIES: [f32; 3] = [0.012, 0.004, 0.035];
+/// Arena centre in world metres (centre of the 64 m map).
+pub const ARENA_CENTER: Vec3 = Vec3::new(32.0, 0.0, 32.0);
+
+#[derive(Resource, Clone, Debug)]
+pub struct QualitySettings {
+    pub preset: QualityPreset,
+    pub aa_mode: AaMode,
+    pub render_scale: f32,
+    pub cas_enabled: bool,
+    pub wireframe: bool,
+    pub fog_density_idx: usize,
+    /// True once the adapter probe has run (or timed out to Medium).
+    pub adapter_resolved: bool,
+    pub adapter_probe_frames: u32,
+    /// Last preset whose side effects (shadows/window) were applied.
+    pub applied_preset: Option<QualityPreset>,
+    pub applied_render_scale: f32,
+    /// Logical window size captured before the first render-scale change.
+    pub base_logical_size: Option<Vec2>,
+}
+
+impl Default for QualitySettings {
+    fn default() -> Self {
+        // Fallback until the adapter probe resolves: Medium (per task).
+        let preset = QualityPreset::Medium;
+        Self {
+            preset,
+            aa_mode: default_aa_for_preset(preset),
+            render_scale: shared::quality_preset(preset).render_scale,
+            cas_enabled: false,
+            wireframe: false,
+            fog_density_idx: 0,
+            adapter_resolved: false,
+            adapter_probe_frames: 0,
+            applied_preset: None,
+            applied_render_scale: -1.0,
+            base_logical_size: None,
+        }
+    }
+}
+
+impl QualitySettings {
+    pub fn table(&self) -> shared::config::PresetTable {
+        shared::quality_preset(self.preset)
+    }
+    pub fn view_distance(&self) -> f32 {
+        self.table().view_distance_m
+    }
+    pub fn fog_density(&self) -> f32 {
+        FOG_DENSITIES[self.fog_density_idx % FOG_DENSITIES.len()]
+    }
+}
+
+#[derive(Resource, Default, Clone, Debug)]
+pub struct RenderStats {
+    pub chunks_spawned: u32,
+    pub chunks_skipped_view_distance: u32,
+    pub chunks_empty: u32,
+    pub total_vertices: u32,
+    pub total_indices: u32,
+}
+
+impl RenderStats {
+    pub fn total_tris(&self) -> u32 {
+        self.total_indices / 3
+    }
+    /// One draw call per spawned chunk (unique mesh, shared material).
+    pub fn draw_calls(&self) -> u32 {
+        self.chunks_spawned
+    }
+}
+
+#[derive(Resource, Default)]
+struct WarmupState {
+    entity: Option<Entity>,
+    frames_alive: u32,
+    done: bool,
+}
+
+#[derive(Resource, Clone, Copy)]
+pub struct AaTestEnabled(pub bool);
+
+// ---------------------------------------------------------------------------
+// Deterministic map builder (256 x 40 x 256 voxels = 64 m x 10 m x 64 m)
+// ---------------------------------------------------------------------------
+
+pub const MAP_DIMS: IVec3 = IVec3::new(256, 40, 256);
+const GROUND_TOP: i32 = 3; // top solid ground voxel layer
+
+fn bx(g: &mut VoxelGrid, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, pal: u8) {
+    g.fill_box(IVec3::new(x0, y0, z0), IVec3::new(x1, y1, z1), pal);
+}
+
+fn hash2(x: i32, z: i32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393) ^ (z as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
+/// Simple deterministic LCG for layout variation (no RNG crate).
+struct Lcg(u32);
+impl Lcg {
+    fn next(&mut self) -> u32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.0
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        self.next() % n.max(1)
+    }
+}
+
+fn build_house(
+    g: &mut VoxelGrid,
+    cx: i32,
+    cz: i32,
+    w: i32,
+    d: i32,
+    wall_h: i32,
+    wall: u8,
+    roof: u8,
+) {
+    let y0 = GROUND_TOP + 1;
+    let y_top = y0 + wall_h - 1;
+    let (x0, x1) = (cx - w / 2, cx + w / 2 - 1);
+    let (z0, z1) = (cz - d / 2, cz + d / 2 - 1);
+    // Floor.
+    bx(g, x0, y0, z0, x1, y0, z1, PAL_WOOD_PLANK);
+    // Perimeter walls.
+    for x in x0..=x1 {
+        for y in y0..=y_top {
+            g.set(IVec3::new(x, y, z0), wall);
+            g.set(IVec3::new(x, y, z1), wall);
+        }
+    }
+    for z in z0..=z1 {
+        for y in y0..=y_top {
+            g.set(IVec3::new(x0, y, z), wall);
+            g.set(IVec3::new(x1, y, z), wall);
+        }
+    }
+    // Door gap on +z face (2 wide, 6 tall) and window holes.
+    for x in (cx - 1)..=cx {
+        for y in y0..=(y0 + 5) {
+            g.set(IVec3::new(x, y, z1), 0);
+        }
+    }
+    let wy = y0 + wall_h / 2;
+    for wx in [x0 + 2, x1 - 2] {
+        g.set(IVec3::new(wx, wy, z0), 0);
+        g.set(IVec3::new(wx, wy, z1), 0);
+    }
+    for wz in [z0 + 2, z1 - 2] {
+        g.set(IVec3::new(x0, wy, wz), 0);
+        g.set(IVec3::new(x1, wy, wz), 0);
+    }
+    // Stepped roof: 3 shrinking layers.
+    let mut inset = -1;
+    for layer in 0..3 {
+        let y = y_top + 1 + layer;
+        bx(
+            g,
+            x0 + inset,
+            y,
+            z0 + inset,
+            x1 - inset,
+            y,
+            z1 - inset,
+            if layer == 2 { PAL_STONE_DARK } else { roof },
+        );
+        inset += 1;
+    }
+    // Chimney.
+    bx(
+        g,
+        x1 - 1,
+        y_top + 2,
+        z0 + 1,
+        x1 - 1,
+        y_top + 5,
+        z0 + 1,
+        PAL_STONE,
+    );
+}
+
+fn build_tower(g: &mut VoxelGrid, cx: i32, cz: i32) {
+    let y0 = GROUND_TOP + 1;
+    let h = 26;
+    let y_top = y0 + h - 1;
+    let r = 10;
+    // Perimeter walls (stone), hollow interior.
+    for x in (cx - r)..=(cx + r) {
+        for y in y0..=y_top {
+            g.set(IVec3::new(x, y, cz - r), PAL_STONE);
+            g.set(IVec3::new(x, y, cz + r), PAL_STONE);
+        }
+    }
+    for z in (cz - r)..=(cz + r) {
+        for y in y0..=y_top {
+            g.set(IVec3::new(cx - r, y, z), PAL_STONE);
+            g.set(IVec3::new(cx + r, y, z), PAL_STONE);
+        }
+    }
+    // Top platform + battlement teeth.
+    bx(
+        g,
+        cx - r,
+        y_top + 1,
+        cz - r,
+        cx + r,
+        y_top + 1,
+        cz + r,
+        PAL_STONE_DARK,
+    );
+    for x in (cx - r)..=(cx + r) {
+        if (x - cx) % 2 == 0 {
+            g.set(IVec3::new(x, y_top + 2, cz - r), PAL_STONE);
+            g.set(IVec3::new(x, y_top + 2, cz + r), PAL_STONE);
+        }
+    }
+    for z in (cz - r)..=(cz + r) {
+        if (z - cz) % 2 == 0 {
+            g.set(IVec3::new(cx - r, y_top + 2, z), PAL_STONE);
+            g.set(IVec3::new(cx + r, y_top + 2, z), PAL_STONE);
+        }
+    }
+    // Interior straight stair flight along the -x wall (solid steps).
+    for s in 0..(h - 4) {
+        bx(
+            g,
+            cx - r + 1,
+            y0,
+            cz - r + 1 + s % 3,
+            cx - r + 3,
+            y0 + s,
+            cz - r + 3 + s % 3,
+            PAL_WOOD_PLANK,
+        );
+    }
+    // Door gap.
+    for y in y0..=(y0 + 6) {
+        g.set(IVec3::new(cx - 1, y, cz + r), 0);
+        g.set(IVec3::new(cx, y, cz + r), 0);
+    }
+}
+
+fn build_tree(g: &mut VoxelGrid, x: i32, z: i32, h: i32) {
+    let y0 = GROUND_TOP + 1;
+    bx(g, x, y0, z, x, y0 + h - 1, z, PAL_TRUNK);
+    let top = y0 + h;
+    for (dy, r) in [(0, 3), (1, 3), (2, 2), (3, 1)] {
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx * dx + dz * dz <= r * r + 1 && hash2(x + dx * 7, z + dz * 7 + dy) % 11 != 0 {
+                    g.set(IVec3::new(x + dx, top + dy, z + dz), PAL_LEAF);
+                }
+            }
+        }
+    }
+}
+
+fn fence_run(
+    g: &mut VoxelGrid,
+    mut x: i32,
+    mut z: i32,
+    dx: i32,
+    dz: i32,
+    len: i32,
+    gap_at: Option<i32>,
+) {
+    let y0 = GROUND_TOP + 1;
+    for i in 0..len {
+        if gap_at.is_some_and(|gp| (i - gp).abs() < 3) {
+            x += dx;
+            z += dz;
+            continue;
+        }
+        g.set(IVec3::new(x, y0, z), PAL_WOOD_DARK);
+        g.set(IVec3::new(x, y0 + 1, z), PAL_WOOD_DARK);
+        if i % 8 == 0 {
+            g.set(IVec3::new(x, y0 + 2, z), PAL_TRUNK); // post
+        }
+        x += dx;
+        z += dz;
+    }
+}
+
+fn build_map_inner(aa_test: bool) -> VoxelGrid {
+    let mut g = VoxelGrid::empty(MAP_DIMS);
+    let mut rng = Lcg(0x5eed_1234);
+
+    // Ground slab: dirt body, varied top layer, cross roads.
+    bx(&mut g, 0, 0, 0, 255, GROUND_TOP - 1, 255, PAL_DIRT);
+    for x in 0..256 {
+        for z in 0..256 {
+            let on_road_x = (124..=131).contains(&x);
+            let on_road_z = (124..=131).contains(&z);
+            let h = hash2(x, z) % 100;
+            let pal = if on_road_x || on_road_z {
+                PAL_SANDSTONE
+            } else if h < 6 {
+                PAL_DIRT
+            } else if h < 9 {
+                PAL_SAND
+            } else {
+                PAL_GRASS
+            };
+            g.set(IVec3::new(x, GROUND_TOP, z), pal);
+        }
+    }
+
+    // Arena centre: disc floor, low ring wall with 4 gaps, centre lines + pillar.
+    let (acx, acz) = (128, 128);
+    for x in 80..=176 {
+        for z in 80..=176 {
+            let dx = x - acx;
+            let dz = z - acz;
+            let d2 = dx * dx + dz * dz;
+            if d2 <= 44 * 44 {
+                g.set(IVec3::new(x, GROUND_TOP + 1, z), PAL_ARENA_FLOOR);
+            } else if d2 <= 49 * 49 {
+                let gap = dx.abs() < 5 || dz.abs() < 5;
+                if !gap {
+                    bx(
+                        &mut g,
+                        x,
+                        GROUND_TOP + 1,
+                        z,
+                        x,
+                        GROUND_TOP + 2,
+                        z,
+                        PAL_CONCRETE,
+                    );
+                }
+            }
+        }
+    }
+    for x in 88..=168 {
+        bx(
+            &mut g,
+            x,
+            GROUND_TOP + 2,
+            acz - 1,
+            x,
+            GROUND_TOP + 2,
+            acz,
+            PAL_ARENA_LINE,
+        );
+    }
+    for z in 88..=168 {
+        bx(
+            &mut g,
+            acx - 1,
+            GROUND_TOP + 2,
+            z,
+            acx,
+            GROUND_TOP + 2,
+            z,
+            PAL_ARENA_LINE,
+        );
+    }
+    bx(
+        &mut g,
+        acx - 1,
+        GROUND_TOP + 1,
+        acz - 1,
+        acx + 1,
+        GROUND_TOP + 8,
+        acz + 1,
+        PAL_STONE,
+    );
+    g.set(IVec3::new(acx, GROUND_TOP + 9, acz), PAL_CYAN);
+
+    // Houses (varied walls/roofs, stepped roofs).
+    build_house(&mut g, 48, 48, 40, 32, 14, PAL_BRICK, PAL_ROOF_RED);
+    build_house(&mut g, 204, 52, 36, 30, 12, PAL_WOOD_PLANK, PAL_ROOF_BLUE);
+    build_house(&mut g, 52, 204, 36, 30, 13, PAL_SANDSTONE, PAL_ROOF_RED);
+    build_house(&mut g, 204, 204, 44, 34, 16, PAL_CONCRETE, PAL_ROOF_BLUE);
+    build_house(&mut g, 128, 36, 30, 24, 11, PAL_BRICK, PAL_ROOF_BLUE);
+    build_house(&mut g, 36, 128, 28, 24, 11, PAL_WOOD_PLANK, PAL_ROOF_RED);
+
+    // External stair flight up to a roof terrace beside the east house.
+    for s in 0..16 {
+        bx(
+            &mut g,
+            168 + s,
+            GROUND_TOP + 1,
+            96,
+            168 + s,
+            GROUND_TOP + 1 + s,
+            99,
+            PAL_STONE,
+        );
+    }
+    bx(
+        &mut g,
+        184,
+        GROUND_TOP + 16,
+        94,
+        196,
+        GROUND_TOP + 16,
+        101,
+        PAL_WOOD_PLANK,
+    );
+
+    // Towers.
+    build_tower(&mut g, 28, 220);
+    build_tower(&mut g, 224, 32);
+
+    // Pillars + pergola slab north of the arena.
+    for px in [96, 112, 128, 144, 160] {
+        bx(
+            &mut g,
+            px - 1,
+            GROUND_TOP + 1,
+            64,
+            px + 1,
+            GROUND_TOP + 13,
+            66,
+            PAL_STONE,
+        );
+    }
+    bx(
+        &mut g,
+        92,
+        GROUND_TOP + 14,
+        62,
+        164,
+        GROUND_TOP + 14,
+        68,
+        PAL_WOOD_DARK,
+    );
+
+    // Fences (thin, 1 voxel) around two garden plots.
+    fence_run(&mut g, 24, 80, 1, 0, 56, Some(28));
+    fence_run(&mut g, 24, 80, 0, 1, 40, None);
+    fence_run(&mut g, 176, 150, 1, 0, 56, Some(20));
+    fence_run(&mut g, 176, 150, 0, 1, 44, None);
+
+    // Trees + rock clusters (deterministic).
+    for _ in 0..26 {
+        let x = 12 + rng.below(232) as i32;
+        let z = 12 + rng.below(232) as i32;
+        if (x - acx).abs() < 56 && (z - acz).abs() < 56 {
+            continue;
+        }
+        if hash2(x, z) % 3 == 0 {
+            build_tree(&mut g, x, z, 10 + (rng.below(6) as i32));
+        } else {
+            let s = 2 + (rng.below(4) as i32);
+            bx(
+                &mut g,
+                x,
+                GROUND_TOP + 1,
+                z,
+                x + s,
+                GROUND_TOP + 1 + s / 2,
+                z + s,
+                PAL_STONE,
+            );
+        }
+    }
+
+    // Perimeter boundary wall (1 voxel thick, with taller corner posts).
+    for x in 0..256 {
+        bx(
+            &mut g,
+            x,
+            GROUND_TOP + 1,
+            0,
+            x,
+            GROUND_TOP + 6,
+            0,
+            PAL_STONE_DARK,
+        );
+        bx(
+            &mut g,
+            x,
+            GROUND_TOP + 1,
+            255,
+            x,
+            GROUND_TOP + 6,
+            255,
+            PAL_STONE_DARK,
+        );
+    }
+    for z in 0..256 {
+        bx(
+            &mut g,
+            0,
+            GROUND_TOP + 1,
+            z,
+            0,
+            GROUND_TOP + 6,
+            z,
+            PAL_STONE_DARK,
+        );
+        bx(
+            &mut g,
+            255,
+            GROUND_TOP + 1,
+            z,
+            255,
+            GROUND_TOP + 6,
+            z,
+            PAL_STONE_DARK,
+        );
+    }
+
+    if aa_test {
+        add_aa_test_voxels(&mut g);
+    }
+    g
+}
+
+/// AA test voxel geometry (also spawn cube burst entities; see
+/// `spawn_aa_test_geometry`). Distances are scaled to this 64 m map:
+/// "80 m" from the plan becomes the far edge (~28 m from arena centre).
+fn add_aa_test_voxels(g: &mut VoxelGrid) {
+    let (acx, acz) = (128, 128);
+    let y0 = GROUND_TOP + 1;
+    // Thin poles at 5 m / 15 m / 28 m equivalents south of arena centre.
+    for (dist_vox, pal) in [(20, PAL_WHITE), (60, PAL_BLACK), (112, PAL_WHITE)] {
+        let z = acz + dist_vox;
+        if z < 255 {
+            bx(g, acx, y0, z, acx, y0 + 17, z, pal);
+        }
+    }
+    // Thin fence segments at the same distances (horizontal runs).
+    for (dist_vox, pal) in [(20, PAL_BLACK), (60, PAL_WHITE), (112, PAL_BLACK)] {
+        let z = acz + dist_vox;
+        if z < 255 {
+            for x in (acx - 20)..=(acx + 20) {
+                g.set(IVec3::new(x, y0, z), pal);
+                g.set(IVec3::new(x, y0 + 1, z), pal);
+            }
+        }
+    }
+    // Stair-step diagonal silhouette against the sky.
+    for s in 0..28 {
+        bx(g, 84 + s, y0, 176, 84 + s, y0 + s, 179, PAL_HAZARD);
+    }
+    // High-contrast rooftop: white slab on black trim, flat-top block.
+    bx(g, 186, y0, 176, 214, y0 + 12, 204, PAL_BRICK);
+    bx(g, 185, y0 + 13, 175, 215, y0 + 13, 205, PAL_BLACK);
+    bx(g, 185, y0 + 14, 175, 215, y0 + 14, 205, PAL_WHITE);
+}
+
+/// Deterministic voxel map (256x40x256). SWAP POINT for the merged shared
+/// map: gameplay/world integration should replace this body's producer.
+#[allow(dead_code)] // documented swap-point API; used by tests + future shared-map loader
+pub fn build_render_map() -> VoxelGrid {
+    build_map_inner(false)
+}
+
+// ---------------------------------------------------------------------------
+// Greedy meshing with baked per-vertex AO
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub struct ChunkMeshData {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub colors: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+}
+
+impl ChunkMeshData {
+    #[allow(dead_code)]
+    pub fn tris(&self) -> usize {
+        self.indices.len() / 3
+    }
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+    pub fn to_mesh(&self) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals.clone())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors.clone())
+        .with_inserted_indices(Indices::U32(self.indices.clone()))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FaceDir {
+    axis: usize,
+    sign: i32,
+    shade: f32,
+}
+
+const FACES: [FaceDir; 6] = [
+    FaceDir {
+        axis: 0,
+        sign: 1,
+        shade: 0.80,
+    },
+    FaceDir {
+        axis: 0,
+        sign: -1,
+        shade: 0.80,
+    },
+    FaceDir {
+        axis: 1,
+        sign: 1,
+        shade: 1.00,
+    },
+    FaceDir {
+        axis: 1,
+        sign: -1,
+        shade: 0.52,
+    },
+    FaceDir {
+        axis: 2,
+        sign: 1,
+        shade: 0.68,
+    },
+    FaceDir {
+        axis: 2,
+        sign: -1,
+        shade: 0.68,
+    },
+];
+
+const AO_FACTORS: [f32; 4] = [0.45, 0.65, 0.82, 1.0];
+
+fn axis_comp(v: IVec3, axis: usize) -> i32 {
+    [v.x, v.y, v.z][axis]
+}
+fn from_axes(axis: usize, a: i32, u_axis: usize, u: i32, v_axis: usize, v: i32) -> IVec3 {
+    let mut c = [0; 3];
+    c[axis] = a;
+    c[u_axis] = u;
+    c[v_axis] = v;
+    IVec3::new(c[0], c[1], c[2])
+}
+fn step_vec(axis: usize, amt: i32) -> IVec3 {
+    match axis {
+        0 => IVec3::new(amt, 0, 0),
+        1 => IVec3::new(0, amt, 0),
+        _ => IVec3::new(0, 0, amt),
+    }
+}
+fn solid(g: &VoxelGrid, v: IVec3) -> bool {
+    g.get(v) != 0
+}
+
+/// Vertex AO level 0 (fully occluded) .. 3 (open) at one face corner.
+/// `du`/`dv` are -1/+1 tangential directions from the corner voxel.
+fn ao_level(
+    g: &VoxelGrid,
+    voxel: IVec3,
+    face: FaceDir,
+    u_axis: usize,
+    v_axis: usize,
+    du: i32,
+    dv: i32,
+) -> u8 {
+    let base = voxel + step_vec(face.axis, face.sign);
+    let s1 = solid(g, base + step_vec(u_axis, du));
+    let s2 = solid(g, base + step_vec(v_axis, dv));
+    let corner = solid(g, base + step_vec(u_axis, du) + step_vec(v_axis, dv));
+    if s1 && s2 {
+        0
+    } else {
+        3 - (s1 as u8 + s2 as u8 + corner as u8)
+    }
+}
+
+/// Greedy-mesh one chunk of `grid` covering voxels `[min, max)` (global
+/// voxel coords, clamped to grid). Hidden faces are culled against the
+/// *global* grid, so chunk borders stay correct. Positions are chunk-local
+/// metres (subtract `min`).
+pub fn mesh_chunk(grid: &VoxelGrid, min: IVec3, max: IVec3) -> ChunkMeshData {
+    let mut out = ChunkMeshData::default();
+    let lo = IVec3::new(min.x.max(0), min.y.max(0), min.z.max(0));
+    let hi = IVec3::new(
+        max.x.min(grid.dims.x),
+        max.y.min(grid.dims.y),
+        max.z.min(grid.dims.z),
+    );
+    if (hi.x <= lo.x) || (hi.y <= lo.y) || (hi.z <= lo.z) {
+        return out;
+    }
+
+    for face in FACES {
+        let u_axis = (face.axis + 1) % 3;
+        let v_axis = (face.axis + 2) % 3;
+        let a0 = axis_comp(lo, face.axis);
+        let a1 = axis_comp(hi, face.axis);
+        let u0g = axis_comp(lo, u_axis);
+        let u1g = axis_comp(hi, u_axis);
+        let v0g = axis_comp(lo, v_axis);
+        let v1g = axis_comp(hi, v_axis);
+        let ulen = (u1g - u0g) as usize;
+        let vlen = (v1g - v0g) as usize;
+        if ulen == 0 || vlen == 0 {
+            continue;
+        }
+        let mut mask = vec![0u8; ulen * vlen];
+        let mut used = vec![false; ulen * vlen];
+
+        for slice in a0..a1 {
+            // Build the visible-face mask for this slice.
+            for iv in 0..vlen {
+                for iu in 0..ulen {
+                    let voxel = from_axes(
+                        face.axis,
+                        slice,
+                        u_axis,
+                        u0g + iu as i32,
+                        v_axis,
+                        v0g + iv as i32,
+                    );
+                    let pal = grid.get(voxel);
+                    let idx = iv * ulen + iu;
+                    mask[idx] = if pal != 0 && grid.get(voxel + step_vec(face.axis, face.sign)) == 0
+                    {
+                        pal
+                    } else {
+                        0
+                    };
+                }
+            }
+            used.iter_mut().for_each(|u| *u = false);
+
+            // Greedy rectangle expansion per palette.
+            for iv in 0..vlen {
+                for iu in 0..ulen {
+                    let idx = iv * ulen + iu;
+                    let pal = mask[idx];
+                    if pal == 0 || used[idx] {
+                        continue;
+                    }
+                    let mut w = 1usize;
+                    while iu + w < ulen && !used[idx + w] && mask[idx + w] == pal {
+                        w += 1;
+                    }
+                    let mut h = 1usize;
+                    'grow: while iv + h < vlen {
+                        for du in 0..w {
+                            let j = (iv + h) * ulen + iu + du;
+                            if used[j] || mask[j] != pal {
+                                break 'grow;
+                            }
+                        }
+                        h += 1;
+                    }
+                    for dvv in 0..h {
+                        for duu in 0..w {
+                            used[(iv + dvv) * ulen + iu + duu] = true;
+                        }
+                    }
+                    emit_quad(
+                        &mut out,
+                        grid,
+                        lo,
+                        face,
+                        u_axis,
+                        v_axis,
+                        slice,
+                        u0g + iu as i32,
+                        u0g + (iu + w) as i32,
+                        v0g + iv as i32,
+                        v0g + (iv + h) as i32,
+                        pal,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_quad(
+    out: &mut ChunkMeshData,
+    grid: &VoxelGrid,
+    chunk_lo: IVec3,
+    face: FaceDir,
+    u_axis: usize,
+    v_axis: usize,
+    slice: i32,
+    u0: i32,
+    u1: i32,
+    v0: i32,
+    v1: i32,
+    pal: u8,
+) {
+    let plane = slice + if face.sign > 0 { 1 } else { 0 };
+    // Corner voxels (for AO sampling) and (u,v) positions of the 4 corners.
+    let corner_uv = [(u0, v0), (u1 - 1, v0), (u1 - 1, v1 - 1), (u0, v1 - 1)];
+    let corner_dirs = [(-1, -1), (1, -1), (1, 1), (-1, 1)]; // (du, dv)
+    let normal = step_vec(face.axis, face.sign).as_vec3();
+    let lin = palette_linear(pal);
+    let base = out.positions.len() as u32;
+
+    let mut aos = [3u8; 4];
+    for (i, &(cu, cv)) in corner_uv.iter().enumerate() {
+        let voxel = from_axes(face.axis, slice, u_axis, cu, v_axis, cv);
+        let pos = from_axes(
+            face.axis,
+            plane,
+            u_axis,
+            corner_uv_pos(u0, u1, i, true),
+            v_axis,
+            corner_uv_pos(v0, v1, i, false),
+        );
+        let local = (pos - chunk_lo).as_vec3() * VOXEL_SIZE;
+        let ao = ao_level(
+            grid,
+            voxel,
+            face,
+            u_axis,
+            v_axis,
+            corner_dirs[i].0,
+            corner_dirs[i].1,
+        );
+        aos[i] = ao;
+        // Small baked height tint on top of face shade + AO.
+        let height_tint = 0.92 + 0.08 * (voxel.y.max(0) as f32 / grid.dims.y.max(1) as f32);
+        let f = face.shade * height_tint * AO_FACTORS[ao as usize];
+        out.positions.push(local.to_array());
+        out.normals.push(normal.to_array());
+        out.colors.push([lin[0] * f, lin[1] * f, lin[2] * f, 1.0]);
+    }
+
+    // Flip-quad heuristic: choose the diagonal that avoids interpolating
+    // across the brighter pair (standard voxel-AO anisotropy fix).
+    let flip = aos[0] as i32 + aos[2] as i32 > aos[1] as i32 + aos[3] as i32;
+    let tris: [[u32; 3]; 2] = if face.sign > 0 {
+        if flip {
+            [[0, 1, 3], [1, 2, 3]]
+        } else {
+            [[0, 1, 2], [0, 2, 3]]
+        }
+    } else if flip {
+        [[0, 3, 1], [1, 3, 2]]
+    } else {
+        [[0, 2, 1], [0, 3, 2]]
+    };
+    for t in tris {
+        for v in t {
+            out.indices.push(base + v);
+        }
+    }
+}
+
+fn corner_uv_pos(lo: i32, hi: i32, corner: usize, is_u: bool) -> i32 {
+    // corners: 0=(u0,v0) 1=(u1,v0) 2=(u1,v1) 3=(u0,v1)
+    match (is_u, corner) {
+        (true, 0) | (true, 3) => lo,
+        (true, _) => hi,
+        (false, 0) | (false, 1) => lo,
+        (false, _) => hi,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Install + systems
+// ---------------------------------------------------------------------------
+
+pub fn install(app: &mut App) {
+    let aa_test = std::env::var("AA_TEST").map(|v| v == "1").unwrap_or(false);
+
+    // Build the grid synchronously so `WorldGrid` exists before Startup.
+    let grid = Arc::new(build_map_inner(aa_test));
+    app.insert_resource(WorldGrid(grid.clone()));
+    app.insert_resource(QualitySettings::default());
+    app.insert_resource(RenderStats::default());
+    app.insert_resource(WarmupState::default());
+    app.insert_resource(AaTestEnabled(aa_test));
+    // AntiAliasPlugin (SMAA/TAA/FXAA/CAS) already comes from DefaultPlugins
+    // via bevy's "3d" feature (verified in bevy_internal default_plugins.rs);
+    // WireframePlugin is NOT in DefaultPlugins, so add it for F5.
+    app.add_plugins(WireframePlugin::default());
+
+    app.add_systems(
+        Startup,
+        (
+            create_chunk_material,
+            spawn_voxel_world,
+            spawn_warmup_cube,
+            spawn_aa_test_geometry,
+        )
+            .chain(),
+    );
+    app.add_systems(
+        Update,
+        (
+            handle_keys,
+            probe_adapter,
+            // Apply preset side effects after the probe/keys so the
+            // adapter-resolved preset is the first one ever applied.
+            apply_preset_side_effects
+                .after(probe_adapter)
+                .after(handle_keys),
+            apply_quality_to_cameras.after(probe_adapter),
+            warmup_tick,
+        ),
+    );
+
+    info!(
+        "render: WorldGrid ready {}x{}x{} voxels ({} m), AA_TEST={}, keys F2 preset / F3 AA / F4 CAS / F5 wireframe / F6 fog",
+        grid.dims.x,
+        grid.dims.y,
+        grid.dims.z,
+        grid.dims.x as f32 * VOXEL_SIZE,
+        aa_test
+    );
+    if aa_test {
+        info!(
+            "AA_TEST=1: thin poles/fences at 5m/15m/28m(scaled 80m) south of arena centre, stair diagonal, \
+             white/black rooftop, cube burst + pink respawn-cut marker at arena centre. \
+             Cycle F3 (AA), F2 (preset), F4 (CAS); teleport the camera to the marker to check TAA history reset."
+        );
+    }
+}
+
+fn create_chunk_material(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let handle = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        perceptual_roughness: 1.0,
+        metallic: 0.0,
+        ..default()
+    });
+    commands.insert_resource(ChunkMaterial(handle));
+}
+
+fn spawn_voxel_world(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    grid: Res<WorldGrid>,
+    settings: Res<QualitySettings>,
+    mat: Res<ChunkMaterial>,
+    mut stats: ResMut<RenderStats>,
+) {
+    let view_distance = settings.view_distance();
+    let dims = grid.get().dims;
+    let n_chunks = (
+        (dims.x + CHUNK_SIZE - 1) / CHUNK_SIZE,
+        (dims.y + CHUNK_SIZE - 1) / CHUNK_SIZE,
+        (dims.z + CHUNK_SIZE - 1) / CHUNK_SIZE,
+    );
+    for cz in 0..n_chunks.2 {
+        for cy in 0..n_chunks.1 {
+            for cx in 0..n_chunks.0 {
+                let min = IVec3::new(cx * CHUNK_SIZE, cy * CHUNK_SIZE, cz * CHUNK_SIZE);
+                let max = min + IVec3::splat(CHUNK_SIZE);
+                let center = ((min + max) / 2).as_vec3() * VOXEL_SIZE;
+                let dist = (center - ARENA_CENTER).length();
+                if dist > view_distance {
+                    stats.chunks_skipped_view_distance += 1;
+                    continue;
+                }
+                let data = mesh_chunk(grid.get(), min, max);
+                if data.is_empty() {
+                    stats.chunks_empty += 1;
+                    continue;
+                }
+                stats.total_vertices += data.positions.len() as u32;
+                stats.total_indices += data.indices.len() as u32;
+                stats.chunks_spawned += 1;
+                let world_min = min.as_vec3() * VOXEL_SIZE;
+                commands.spawn((
+                    Mesh3d(meshes.add(data.to_mesh())),
+                    MeshMaterial3d(mat.0.clone()),
+                    Transform::from_translation(world_min),
+                    Name::new(format!("chunk_{cx}_{cy}_{cz}")),
+                ));
+            }
+        }
+    }
+    info!(
+        "voxel chunks: spawned={} skipped_view_distance={} empty={} vertices={} indices={} tris={} draw_calls~={} view_distance={:.0}m",
+        stats.chunks_spawned,
+        stats.chunks_skipped_view_distance,
+        stats.chunks_empty,
+        stats.total_vertices,
+        stats.total_indices,
+        stats.total_tris(),
+        stats.draw_calls(),
+        view_distance
+    );
+}
+
+fn spawn_warmup_cube(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mat: Res<ChunkMaterial>,
+    mut warmup: ResMut<WarmupState>,
+) {
+    let e = commands
+        .spawn((
+            Mesh3d(meshes.add(Cuboid::new(1.0, 1.0, 1.0))),
+            MeshMaterial3d(mat.0.clone()),
+            Transform::from_xyz(ARENA_CENTER.x, 2.0, ARENA_CENTER.z),
+            Name::new("WarmupCube"),
+        ))
+        .id();
+    warmup.entity = Some(e);
+    warmup.frames_alive = 0;
+}
+
+fn warmup_tick(mut commands: Commands, mut warmup: ResMut<WarmupState>) {
+    if warmup.done {
+        return;
+    }
+    if let Some(e) = warmup.entity {
+        warmup.frames_alive += 1;
+        if warmup.frames_alive >= 2 {
+            commands.entity(e).despawn();
+            warmup.entity = None;
+            warmup.done = true;
+            info!(
+                "render warm-up: cube despawned after {} frames (pipeline warm)",
+                warmup.frames_alive
+            );
+        }
+    }
+}
+
+fn spawn_aa_test_geometry(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    aa_test: Res<AaTestEnabled>,
+) {
+    if !aa_test.0 {
+        return;
+    }
+    let white = materials.add(Color::srgb(0.95, 0.95, 0.95));
+    let black = materials.add(Color::srgb(0.05, 0.05, 0.05));
+    let pink = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.2, 0.8),
+        emissive: LinearRgba::new(1.5, 0.2, 1.2, 1.0),
+        ..default()
+    });
+    // Deterministic mini-cube "particle burst" ring around arena centre.
+    let mut rng = Lcg(0xaa17_0001);
+    for i in 0..28 {
+        let ang = (rng.below(628) as f32) / 100.0;
+        let rad = 3.0 + (rng.below(700) as f32) / 100.0;
+        let y = 1.2 + (rng.below(300) as f32) / 100.0;
+        let s = 0.18 + (rng.below(20) as f32) / 100.0;
+        commands.spawn((
+            Mesh3d(meshes.add(Cuboid::new(s, s, s))),
+            MeshMaterial3d(if i % 2 == 0 {
+                white.clone()
+            } else {
+                black.clone()
+            }),
+            Transform::from_xyz(
+                ARENA_CENTER.x + ang.cos() * rad,
+                y,
+                ARENA_CENTER.z + ang.sin() * rad,
+            ),
+            Name::new(format!("AA_TEST_burst_cube_{i}")),
+        ));
+    }
+    // Respawn/teleport cut marker: a tall emissive pillar at arena centre.
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::new(0.8, 4.0, 0.8))),
+        MeshMaterial3d(pink),
+        Transform::from_xyz(ARENA_CENTER.x + 6.0, 3.0, ARENA_CENTER.z),
+        Name::new("AA_TEST_RESPAWN_MARKER"),
+    ));
+    info!(
+        "AA_TEST geometry spawned (burst cubes + respawn marker; voxel poles/fences/stairs/rooftop are in the grid)"
+    );
+}
+
+/// Adapter probe. `RenderAdapterInfo` IS inserted into the main world by
+/// bevy_render's `RenderResources::unpack_into` (verified in
+/// registry bevy_render-0.20.1/src/settings.rs), so `Option<Res<...>>`
+/// here resolves once the renderer exists; we retry for a few frames and
+/// fall back to Medium. `wgpu::DeviceType` is not re-exported by
+/// bevy_render 0.20.1, so match its Debug name instead of adding a dep.
+fn probe_adapter(mut settings: ResMut<QualitySettings>, adapter: Option<Res<RenderAdapterInfo>>) {
+    if settings.adapter_resolved {
+        return;
+    }
+    if let Some(info) = adapter {
+        let kind = format!("{:?}", info.device_type);
+        let preset = match kind.as_str() {
+            "DiscreteGpu" => QualityPreset::High,
+            "IntegratedGpu" | "Cpu" | "VirtualGpu" => QualityPreset::Low,
+            _ => QualityPreset::Medium,
+        };
+        settings.preset = preset;
+        settings.aa_mode = default_aa_for_preset(preset);
+        settings.render_scale = shared::quality_preset(preset).render_scale;
+        settings.adapter_resolved = true;
+        info!(
+            "adapter: name={:?} device_type={} backend={:?} -> preset {} (aa={}, render_scale={})",
+            info.name,
+            kind,
+            info.backend,
+            preset_name(preset),
+            settings.aa_mode.name(),
+            settings.render_scale
+        );
+    } else {
+        settings.adapter_probe_frames += 1;
+        if settings.adapter_probe_frames > 180 {
+            settings.adapter_resolved = true;
+            warn!(
+                "adapter: RenderAdapterInfo not seen after 180 frames, falling back to Medium preset"
+            );
+        }
+    }
+}
+
+fn handle_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut settings: ResMut<QualitySettings>,
+    mut wireframe_cfg: Option<ResMut<WireframeConfig>>,
+) {
+    if keys.just_pressed(KeyCode::F2) {
+        settings.preset = next_preset(settings.preset);
+        settings.aa_mode = default_aa_for_preset(settings.preset);
+        settings.render_scale = settings.table().render_scale;
+        info!(
+            "quality preset -> {} (aa={}, render_scale={}, view_distance={:.0}m, shadow_map={})",
+            preset_name(settings.preset),
+            settings.aa_mode.name(),
+            settings.render_scale,
+            settings.view_distance(),
+            settings.table().shadow_map_size
+        );
+    }
+    if keys.just_pressed(KeyCode::F3) {
+        settings.aa_mode = settings.aa_mode.next();
+        info!("AA mode -> {}", settings.aa_mode.name());
+    }
+    if keys.just_pressed(KeyCode::F4) {
+        settings.cas_enabled = !settings.cas_enabled;
+        info!(
+            "CAS sharpening -> {}",
+            if settings.cas_enabled { "on" } else { "off" }
+        );
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        settings.wireframe = !settings.wireframe;
+        if let Some(cfg) = wireframe_cfg.as_deref_mut() {
+            cfg.global = settings.wireframe;
+        }
+        info!(
+            "wireframe -> {}",
+            if settings.wireframe { "on" } else { "off" }
+        );
+    }
+    if keys.just_pressed(KeyCode::F6) {
+        settings.fog_density_idx = (settings.fog_density_idx + 1) % FOG_DENSITIES.len();
+        info!("fog density -> {:.3}", settings.fog_density());
+    }
+}
+
+/// Side effects that only run when the preset / render scale changes:
+/// directional shadow map size (dynamic `DirectionalLightShadowMap`
+/// resource), cascade distances, window render-scale fallback, and
+/// (indirectly) camera far plane via `apply_quality_to_cameras`.
+///
+/// Render-scale limitation: Bevy 0.20 has no simple "render at scale X,
+/// upscale" knob on a window camera (a separate RenderTarget + upscale
+/// pass would be needed; TAA does its own internal history). Fallback
+/// used here: shrink the window's *physical* resolution via
+/// `WindowResolution::set_scale_factor_override(base * render_scale)`
+/// + `set(logical)` so physical = logical * override. The window gets
+/// physically smaller on screen — documented limitation.
+fn apply_preset_side_effects(
+    mut settings: ResMut<QualitySettings>,
+    mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
+    mut lights: Query<Entity, With<DirectionalLight>>,
+    mut commands: Commands,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let preset_changed = settings.applied_preset != Some(settings.preset);
+    let scale_changed =
+        (settings.applied_render_scale - settings.render_scale).abs() > f32::EPSILON;
+    if !preset_changed && !scale_changed {
+        return;
+    }
+    let table = settings.table();
+
+    if preset_changed {
+        if let Some(sm) = shadow_map.as_deref_mut() {
+            sm.size = table.shadow_map_size as usize;
+        }
+        let cascades = match settings.preset {
+            QualityPreset::Low => 1,
+            QualityPreset::Medium => 2,
+            QualityPreset::High => 3,
+        };
+        let cfg = CascadeShadowConfigBuilder {
+            num_cascades: cascades,
+            minimum_distance: 0.0,
+            maximum_distance: table.shadow_distance_m,
+            first_cascade_far_bound: (table.shadow_distance_m * 0.35).max(1.0),
+            overlap_proportion: 0.1,
+            ..default()
+        }
+        .build();
+        for e in lights.iter_mut() {
+            commands.entity(e).insert(cfg.clone());
+        }
+        info!(
+            "preset applied: shadow_map_size={} cascades={} shadow_distance={:.0}m view_distance={:.0}m",
+            table.shadow_map_size, cascades, table.shadow_distance_m, table.view_distance_m
+        );
+    }
+
+    if scale_changed {
+        for mut window in windows.iter_mut() {
+            if settings.base_logical_size.is_none() {
+                settings.base_logical_size = Some(window.resolution.size());
+            }
+            let logical = settings
+                .base_logical_size
+                .unwrap_or_else(|| window.resolution.size());
+            let base_sf = window.resolution.base_scale_factor();
+            if settings.render_scale >= 0.999 {
+                window.resolution.set_scale_factor_override(None);
+            } else {
+                let sf = (base_sf * settings.render_scale).max(0.05);
+                window.resolution.set_scale_factor_override(Some(sf));
+            }
+            // With an override in effect, set() recomputes physical size.
+            let (w, h) = (logical.x, logical.y);
+            window.resolution.set(w, h);
+        }
+        info!(
+            "render scale -> {:.2} (window physical-size fallback; see render-scale limitation in module docs)",
+            settings.render_scale
+        );
+    }
+
+    settings.applied_preset = Some(settings.preset);
+    settings.applied_render_scale = settings.render_scale;
+}
+
+/// Enforce preset/AA state on every Camera3d each frame (cheap; usually
+/// one camera). Inserts/removes AA components only on mismatch — notably
+/// it never re-inserts TAA while active, and Bevy resets TAA history
+/// internally via `TemporalAntiAliasing::reset` when a fresh TAA
+/// component is inserted (mode change / camera cut by gameplay code).
+/// MSAA is forced Off (plan: no MSAA; TAA requires it).
+#[allow(clippy::too_many_arguments)]
+fn apply_quality_to_cameras(
+    mut commands: Commands,
+    settings: Res<QualitySettings>,
+    mut cameras: Query<
+        (
+            Entity,
+            Option<&mut Msaa>,
+            Option<&mut Projection>,
+            Option<&mut DistanceFog>,
+            Option<&Fxaa>,
+            Option<&Smaa>,
+            Option<&TemporalAntiAliasing>,
+            Option<&mut ContrastAdaptiveSharpening>,
+        ),
+        With<Camera3d>,
+    >,
+) {
+    let table = settings.table();
+    let fog = FogFalloff::Exponential {
+        density: settings.fog_density(),
+    };
+    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, cas) in cameras.iter_mut() {
+        if let Some(mut m) = msaa {
+            if *m != Msaa::Off {
+                *m = Msaa::Off;
+            }
+        }
+        if let Some(mut proj) = projection {
+            if let Projection::Perspective(p) = &mut *proj {
+                p.far = table.view_distance_m;
+            }
+        }
+        match fog_q {
+            Some(mut f) => {
+                f.falloff = fog.clone();
+            }
+            None => {
+                commands.entity(entity).insert(DistanceFog {
+                    color: Color::srgb(0.72, 0.80, 0.90),
+                    falloff: fog.clone(),
+                    ..default()
+                });
+            }
+        }
+
+        let aa_ok = match settings.aa_mode {
+            AaMode::Off => fxaa.is_none() && smaa.is_none() && taa.is_none(),
+            AaMode::Smaa => smaa.is_some() && fxaa.is_none() && taa.is_none(),
+            AaMode::Taa => taa.is_some() && fxaa.is_none() && smaa.is_none(),
+            AaMode::Fxaa => fxaa.is_some() && smaa.is_none() && taa.is_none(),
+        };
+        if !aa_ok {
+            let mut ent = commands.entity(entity);
+            ent.remove::<(
+                Fxaa,
+                Smaa,
+                TemporalAntiAliasing,
+                TemporalJitter,
+                MipBias,
+                DepthPrepass,
+                MotionVectorPrepass,
+            )>()
+            .insert(Msaa::Off);
+            match settings.aa_mode {
+                AaMode::Off => {}
+                AaMode::Smaa => {
+                    ent.insert(Smaa::default());
+                }
+                AaMode::Taa => {
+                    // reset:true by default -> history cleared on (re)insert.
+                    ent.insert(TemporalAntiAliasing::default());
+                }
+                AaMode::Fxaa => {
+                    ent.insert(Fxaa::default());
+                }
+            }
+            info!("camera {}: AA mode -> {}", entity, settings.aa_mode.name());
+        }
+
+        match cas {
+            Some(mut c) => {
+                if c.enabled != settings.cas_enabled {
+                    c.enabled = settings.cas_enabled;
+                }
+            }
+            None => {
+                commands.entity(entity).insert(ContrastAdaptiveSharpening {
+                    enabled: settings.cas_enabled,
+                    sharpening_strength: 0.6,
+                    denoise: false,
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests (pure: map builder + mesher + preset logic, no Bevy app needed)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_shape() {
+        assert_eq!(PALETTE_NAMES.len(), 32);
+        assert_eq!(PALETTE_NAMES[0], "empty");
+        assert_eq!(PALETTE_RGB[0], [0, 0, 0]);
+    }
+
+    #[test]
+    fn map_is_deterministic_and_sized() {
+        let a = build_render_map();
+        let b = build_render_map();
+        assert_eq!(a.dims, MAP_DIMS);
+        assert_eq!(a.dims, IVec3::new(256, 40, 256));
+        assert_eq!(a.voxels, b.voxels);
+        assert!(a.voxels.iter().any(|&v| v != 0));
+        // Arena centre pillar exists above the disc.
+        assert_ne!(a.get(IVec3::new(128, GROUND_TOP + 5, 128)), 0);
+    }
+
+    #[test]
+    fn single_voxel_cube_has_12_tris() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        g.set(IVec3::new(1, 1, 1), PAL_WOOD_PLANK);
+        let data = mesh_chunk(&g, IVec3::ZERO, IVec3::new(4, 4, 4));
+        assert_eq!(data.positions.len(), 24);
+        assert_eq!(data.indices.len(), 36);
+        assert_eq!(data.tris(), 12);
+    }
+
+    #[test]
+    fn greedy_merges_solid_block_to_6_quads() {
+        let mut g = VoxelGrid::empty(IVec3::new(8, 8, 8));
+        // 8x2x8 solid slab: greedy should emit exactly 6 quads = 12 tris.
+        g.fill_box(IVec3::new(0, 3, 0), IVec3::new(7, 4, 7), PAL_STONE);
+        let data = mesh_chunk(&g, IVec3::ZERO, IVec3::new(8, 8, 8));
+        assert_eq!(
+            data.tris(),
+            12,
+            "expected fully merged block, got {} tris",
+            data.tris()
+        );
+        assert_eq!(data.positions.len(), 24);
+    }
+
+    #[test]
+    fn greedy_respects_palette_boundaries() {
+        // Two adjacent voxels of different palettes along x: top faces must
+        // stay separate (2 top quads instead of 1 merged).
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        g.set(IVec3::new(1, 1, 1), PAL_STONE);
+        g.set(IVec3::new(2, 1, 1), PAL_WOOD_PLANK);
+        let data = mesh_chunk(&g, IVec3::ZERO, IVec3::new(4, 4, 4));
+        // Shared side face culled; total quads = 12 - 2 (shared pair counted
+        // once each way) ... compute: each voxel 6 faces, shared face of each
+        // removed => 10 quads = 20 tris, no merging across palettes.
+        assert_eq!(data.tris(), 20);
+    }
+
+    #[test]
+    fn ao_darkens_occluded_corner() {
+        let mut g = VoxelGrid::empty(IVec3::new(6, 6, 6));
+        let face = FACES[2]; // +y
+        let v = IVec3::new(2, 2, 2);
+        g.set(v, PAL_STONE);
+        // Open corner -> level 3.
+        assert_eq!(ao_level(&g, v, face, 2, 0, -1, -1), 3);
+        // One side + corner occluder -> 3-(1+0+1)=1.
+        g.set(IVec3::new(1, 3, 2), PAL_STONE); // side1 (-u)
+        g.set(IVec3::new(1, 3, 1), PAL_STONE); // corner (-u,-v)
+        assert_eq!(ao_level(&g, v, face, 2, 0, -1, -1), 1);
+        // Both sides -> 0.
+        g.set(IVec3::new(2, 3, 1), PAL_STONE); // side2 (-v)
+        assert_eq!(ao_level(&g, v, face, 2, 0, -1, -1), 0);
+    }
+
+    #[test]
+    fn preset_and_aa_cycles() {
+        assert_eq!(next_preset(QualityPreset::Low), QualityPreset::Medium);
+        assert_eq!(next_preset(QualityPreset::High), QualityPreset::Low);
+        assert_eq!(default_aa_for_preset(QualityPreset::Low), AaMode::Smaa);
+        assert_eq!(default_aa_for_preset(QualityPreset::Medium), AaMode::Taa);
+        assert_eq!(default_aa_for_preset(QualityPreset::High), AaMode::Taa);
+        assert_eq!(AaMode::Off.next(), AaMode::Smaa);
+        assert_eq!(AaMode::Fxaa.next(), AaMode::Off);
+        // quality_preset table sanity (shared contract).
+        assert!(shared::quality_preset(QualityPreset::Low).view_distance_m >= 150.0);
+        assert_eq!(FOG_DENSITIES.len(), 3);
+    }
+
+    #[test]
+    fn real_map_chunk_meshes_nonempty() {
+        let g = build_render_map();
+        let data = mesh_chunk(&g, IVec3::ZERO, IVec3::splat(CHUNK_SIZE));
+        assert!(!data.is_empty());
+        assert_eq!(data.indices.len() % 6, 0, "quads emit 6 indices each");
+        assert!(data.positions.len() * 4 >= data.indices.len());
+    }
+}
