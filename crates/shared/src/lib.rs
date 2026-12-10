@@ -1,0 +1,29 @@
+//! Shared deterministic simulation core.
+//!
+//! Everything here is pure: no rendering, no sockets, no wall-clock, no RNG
+//! unless passed in as data. Client prediction and the authoritative server
+//! call the exact same [`movement::step`].
+
+pub mod combat;
+pub mod config;
+pub mod data;
+pub mod movement;
+pub mod netcode;
+pub mod protocol;
+pub mod voxel;
+pub mod world;
+pub mod zone;
+
+pub use config::{Config, QualityPreset, quality_preset};
+pub use data::{Rarity, SkinDef, WeaponDef};
+pub use movement::{
+    GrapplePhase, GrappleState, GrappleVerdict, MoveState, PlayerInput, PlayerState, step,
+    validate_grapple,
+};
+pub use protocol::{
+    ClientMsg, MAX_PACKET_BYTES, PROTOCOL_VERSION, ServerMsg, decode_client, decode_server,
+    encode_client, encode_server,
+};
+pub use voxel::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
+pub use world::{RayHit, WorldQuery};
+pub use zone::ZoneState;

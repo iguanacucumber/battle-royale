@@ -1,0 +1,13 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Fake-lag harness, bot/replay helpers, .vox import, asset fetch utilities."
+
+[dependencies]
+shared.workspace = true
+glam.workspace = true
+serde.workspace = true

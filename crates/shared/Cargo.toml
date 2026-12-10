@@ -1,0 +1,14 @@
+[package]
+name = "shared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Deterministic simulation core: movement, grapple, voxel collision, protocol, data. No rendering, no networking sockets."
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+postcard.workspace = true
+ron.workspace = true

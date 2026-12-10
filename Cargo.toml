@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/shared", "crates/server", "crates/client", "crates/tools"]
+default-members = ["crates/shared", "crates/server", "crates/client", "crates/tools"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.97.1"
+version = "0.1.0"
+
+[workspace.dependencies]
+bevy_render = { version = "0.20.1", default-features = false, features = ["gles"] }
+glam = { version = "0.33", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+postcard = { version = "1", features = ["alloc"] }
+shared = { path = "crates/shared" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

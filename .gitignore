@@ -1,0 +1,6 @@
+/target
+*.db
+*.sqlite
+.env
+.DS_Store
+assets/raw/

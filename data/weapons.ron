@@ -1,0 +1,6 @@
+[
+  (id: "rifle", name: "Rifle", damage: 25.0, headshot_mult: 2.0, fire_interval_s: 0.12, mag_size: 30, reload_s: 1.6, range_m: 200.0, pellets: 1, automatic: true),
+  (id: "shotgun", name: "Scattergun", damage: 9.0, headshot_mult: 1.5, fire_interval_s: 0.9, mag_size: 6, reload_s: 2.2, range_m: 60.0, pellets: 8, automatic: false),
+  (id: "sniper", name: "Longshot", damage: 95.0, headshot_mult: 2.0, fire_interval_s: 1.4, mag_size: 5, reload_s: 2.8, range_m: 400.0, pellets: 1, automatic: false),
+  (id: "smg", name: "Ripper SMG", damage: 14.0, headshot_mult: 1.8, fire_interval_s: 0.07, mag_size: 40, reload_s: 1.8, range_m: 120.0, pellets: 1, automatic: true),
+]

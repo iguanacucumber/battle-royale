@@ -1,0 +1,25 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Bevy client: rendering, input, prediction, UI, audio. FPS voxel battle royale."
+
+[features]
+default = []
+# Tracy profiling via Bevy's tracing integration (plan MEASUREMENT).
+tracy = ["bevy/trace_tracy", "bevy/trace_tracy_memory"]
+# Debug views / warm-up etc. are always compiled; this toggles nothing heavy.
+dev = []
+
+[dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["3d", "ui", "multi_threaded"] }
+# GL fallback backend (plan: Vulkan first, GL fallback for old GPUs).
+bevy_render.workspace = true
+# Audio backend: verified bevy_seedling 0.9.0 supports Bevy 0.20 (docs.rs/crates.io,
+# Nov 2026 release). bevy's own `audio` feature stays OFF (see features above).
+bevy_seedling = { version = "0.9.0", features = ["hrtf", "effects"] }
+shared.workspace = true
+glam.workspace = true

@@ -1,0 +1,8 @@
+[
+  (id: "ninja_base", name: "Shadow Ninja", archetype: "ninja", rarity: Common, price_tokens: 0, mesh_ref: "PLACEHOLDER_ninja", palette_index: 0, atlas_index: 0, licensed: false, license_ref: ""),
+  (id: "ninja_crimson", name: "Crimson Ninja", archetype: "ninja", rarity: Rare, price_tokens: 300, mesh_ref: "PLACEHOLDER_ninja", palette_index: 1, atlas_index: 0, licensed: false, license_ref: ""),
+  (id: "mecha_base", name: "Mecha Pilot", archetype: "mecha_pilot", rarity: Epic, price_tokens: 800, mesh_ref: "PLACEHOLDER_mecha_pilot", palette_index: 2, atlas_index: 0, licensed: false, license_ref: ""),
+  (id: "magical_girl_base", name: "Star Magical Girl", archetype: "magical_girl", rarity: Epic, price_tokens: 800, mesh_ref: "PLACEHOLDER_magical_girl", palette_index: 3, atlas_index: 0, licensed: false, license_ref: ""),
+  (id: "marine_base", name: "Deep-Space Marine", archetype: "space_marine", rarity: Rare, price_tokens: 400, mesh_ref: "PLACEHOLDER_space_marine", palette_index: 4, atlas_index: 0, licensed: false, license_ref: ""),
+  (id: "samurai_base", name: "Cyber Samurai", archetype: "cyber_samurai", rarity: Legendary, price_tokens: 1500, mesh_ref: "PLACEHOLDER_cyber_samurai", palette_index: 5, atlas_index: 0, licensed: false, license_ref: ""),
+]
