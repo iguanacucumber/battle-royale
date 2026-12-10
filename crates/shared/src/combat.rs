@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn falloff_linear_to_half_at_range() {
         let w = rifle(); // range 200
-                         // 140 m = 70%: t = (0.7-0.4)/0.6 = 0.5 -> mult 0.75 -> 18.75.
+        // 140 m = 70%: t = (0.7-0.4)/0.6 = 0.5 -> mult 0.75 -> 18.75.
         assert!(approx(damage_at(&w, 140.0, false), 18.75), "mid-falloff");
         // At exactly range: 50%.
         assert!(approx(damage_at(&w, 200.0, false), 12.5), "at range");

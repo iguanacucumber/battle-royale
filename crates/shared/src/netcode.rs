@@ -651,11 +651,11 @@ impl LagCompHistory {
         {
             return;
         }
-        if let Some(s) = self
-            .samples
-            .iter_mut()
-            .find(|s| (s.0 - t).abs() <= f32::EPSILON)
-        {
+        // Exact-time dedup only: epsilon-matching would merge a manual
+        // t=0.75 sample into the tick sample at 0.75000006, shifting its
+        // effective time past a rewind target of exactly 0.75 (observed
+        // integration failure in server lag-comp test).
+        if let Some(s) = self.samples.iter_mut().find(|s| s.0 == t) {
             s.1 = boxes;
             return;
         }

@@ -157,6 +157,11 @@ impl SimpleRng {
 /// Cost: allocation zeroes 2.6 M voxels; fills touch a few hundred
 /// thousand cells. Measured well under the 50 ms budget in debug builds
 /// (see PR notes); memory is ~5 MB (palette bytes + no-grapple bools).
+/// Seed of the one shared test map every binary builds (server sim,
+/// client render meshing and client prediction must all collide against
+/// the identical grid or reconciliation fights the server).
+pub const TEST_MAP_SEED: u32 = 1337;
+
 pub fn build_test_map(seed: u32) -> VoxelGrid {
     let dims = IVec3::new(256, 40, 256);
     let mut g = VoxelGrid::empty(dims);

@@ -799,7 +799,8 @@ fn add_aa_test_voxels(g: &mut VoxelGrid) {
 /// map: gameplay/world integration should replace this body's producer.
 #[allow(dead_code)] // documented swap-point API; used by tests + future shared-map loader
 pub fn build_render_map() -> VoxelGrid {
-    build_map_inner(false)
+    // Unified at integration with server + prediction grids.
+    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
 }
 
 // ---------------------------------------------------------------------------
@@ -1116,7 +1117,12 @@ pub fn install(app: &mut App) {
     let aa_test = std::env::var("AA_TEST").map(|v| v == "1").unwrap_or(false);
 
     // Build the grid synchronously so `WorldGrid` exists before Startup.
-    let grid = Arc::new(build_map_inner(aa_test));
+    let grid = Arc::new(if aa_test {
+        // Dedicated AA test scene keeps its bespoke geometry.
+        build_map_inner(true)
+    } else {
+        build_render_map()
+    });
     app.insert_resource(WorldGrid(grid.clone()));
     app.insert_resource(QualitySettings::default());
     app.insert_resource(RenderStats::default());
@@ -1617,8 +1623,9 @@ mod tests {
         assert_eq!(a.dims, IVec3::new(256, 40, 256));
         assert_eq!(a.voxels, b.voxels);
         assert!(a.voxels.iter().any(|&v| v != 0));
-        // Arena centre pillar exists above the disc.
-        assert_ne!(a.get(IVec3::new(128, GROUND_TOP + 5, 128)), 0);
+        // Tower A column exists (shared map feature at voxels 32..40^3).
+        assert_ne!(a.get(IVec3::new(36, 10, 36)), 0);
+        assert_eq!(a.get(IVec3::new(128, 20, 128)), 0); // open sky over plateau
     }
 
     #[test]

@@ -32,82 +32,32 @@ use tools::LagQueue;
 
 /// World is 1280x32x1280 voxels at 0.25 m = 320 m x 8 m x 320 m, centred
 /// at (160, 160) in xz. Floor top surface is y = 1.0 m.
-pub const WORLD_CENTER: Vec3 = Vec3::new(160.0, 1.0, 160.0);
+pub const WORLD_CENTER: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared test-map centre
 /// Landmark grapple tower near the spawn ring's south-west (for tests/bots).
 #[allow(dead_code)] // used by tests in this binary crate
-pub const GRAPPLE_TOWER_A: Vec3 = Vec3::new(51.0, 4.5, 51.0);
+pub const GRAPPLE_TOWER_A: Vec3 = Vec3::new(9.0, 7.25, 9.0); // shared-map tower A platform centre
 /// Landmark grapple tower near map centre (bots aim here).
-pub const GRAPPLE_TOWER_B: Vec3 = Vec3::new(173.0, 4.5, 173.0);
+pub const GRAPPLE_TOWER_B: Vec3 = Vec3::new(53.0, 6.25, 52.0); // shared-map tower B platform centre
 
 pub fn build_server_world() -> VoxelGrid {
-    let mut g = VoxelGrid::empty(IVec3::new(1280, 32, 1280));
-    // Flat floor: voxels y 0..=3 -> top at y=1.0 m.
-    g.fill_box(IVec3::new(0, 0, 0), IVec3::new(1279, 3, 1279), 1);
-    // Perimeter walls (keep players/bots on the map; voxel x/z out of
-    // bounds is empty in the shared grid).
-    let wall = |g: &mut VoxelGrid, min: IVec3, max: IVec3| g.fill_box(min, max, 3);
-    wall(&mut g, IVec3::new(0, 4, 0), IVec3::new(1279, 11, 3));
-    wall(&mut g, IVec3::new(0, 4, 1276), IVec3::new(1279, 11, 1279));
-    wall(&mut g, IVec3::new(0, 4, 0), IVec3::new(3, 11, 1279));
-    wall(&mut g, IVec3::new(1276, 4, 0), IVec3::new(1279, 11, 1279));
-
-    let v = IVec3::new;
-    // Cover boxes (2 m crates) in a deterministic pattern.
-    for &(x, z) in &[
-        (120, 300),
-        (200, 380),
-        (320, 240),
-        (420, 420),
-        (560, 320),
-        (700, 500),
-        (860, 380),
-        (980, 620),
-        (1080, 440),
-        (240, 760),
-        (480, 860),
-        (760, 900),
-        (1020, 980),
-        (340, 1080),
-        (640, 1180),
-        (940, 1120),
-    ] {
-        g.fill_box(v(x, 4, z), v(x + 7, 11, z + 7), 2);
-    }
-    // Long low walls.
-    g.fill_box(v(200, 4, 560), v(320, 9, 567), 3);
-    g.fill_box(v(700, 4, 200), v(707, 9, 340), 3);
-    g.fill_box(v(900, 4, 800), v(1040, 9, 807), 3);
-    // A NoGrapple slab (palette 5): solid, but grapple anchors rejected.
-    g.fill_box(v(560, 4, 640), v(620, 7, 650), 5);
-    for z in 640..=650 {
-        for y in 4..=7 {
-            for x in 560..=620 {
-                g.set_no_grapple(v(x, y, z), true);
-            }
-        }
-    }
-    // Towers: pillars with a cap platform.
-    let tower = |g: &mut VoxelGrid, cx: i32, cz: i32, top: i32| {
-        g.fill_box(v(cx, 4, cz), v(cx + 15, top, cz + 15), 4);
-        g.fill_box(v(cx - 4, top + 1, cz - 4), v(cx + 19, top + 1, cz + 19), 4);
-    };
-    tower(&mut g, 200, 196, 27); // grapple tower A (world x~50, z~49..53)
-    tower(&mut g, 688, 688, 27); // grapple tower B near centre (x~172)
-    tower(&mut g, 1000, 240, 23);
-    tower(&mut g, 240, 1000, 23);
-    // Stairs up to a platform near centre-west: 8 ascending steps.
-    for i in 0..8i32 {
-        let x = 400 + i * 8;
-        g.fill_box(v(x, 4, 600), v(x + 7, 4 + i * 2, 631), 2);
-    }
-    g
+    // One shared map for server sim, client meshing and client prediction
+    // (integration unification; previously each binary built its own grid).
+    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
 }
 
 /// Deterministic spawn spread: golden-angle spiral around map centre,
 /// radius 25..125 m, facing the centre. `index` is the 0-based join order.
 pub fn spawn_position_for(index: usize) -> (Vec3, f32) {
-    let angle = index as f32 * 2.399_963; // golden angle
-    let radius = 25.0 + ((index * 37) % 100) as f32;
+    // Golden-angle spiral on/around the shared map spawn plateau
+    // (centre 32,32 m, lat 1.0 m everywhere on the test map floor).
+    // Index 0 == (32,1,32) yaw 0, matching the client's LOCAL_SPAWN so a
+    // lone client's first Ack reconciles with ~zero error.
+    let angle = index as f32 * 2.399_963;
+    let radius = if index == 0 {
+        0.0
+    } else {
+        (1.5 + index as f32 * 0.9).min(8.0)
+    };
     let pos = Vec3::new(
         WORLD_CENTER.x + angle.cos() * radius,
         1.0,
@@ -446,7 +396,11 @@ impl ServerSim {
         Self::with_data(load_config(), load_weapons(), load_skins())
     }
 
-    pub fn with_data(cfg: Config, weapons: Vec<WeaponDef>, skins: Vec<SkinDef>) -> Self {
+    pub fn with_data(mut cfg: Config, weapons: Vec<WeaponDef>, skins: Vec<SkinDef>) -> Self {
+        // Test-map scale: plan config assumes the final 400 m map (200 m
+        // start radius would never threaten a 64 m map). 40 m start keeps
+        // the zone meaningful here; remove when the real map lands.
+        cfg.zone_start_radius = 40.0;
         let zone = ZoneState::new(&cfg, WORLD_CENTER);
         Self {
             cfg,
@@ -1234,7 +1188,7 @@ impl BotClient {
     pub fn new(id: u16, name: String, initial: PlayerState, seed: u64) -> Self {
         let mut rng = Lcg::new(seed ^ (id as u64).wrapping_mul(0x9E37_79B9));
         let ang = rng.next_f32() * std::f32::consts::TAU;
-        let rad = 10.0 + rng.next_f32() * 40.0;
+        let rad = 4.0 + rng.next_f32() * 20.0;
         let dest = Vec3::new(
             WORLD_CENTER.x + ang.cos() * rad,
             1.0,
@@ -1739,8 +1693,8 @@ mod tests {
     fn valid_grapple_at_tower_confirms_and_attaches() {
         let (mut sim, ids) = sim_with(1);
         let id = ids[0];
-        // 10 m west of grapple tower A (west face x=50), facing +X.
-        sim.players.get_mut(&id).unwrap().state.pos = GRAPPLE_TOWER_A + Vec3::new(-11.0, -3.5, 0.0);
+        // 4 m west of shared-map grapple tower A (west face x=8), facing +X.
+        sim.players.get_mut(&id).unwrap().state.pos = GRAPPLE_TOWER_A + Vec3::new(-5.0, -6.25, 0.0);
         let mut inp = input(1);
         inp.grapple_held = true;
         inp.move_vec = glam::Vec2::ZERO;
@@ -1850,14 +1804,14 @@ mod tests {
         let (mut sim, ids) = sim_with(2);
         let (shooter, target) = (ids[0], ids[1]);
         // Settle both onto the floor for 60 ticks (server_time = 1.0 s).
-        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
-        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(33.0, 1.0, 37.0);
         for _ in 0..60 {
             let _ = sim.tick();
         }
         // Shooter back at a known eye (neutral ticks did not move anyone).
-        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
-        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(33.0, 1.0, 37.0);
         sim.players.get_mut(&target).unwrap().state.shield = 0.0;
         // At t=0.75 (250 ms ago) target was on the +X line z=50; now it
         // has strafed to z=55. Estimate 0.85 -> render 0.75 -> hit.
@@ -1865,8 +1819,8 @@ mod tests {
             &mut sim,
             shooter,
             target,
-            Vec3::new(15.0, 1.0, 50.0),
-            Vec3::new(15.0, 1.0, 55.0),
+            Vec3::new(33.0, 1.0, 32.0),
+            Vec3::new(33.0, 1.0, 37.0),
             0.75,
             1.0,
             0.85,
@@ -1888,13 +1842,13 @@ mod tests {
     fn rewind_400ms_is_clamped_and_misses() {
         let (mut sim, ids) = sim_with(2);
         let (shooter, target) = (ids[0], ids[1]);
-        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
-        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(33.0, 1.0, 37.0);
         for _ in 0..60 {
             let _ = sim.tick();
         }
-        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(10.0, 1.0, 50.0);
-        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(15.0, 1.0, 55.0);
+        sim.players.get_mut(&shooter).unwrap().state.pos = Vec3::new(28.0, 1.0, 32.0);
+        sim.players.get_mut(&target).unwrap().state.pos = Vec3::new(33.0, 1.0, 37.0);
         sim.players.get_mut(&target).unwrap().state.shield = 0.0;
         // Target was on the firing line only at t=0.60 (400 ms ago) and
         // away by t=0.75. Estimate 0.70 -> render 0.60 requested, but the
@@ -1903,8 +1857,8 @@ mod tests {
             &mut sim,
             shooter,
             target,
-            Vec3::new(15.0, 1.0, 50.0),
-            Vec3::new(15.0, 1.0, 55.0),
+            Vec3::new(33.0, 1.0, 32.0),
+            Vec3::new(33.0, 1.0, 37.0),
             0.60,
             0.75,
             0.70,
@@ -1945,7 +1899,7 @@ mod tests {
     fn zone_kills_outside_player() {
         let (mut sim, ids) = sim_with(1);
         let id = ids[0];
-        // Map corner is ~226 m from centre: outside the 200 m start zone.
+        // Map corner is ~42 m from centre: outside the 40 m test-map start zone.
         let p = sim.players.get_mut(&id).unwrap();
         p.state.pos = Vec3::new(2.0, 1.0, 2.0);
         p.state.health = 0.1;

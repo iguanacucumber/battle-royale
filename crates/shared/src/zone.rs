@@ -175,7 +175,7 @@ mod tests {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::new(10.0, 0.0, -20.0));
         let r = cfg.zone_start_radius; // 200
-                                       // Center and interior are inside.
+        // Center and interior are inside.
         assert!(!z.is_outside(Vec3::new(10.0, 0.0, -20.0)));
         assert!(!z.is_outside(Vec3::new(10.0, 0.0, -20.0 + r - 0.01)));
         // Exactly on the boundary is still inside (strict `>` check).

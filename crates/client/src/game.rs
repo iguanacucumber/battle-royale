@@ -23,10 +23,10 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
+use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
 use shared::protocol::{
-    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
-    decode_server, dequantize_cm, dequantize_vel, encode_client,
+    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
+    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -35,7 +35,7 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const LOCAL_SPAWN: Vec3 = Vec3::new(8.0, 1.0, 32.0);
+pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared-map plateau centre == server spawn #0
 const MOUSE_SENS: f32 = 0.0022;
 const TRACER_POOL: usize = 32;
 const TRACER_LIFE_S: f32 = 0.06;
@@ -50,33 +50,8 @@ const REMOTE_DESPAWN_S: f32 = 2.0;
 
 /// Flat floor + boxes/stairs/tower for collision/prediction only.
 pub fn build_game_map() -> VoxelGrid {
-    let mut g = VoxelGrid::empty(IVec3::new(160, 32, 160));
-    // Floor: y 0..3 voxels -> top surface at 1.0 m.
-    g.fill_box(IVec3::new(0, 0, 0), IVec3::new(159, 3, 159), 1);
-    // Low perimeter lip so players cannot walk off the test area.
-    g.fill_box(IVec3::new(0, 4, 0), IVec3::new(159, 7, 0), 2);
-    g.fill_box(IVec3::new(0, 4, 159), IVec3::new(159, 7, 159), 2);
-    g.fill_box(IVec3::new(0, 4, 0), IVec3::new(0, 7, 159), 2);
-    g.fill_box(IVec3::new(159, 4, 0), IVec3::new(159, 7, 159), 2);
-    // Big block west, tall block mid.
-    g.fill_box(IVec3::new(32, 4, 32), IVec3::new(47, 11, 47), 2);
-    g.fill_box(IVec3::new(64, 4, 80), IVec3::new(79, 19, 95), 3);
-    // Stairs rising east to a platform on pillars.
-    for i in 0..8i32 {
-        let x0 = 96 + i * 4;
-        g.fill_box(IVec3::new(x0, 4, 96), IVec3::new(x0 + 3, 4 + i * 2, 111), 2);
-    }
-    g.fill_box(IVec3::new(128, 20, 96), IVec3::new(143, 23, 111), 3);
-    g.fill_box(IVec3::new(128, 4, 96), IVec3::new(131, 19, 99), 2);
-    g.fill_box(IVec3::new(140, 4, 108), IVec3::new(143, 19, 111), 2);
-    // Tower south-west; its top layer is tagged NoGrapple.
-    g.fill_box(IVec3::new(32, 4, 120), IVec3::new(47, 31, 135), 3);
-    for z in 120..=135 {
-        for x in 32..=47 {
-            g.set_no_grapple(IVec3::new(x, 31, z), true);
-        }
-    }
-    g
+    // Unified at integration: identical grid to server + renderer.
+    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,12 +1335,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_map_is_160x32x160_with_floor() {
+    fn local_map_is_shared_test_map() {
         let g = build_game_map();
-        assert_eq!(g.dims, IVec3::new(160, 32, 160));
-        assert!(g.is_solid(IVec3::new(80, 0, 80)));
-        assert!(!g.is_solid(IVec3::new(80, 20, 80)));
-        assert!(g.is_solid(IVec3::new(40, 31, 127))); // tower top
+        assert_eq!(g, shared::voxel::build_test_map(shared::TEST_MAP_SEED));
+        assert!(g.is_solid(IVec3::new(128, 0, 128))); // floor
+        assert!(g.is_solid(IVec3::new(36, 10, 36))); // tower A column
+        assert!(!g.is_solid(IVec3::new(128, 20, 128))); // open sky over plateau
     }
 
     #[test]
