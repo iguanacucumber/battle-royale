@@ -1,0 +1,86 @@
+# Performance: budgets, low-end simulation, measurement
+
+Targets are **targets to measure**, not claims (see DECISIONS.md).
+Status of every budget below is UNKNOWN until measured on
+UHD 620-class hardware; do not quote a number as achieved.
+
+## Simulate the low-end machine (plan MEASUREMENT)
+
+Min spec: Intel UHD 620 / Vega 8-class iGPU (Vulkan 1.1), 2 cores /
+4 threads ~2.5 GHz, 4 GB RAM, 720p Low @ 60 FPS.
+
+```sh
+# 1. Release build (never -C target-cpu=native for shipped builds;
+#    profile.release in the workspace Cargo.toml: thin LTO, strip).
+export CARGO_TARGET_DIR=/home/user/projects/battle-royale/target
+cargo build --release -p client        # (crate name per workspace)
+
+# 2. Pin to 2 physical cores (taskset) and run at 720p Low.
+taskset -c 0,1 <path-to-client-binary> --window 1280x720 --preset low
+#    Clocks: cap CPU/GPU clocks with your platform tooling where
+#    available (cpupower / intel_gpu_top class tools); hardware
+#    behind a stronger GPU without clock caps is NOT a valid
+#    substitute measurement -- say so in the perf note.
+```
+
+- Window: 1280×720, Low preset (render scale 0.70, SMAA or FSR
+  Balanced/Performance per `docs/AA_TEST_PLAN.md` results, shadows
+  off/1 cascade 1024, view distance 150 m, no post FX, 2 dynamic
+  lights, VFX density 50%, 32 audio voices).
+- Thread pool: sized from detected cores; on 2 cores disable
+  pipelined rendering if profiling shows it hurts (plan CPU rules).
+- Warm-up: loading screen spawns every material/skin/weapon/VFX once
+  off-screen so no pipeline first appears mid-match (stutter rule).
+
+## Overlay metrics (required, plan MEASUREMENT + NETCODE debug overlay)
+
+Always-on overlay: FPS, frame time (mean + worst spike), draw calls
+(if available), entity count, adapter/backend.
+
+Debug overlay (toggle key): ping, packet loss, pending input count,
+last reconciliation error (m), corrections/s, bandwidth (KB/s up/down).
+
+Audio debug (plan AUDIO debug tools): active voices by category,
+dropped voices, audio-thread CPU %, underrun count; mute/solo per bus.
+
+Instrumentation: Tracy behind a cargo feature; RenderDoc-friendly
+debug names on passes/buffers. Frame-time graphs exist in Bevy 0.17+
+(see FRAME_GEN_FEASIBILITY sources) — wiring them is runtime work, not
+claimed here.
+
+## Budget table — status UNKNOWN until measured
+
+| Budget | Target (plan) | Status |
+|---|---|---|
+| Frame rate, Low @720p, UHD 620-class | 60 FPS | UNKNOWN — TO MEASURE |
+| Frame time | <16 ms, no spikes >33 ms in play | UNKNOWN — TO MEASURE |
+| Draw calls (Low) | <1500/frame | UNKNOWN — TO MEASURE |
+| 400×400 m map on Low | 60 FPS, no LOD cracks/light leaks | UNKNOWN — needs real target HW |
+| Bandwidth/player | <15 KB/s down, <3 KB/s up avg | UNKNOWN — TO MEASURE |
+| Audio RAM (Low) | <100 MB | UNKNOWN — TO MEASURE |
+| Audio thread CPU (20 players, target CPU) | <3% of one core, 0 underruns/10 min | UNKNOWN — TO MEASURE |
+| Audio voices | 32 Low / 64 High, per-category caps | UNKNOWN — TO MEASURE |
+| GPU ms per AA mode | table in AA_TEST_PLAN.md | TO MEASURE (empty) |
+
+## Per-milestone perf note (template — copy into every PR/milestone report)
+
+```
+Perf note (milestone __, commit __):
+- Hardware: GPU __ driver __ CPU __ RAM __ (or "not target-class: __")
+- Build: cargo build --release, target-cpu=x86-64-v2, preset __
+- Scene: __ (map/test scene, players __, bots __)
+- Before: mean frame __ ms, p95 __ ms, worst spike __ ms, FPS __
+- After:  mean frame __ ms, p95 __ ms, worst spike __ ms, FPS __
+- Draw calls: before __ after __ · Entities: __
+- Bandwidth: down __ KB/s up __ KB/s (per player, fake-lag __ ms/__% loss)
+- Audio: voices __, thread CPU __%, underruns __ (if touched)
+- Method: taskset -c 0,1, window 1280x720, run length __ s
+- Verdict vs budgets above: PASS / FAIL / NOT MEASURED (state why)
+```
+
+Rules: (1) a perf note with no target-class hardware must say
+NOT MEASURED, never estimate; (2) frame-gen FPS is never reported as
+engine FPS (generated frames are not simulation); (3) any change that
+adds a pipeline/material/skin/weapon must confirm the warm-up pass
+covers it; (4) regressions >5% mean frame time need an explicit
+owner-visible callout in the PR.

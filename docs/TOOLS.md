@@ -1,0 +1,110 @@
+# Tools usage
+
+Owned by the tools/assets/docs subagent (`crates/tools/**`, `tools/`,
+`assets/**`). **No asset in this repo was downloaded by these tools in
+CI or by an agent**: scripts only fetch URLs an owner has verified and
+written into `assets/MANIFEST.csv`. There are no hardcoded asset URLs
+and no fabricated licences anywhere in `tools/`.
+
+## Rust tools binary (`crates/tools`)
+
+```sh
+export CARGO_TARGET_DIR=/home/user/projects/battle-royale/target
+cargo test -p tools
+cargo run -q -p tools -- --help          # (also: no args)
+cargo run -q -p tools -- vox <file.vox>  # stats; graceful error + exit 1 if missing/bad
+cargo run -q -p tools -- replay --selftest
+cargo run -q -p tools -- credits [assets/MANIFEST.csv]
+cargo run -q -p tools -- bots            # points at the server-crate harness
+```
+
+- `vox <path>` — imports one MagicaVoxel `.vox` model
+  (`tools::parse_vox_file`, typed `VoxError`s, never panics) and prints
+  grid dims, voxel counts, palette usage and occupied bounds.
+  Mapping: `grid.x = vox.x`, `grid.y = vox.z` (vox z is up),
+  `grid.z = (size_y − 1) − vox.y` (flip documented in `lib.rs`); dims
+  become `(size_x, size_z, size_y)`. Palette: RGBA file entry `i`
+  (0..=254) → `palette_rgba[i+1]`; entry 255 is padding; index 0 is
+  unused (grid empty). Only the first SIZE/XYZI model is imported.
+- `replay --selftest` — runs the built-in scenario
+  (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
+  600 inputs) through `shared::step` via `tools::replay_digest` and
+  prints the FNV-1a digest over per-tick quantized states (pos/vel at
+  0.01 m, yaw/pitch/slide at 0.001, plus move/grapple state and flags).
+  Same inputs ⇒ same digest; use it as a determinism regression check.
+- `credits` — prints `assets/MANIFEST.csv` grouped by licence with
+  attribution flags (same grouping as `tools/gen_credits.py`).
+
+### Fake lag (`LagQueue`, skeleton API unchanged)
+
+```rust
+let mut q = tools::LagQueue::new(9);            // fixed 9-tick delay (compat)
+q.push(0, packet);                              // no jitter/loss
+let mut q = tools::LagQueue::with_jitter_loss(9, 3, 5.0, 42); // delay, ±jitter ticks, loss %, seed
+let dropped: bool = q.push_with_effects(now, packet);         // true = dropped by loss roll
+q.poll(now_tick)                                // unchanged: front-of-queue only
+```
+
+All rolls come from a seeded LCG (never wall-clock/OS RNG): same
+`(delay, jitter, loss_pct, seed)` ⇒ same release ticks and drops.
+Release offset is uniform in `[−jitter, +jitter]` ticks (clamped ≥ now);
+`loss_pct` is clamped to `0..=100` (non-finite ⇒ 0); `dropped_count`
+counts loss-roll drops. Plan test conditions: 150 ms ping (≈9 ticks
+one-way at 60 Hz), 20 ms jitter, 5% loss.
+
+## Python asset scripts (`tools/*.py`, stdlib only)
+
+```sh
+python3 tools/fetch_assets.py [--manifest assets/MANIFEST.csv]
+                              [--out-dir assets/raw] [--timeout 30]
+                              [--force] [--dry-run]
+python3 tools/gen_credits.py [--manifest assets/MANIFEST.csv]
+                             [--out assets/CREDITS.md]
+python3 -m py_compile tools/fetch_assets.py tools/gen_credits.py
+```
+
+- `fetch_assets.py` reads the frozen manifest columns
+  (`id,type,file,source_url,author,license,license_url,attribution_required,modified,used_in`)
+  plus an optional `sha256` column if present. Rows with empty or
+  `PLACEHOLDER` source URLs are skipped with a warning; others are
+  downloaded (`urllib`, timeout) to `assets/raw/<file>` (basename only),
+  SHA-256 verified when a hash is recorded (warned as unverified
+  otherwise), and an existing file whose hash differs from the manifest
+  is **never overwritten** (refused, exit 1). `--force` re-downloads
+  only files with no recorded hash. `--help` prints full usage.
+- `gen_credits.py` regenerates `assets/CREDITS.md` grouped by licence
+  with `**attribution required**` flags from the manifest. Header-only
+  (empty) manifest ⇒ valid CREDITS.md stating nothing is recorded yet.
+- `convert_sfx.sh` (below) is the conversion step; after it, set
+  `modified: yes` in the manifest for every converted file.
+
+## SFX conversion (`tools/convert_sfx.sh`)
+
+```sh
+tools/convert_sfx.sh [--help] [SRC_DIR=assets/raw] [OUT_DIR=assets/sfx]
+```
+
+Pipeline per file: ffmpeg `loudnorm=I=-16:TP=-1.5:LRA=11` → trim
+leading/trailing silence → 10 ms fades → 48 kHz mono Ogg Vorbis
+(positional sources downmixed to mono, per plan AUDIO asset prep).
+Exits 127 with a clear message if `ffmpeg` is missing; 1 if the source
+dir does not exist; 0 with a "nothing converted" message when there are
+no audio files. Conversion only — it creates no audio content and does
+not edit the manifest (the curator records `modified: yes`).
+
+## Asset workflow (owner-run, in order)
+
+1. Pick assets per `assets/MISSING.md` (search queries there), verify
+   each licence on its site, get owner OK for anything non-CC0.
+2. Add full rows to `assets/MANIFEST.csv` (pinned `source_url`s; add a
+   `sha256` column only if your workflow records hashes — the fetcher
+   honors it when present, ignores it otherwise).
+3. `python3 tools/fetch_assets.py` → files in `assets/raw/`.
+4. `tools/convert_sfx.sh` for audio; mark `modified: yes` in the manifest.
+5. `python3 tools/gen_credits.py` → `assets/CREDITS.md` for the credits screen.
+6. Import `.vox` models with `cargo run -q -p tools -- vox <file.vox>`
+   before meshing them into chunks.
+
+Related docs: `assets/MISSING.md` (what is needed), `docs/PERF.md`
+(budgets/measurement), `docs/AA_TEST_PLAN.md` (AA scenes),
+`docs/FRAME_GEN_FEASIBILITY.md` (frame-gen NO-GO for v1).
