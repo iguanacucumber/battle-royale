@@ -96,33 +96,38 @@ fn main() {
         "battle-royale client: Bevy 0.20.1, backends=VULKAN|GL, protocol v{}",
         shared::PROTOCOL_VERSION
     );
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "Battle Royale (voxel)".into(),
-                        resolution: WindowResolution::new(1280, 720),
-                        ..default()
-                    }),
-                    ..default()
-                })
-                .set(RenderPlugin {
-                    render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
-                        backends: Some(Backends::VULKAN | Backends::GL),
-                        power_preference: bevy::render::settings::PowerPreference::HighPerformance,
-                        ..default()
-                    })),
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Battle Royale (voxel)".into(),
+                    resolution: WindowResolution::new(1280, 720),
                     ..default()
                 }),
-        )
-        .add_plugins(SeedlingPlugins)
-        .init_resource::<PerfOverlay>()
-        .add_systems(
-            Startup,
-            (spawn_scene, spawn_overlay, alloc_placeholder_mesh),
-        )
-        .add_systems(Update, update_overlay)
-        // === SUBAGENT WIRING (append your install() line here) ===
-        .run();
+                ..default()
+            })
+            .set(RenderPlugin {
+                render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+                    backends: Some(Backends::VULKAN | Backends::GL),
+                    power_preference: bevy::render::settings::PowerPreference::HighPerformance,
+                    ..default()
+                })),
+                ..default()
+            }),
+    )
+    .add_plugins(SeedlingPlugins)
+    .init_resource::<PerfOverlay>()
+    .add_systems(
+        Startup,
+        (spawn_scene, spawn_overlay, alloc_placeholder_mesh),
+    )
+    .add_systems(Update, update_overlay);
+    // === SUBAGENT WIRING (append your install() line here) ===
+    game::install(&mut app);
+    hud::install(&mut app);
+    app.run();
 }
+
+mod game;
+mod hud;
