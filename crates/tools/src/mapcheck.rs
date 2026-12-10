@@ -852,6 +852,26 @@ mod tests {
     }
 
     #[test]
+    fn upstream_test_map_fails_only_the_border_rule() {
+        // shared::build_test_map(TEST_MAP_SEED) is the unified dev map
+        // (server/client/prediction). Its perimeter is a 3-voxel lip
+        // (y=4..6 on the y=0..3 floor), so the 2 m-from-y=0 border rule
+        // flags every perimeter column at y=7 — by design for match maps
+        // (see docs/MAP.md). Everything else, including spawn #0 at the
+        // plateau centre (32, 1, 32) m, must validate clean.
+        let g = shared::build_test_map(shared::TEST_MAP_SEED);
+        let spawn = [Vec3::new(32.0, 1.0, 32.0)];
+        let issues = validate_map(&g, &spawn, &MapValidationConfig::default());
+        assert_eq!(kinds(&issues), vec![MapIssueKind::BorderOpen], "{issues:?}");
+        let no_border = MapValidationConfig {
+            check_border: false,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &spawn, &no_border);
+        assert_eq!(issues, Vec::new(), "issues: {issues:?}");
+    }
+
+    #[test]
     fn dump_round_trip_and_spawnfile_parse() {
         let g = arena();
         let back = parse_dump_bytes(&dump_bytes(&g)).unwrap();

@@ -9,7 +9,7 @@
 //! invariant is pinned on the frozen shared side too.
 
 use glam::{IVec3, Vec3};
-use shared::{VOXEL_SIZE, VoxelGrid, WorldQuery};
+use shared::{TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, WorldQuery, build_test_map};
 
 fn voxel_center(v: IVec3) -> Vec3 {
     Vec3::new(
@@ -74,6 +74,34 @@ fn arena_spawns_have_ground_headroom_and_clear_cells() {
         // The shared ground probe agrees there is ground under the spawn.
         assert!(grid.ground_height(spawn, spawn.y + 1.0).is_some());
     }
+}
+
+/// The upstream unified test map (`build_test_map(TEST_MAP_SEED)`, shared by
+/// server sim / client meshing / prediction since c33be63): server spawn
+/// #0 and client `LOCAL_SPAWN` are both the plateau centre (32, 1, 32) m.
+/// That spawn must satisfy the same ground/headroom invariants. (Its
+/// perimeter is only a 0.75 m lip, so it is a dev arena, not a closed
+/// battle-royale border — see docs/MAP.md.)
+#[test]
+fn upstream_test_map_spawn_zero_invariants() {
+    let grid = build_test_map(TEST_MAP_SEED);
+    assert_eq!(grid.dims, IVec3::new(256, 40, 256));
+    let spawn = Vec3::new(32.0, 1.0, 32.0);
+    let cell = VoxelGrid::world_to_voxel(spawn);
+    assert_eq!(cell, IVec3::new(128, 4, 128));
+    assert!(!grid.is_solid(cell), "spawn cell inside solid");
+    assert!(
+        grid.is_solid(IVec3::new(cell.x, cell.y - 1, cell.z)),
+        "no solid ground below spawn"
+    );
+    for dy in 0..8 {
+        let above = IVec3::new(cell.x, cell.y + dy, cell.z);
+        assert!(
+            above.y >= grid.dims.y || !grid.is_solid(above),
+            "blocked headroom at {above:?}"
+        );
+    }
+    assert!(grid.ground_height(spawn, spawn.y + 1.0).is_some());
 }
 
 #[test]
