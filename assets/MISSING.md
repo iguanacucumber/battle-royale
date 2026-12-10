@@ -23,6 +23,47 @@ applied in code; never the same variation twice in a row). Each variation
 is its own MANIFEST row pointing at the same PLACEHOLDER_* need below.
 Rows marked `(x3–6)` are those variation needs.
 
+## Downloaded 2026-12-10 (CC0, Kenney) — not yet wired in code
+
+Real files now exist for the items below (see `docs/ASSETS_DOWNLOADED.md`
+for pack-page license evidence, zip SHA-256s, inventory and the full
+event -> file mapping; per-file hashes in `assets/SHA256SUMS.txt`).
+Downloaded is not the same as wired: `crates/client/src/audio.rs` slugs
+and `data/skins.ron` mesh_refs still point at `PLACEHOLDER_*` until the
+integrator maps these files in code, so rows that still need wiring,
+auditioning, or a genuinely different asset stay below.
+
+- **Voxel kit**: Kenney Voxel Kit glTF committed at
+  `assets/models/voxel-kit/` (48 blocks, `.gltf` + `.bin`). Inspected:
+  the 48 blocks share one identical cube geometry and differ only in
+  node translation, and carry no colour/texture — distinct prop shapes,
+  `.vox` scenes and a palette are still missing (row below kept).
+- **Character base**: Kenney Blocky Characters committed at
+  `assets/models/blocky-characters/` (18 `.glb` texture variants
+  `character-a`..`character-r` + `Textures/texture-*.png`, 27 embedded
+  animations per GLB: idle/walk/sprint/die/holding-*/attack-* etc.).
+  This is a generic blocky humanoid rig (head/torso/armL/armR/
+  legL/legR nodes, no weapon node), not any skin-specific archetype —
+  the archetype rows below remain gaps.
+- **Footsteps/impacts**: Kenney Impact Sounds committed (converted) at
+  `assets/sfx/`: footsteps carpet/concrete/grass/snow/wood (x5 each)
+  and impact sets Bell/Generic/Glass/Metal/Mining/Plank/Plate/Punch/
+  Soft/Tin/Wood. Grass and wood footsteps are satisfied (walk and
+  sprint derived in code from the same set); stone/metal/dirt
+  footsteps, stone/dirt/grass surface impacts, land, jump/slide/
+  mantle, grapple, weapon fire and whiz-by remain gaps below —
+  concrete footsteps and soft impacts are only nearest/generic
+  candidates, **not** relabelled as stone/dirt.
+- **UI**: Kenney Interface Sounds (41 of 100 converted) at
+  `assets/sfx/`: click (x5, UI click satisfied), tick/select/
+  confirmation/error/back/open/close/drop/switch/toggle/bong/glass/
+  pluck. Generic candidates only for hit marker, purchase success/
+  fail, token gain, shop rotate, shield break — audition pending.
+- **Stingers**: Kenney Music Jingles, 5 longest-per-family jingles
+  committed (stereo) as victory/defeat stinger *candidates*. The
+  source jingles are numbered with no win/lose semantics, they are
+  not loops (no menu music), and no ambience loops were in any pack.
+
 ## Code placeholder (not an asset)
 
 | Placeholder name | Needed for | Spec (format/license) | Search queries |
@@ -33,8 +74,7 @@ Rows marked `(x3–6)` are those variation needs.
 
 | Placeholder name | Needed for | Spec (format/license) | Search queries |
 |---|---|---|---|
-| `PLACEHOLDER_voxel_kit_map` | map voxel kit (.vox scenes assembled by code + fixed-seed layout into 32×32×32 chunks) | `.vox` scenes/kit pieces preferred (glTF voxel acceptable); one global 256-color palette; world voxel 0.25 m; CC0 pref., commercial-use+attribution accepted | `CC0 voxel environment pack vox`, `MagicaVoxel CC0 building kit`, `site:itch.io voxel environment pack CC0` |
-| `PLACEHOLDER_voxel_kit_props` *(proposed)* | map props/cover pieces (crates, barriers, poles, fences, rooftops — also reused by the AA test map) | `.vox` pieces separable by code; <=256 palette colors shared with map kit; CC0 pref. | `CC0 voxel props pack`, `site:kenney voxel props`, `site:poly.pizza voxel props CC0` |
+| `PLACEHOLDER_voxel_kit_props` *(proposed)* | map props/cover pieces **beyond the downloaded unit cubes** (crates, barriers, poles, fences, rooftops — also reused by the AA test map) | `.vox` pieces separable by code; <=256 palette colors shared with map kit; CC0 pref. | `CC0 voxel props pack`, `site:kenney voxel props`, `site:poly.pizza voxel props CC0` |
 
 ## Character archetypes (rigid parts, no skeletal skinning)
 
@@ -42,6 +82,8 @@ Required rigid parts per archetype: `head`, `torso`, `armL`, `armR`,
 `legL`, `legR`, `weapon`. If a downloaded model is one mesh, split it by
 code along coordinate regions (no new art; record `modified: yes`).
 Max 32 colors per skin, shared palette material/atlas, no per-skin material.
+Kenney Blocky Characters base rigs are downloaded (see `docs/ASSETS_DOWNLOADED.md`); skin-specific archetype looks below
+are still missing and are not claimed satisfied by the generic rig.
 
 | Placeholder name | Needed for (data/skins.ron id) | Spec (format/license) | Search queries |
 |---|---|---|---|
@@ -82,10 +124,6 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 | `PLACEHOLDER_sfx_footstep_metal_sprint` | Footstep sprint on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 metal run footstep sprint`, `Kenney CC0 metal run footstep sprint sound pack`, `site:pixabay.com sound effects metal run footstep sprint` |
 | `PLACEHOLDER_sfx_footstep_dirt_walk` | Footstep walk on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt footstep`, `Kenney CC0 dirt footstep sound pack`, `site:pixabay.com sound effects dirt footstep` |
 | `PLACEHOLDER_sfx_footstep_dirt_sprint` | Footstep sprint on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 dirt run footstep sprint`, `Kenney CC0 dirt run footstep sprint sound pack`, `site:pixabay.com sound effects dirt run footstep sprint` |
-| `PLACEHOLDER_sfx_footstep_grass_walk` | Footstep walk on grass (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 grass footstep`, `Kenney CC0 grass footstep sound pack`, `site:pixabay.com sound effects grass footstep` |
-| `PLACEHOLDER_sfx_footstep_grass_sprint` | Footstep sprint on grass (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 grass run footstep sprint`, `Kenney CC0 grass run footstep sprint sound pack`, `site:pixabay.com sound effects grass run footstep sprint` |
-| `PLACEHOLDER_sfx_footstep_wood_walk` | Footstep walk on wood (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 wood footstep`, `Kenney CC0 wood footstep sound pack`, `site:pixabay.com sound effects wood footstep` |
-| `PLACEHOLDER_sfx_footstep_wood_sprint` | Footstep sprint on wood (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 wood run footstep sprint`, `Kenney CC0 wood run footstep sprint sound pack`, `site:pixabay.com sound effects wood run footstep sprint` |
 | `PLACEHOLDER_sfx_land_soft` | Land soft (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 soft landing thud`, `Kenney CC0 soft landing thud sound pack`, `site:pixabay.com sound effects soft landing thud` |
 | `PLACEHOLDER_sfx_land_hard` | Land hard (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 hard landing impact`, `Kenney CC0 hard landing impact sound pack`, `site:pixabay.com sound effects hard landing impact` |
 | `PLACEHOLDER_sfx_jump` | Jump (takeoff) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 jump whoosh takeoff`, `Kenney CC0 jump whoosh takeoff sound pack`, `site:pixabay.com sound effects jump whoosh takeoff` |
@@ -122,8 +160,6 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 | `PLACEHOLDER_sfx_weapon_reload_end` | Reload end | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 reload magazine in end`, `Kenney CC0 reload magazine in end sound pack`, `site:pixabay.com sound effects reload magazine in end` |
 | `PLACEHOLDER_sfx_weapon_equip` | Weapon equip/raise | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 weapon equip draw`, `Kenney CC0 weapon equip draw sound pack`, `site:pixabay.com sound effects weapon equip draw` |
 | `PLACEHOLDER_sfx_impact_stone` | Bullet surface impact on stone (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact stone`, `Kenney CC0 bullet impact stone sound pack`, `site:pixabay.com sound effects bullet impact stone` |
-| `PLACEHOLDER_sfx_impact_metal` | Bullet surface impact on metal (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact metal`, `Kenney CC0 bullet impact metal sound pack`, `site:pixabay.com sound effects bullet impact metal` |
-| `PLACEHOLDER_sfx_impact_wood` | Bullet surface impact on wood (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact wood`, `Kenney CC0 bullet impact wood sound pack`, `site:pixabay.com sound effects bullet impact wood` |
 | `PLACEHOLDER_sfx_impact_dirt` | Bullet surface impact on dirt (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact dirt`, `Kenney CC0 bullet impact dirt sound pack`, `site:pixabay.com sound effects bullet impact dirt` |
 | `PLACEHOLDER_sfx_impact_grass` | Bullet surface impact on grass (x3-6) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. (x3-6 variations) | `site:freesound.org CC0 bullet impact grass`, `Kenney CC0 bullet impact grass sound pack`, `site:pixabay.com sound effects bullet impact grass` |
 | `PLACEHOLDER_sfx_bullet_whizby` | Bullet whiz-by (near miss) | WAV 48 kHz mono -> OGG via convert_sfx.sh; CC0 pref. | `site:freesound.org CC0 bullet whizby near miss`, `Kenney CC0 bullet whizby near miss sound pack`, `site:pixabay.com sound effects bullet whizby near miss` |
@@ -165,7 +201,6 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 
 | Placeholder name | Event | Spec (format/license) | Search queries |
 |---|---|---|---|
-| `PLACEHOLDER_sfx_ui_click` | UI click (x3-6) | WAV 48 kHz mono/stereo -> OGG (2D/UI); CC0 pref. | `site:freesound.org CC0 UI click menu`, `Kenney CC0 UI click menu sound pack`, `site:pixabay.com sound effects UI click menu` |
 | `PLACEHOLDER_sfx_ui_hover` | UI hover tick | WAV 48 kHz mono/stereo -> OGG (2D/UI); CC0 pref. | `site:freesound.org CC0 UI hover tick`, `Kenney CC0 UI hover tick sound pack`, `site:pixabay.com sound effects UI hover tick` |
 | `PLACEHOLDER_sfx_token_gain` | Token gain (currency) | WAV 48 kHz mono/stereo -> OGG (2D/UI); CC0 pref. | `site:freesound.org CC0 coin token gain currency`, `Kenney CC0 coin token gain currency sound pack`, `site:pixabay.com sound effects coin token gain currency` |
 | `PLACEHOLDER_sfx_shop_purchase_success` | Shop purchase success | WAV 48 kHz mono/stereo -> OGG (2D/UI); CC0 pref. | `site:freesound.org CC0 purchase success cha-ching`, `Kenney CC0 purchase success cha-ching sound pack`, `site:pixabay.com sound effects purchase success cha-ching` |
@@ -196,8 +231,9 @@ then commercial-use with attribution (verify per site); reject NC/ND/unclear.
 ## How a row leaves this list
 
 1. Owner verifies the license on the source site and approves non-CC0 picks.
-2. Add a full row to `assets/MANIFEST.csv` (frozen columns; an `sha256`
-   column may be added by the script's consumer and is honored if present).
+2. Add a full row to `assets/MANIFEST.csv` (frozen columns, unchanged)
+   and record the file's SHA-256 in `assets/SHA256SUMS.txt` (auxiliary
+   file; the frozen manifest schema has no hash column).
 3. `python3 tools/fetch_assets.py` downloads to `assets/raw/` and verifies hashes.
 4. `tools/convert_sfx.sh` converts audio; set `modified: yes` in the manifest.
 5. `python3 tools/gen_credits.py` regenerates `assets/CREDITS.md` for the credits screen.
