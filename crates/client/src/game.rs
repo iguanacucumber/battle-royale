@@ -14,11 +14,13 @@
 //! locally in [`NetClient`]; replace with shared ClockSync post-merge.
 
 use crate::audio::{
-    AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind, footstep,
+    footstep, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
 };
+use bevy::camera::visibility::RenderLayers;
+use bevy::camera::{ClearColorConfig, PerspectiveProjection};
 use bevy::input::gamepad::{Gamepad, GamepadAxis, GamepadButton};
 use bevy::input::mouse::MouseMotion;
-use bevy::light::PointLight;
+use bevy::light::{NotShadowCaster, PointLight};
 use bevy::math::EulerRot;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -26,13 +28,15 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
+use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
 use shared::protocol::{
-    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
-    decode_server, dequantize_cm, dequantize_vel, encode_client,
+    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
+    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
+
+use crate::menu::{MenuScreen, MenuState};
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::Arc;
@@ -46,6 +50,26 @@ const HITMARKER_S: f32 = 0.1;
 const RECON_DECAY_S: f32 = 0.1;
 const INTERP_DELAY_S: f32 = 0.1;
 const REMOTE_DESPAWN_S: f32 = 2.0;
+
+/// Dedicated viewmodel pass (plan RENDERING: own FOV and depth, so it does
+/// not fight the world camera / temporal AA): world camera 75°, viewmodel
+/// camera 55° on layer 1 with `order = 1` and no colour clear. Pattern
+/// follows Bevy 0.20.1 `examples/camera/first_person_view_model.rs`
+/// (verified in the registry sources). Timeboxed attempt: if the
+/// BR_SCREENSHOT capture comes out black or the second camera panics,
+/// this whole pass is reverted and the viewmodel keeps sharing the
+/// world camera.
+pub const WORLD_FOV_RAD: f32 = 75.0_f32.to_radians();
+pub const VIEWMODEL_FOV_RAD: f32 = 55.0_f32.to_radians();
+pub const VIEWMODEL_LAYER: usize = 1;
+
+/// Marker on the (single) world camera spawned in main.rs.
+#[derive(Component)]
+pub struct WorldCamera;
+
+/// Marker on the dedicated viewmodel camera spawned in `setup_visuals`.
+#[derive(Component)]
+pub struct ViewmodelCamera;
 
 // ---------------------------------------------------------------------------
 // Local prediction map (see module doc: swap to shared map post-merge).
@@ -270,6 +294,7 @@ pub struct TracerPool {
 pub struct Viewmodel {
     pub parts: Vec<Entity>,
     pub muzzle_light: Option<Entity>,
+    pub camera: Option<Entity>,
 }
 
 // ---------------------------------------------------------------------------
@@ -367,7 +392,9 @@ pub fn install(app: &mut App) {
         .add_systems(
             Update,
             (
+                adopt_world_camera,
                 net_recv,
+                menu_ready_tick,
                 net_stats_tick,
                 camera_input,
                 update_camera,
@@ -414,6 +441,9 @@ fn setup_visuals(
         .collect();
     let vm_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.18, 0.18, 0.22),
+        // Unlit: the viewmodel pass is on layer 1, where the scene's
+        // layer-0 lights do not reach; flat shading avoids a black gun.
+        unlit: true,
         ..default()
     });
     let tracer_mat = materials.add(StandardMaterial {
@@ -453,8 +483,9 @@ fn setup_visuals(
         });
     }
 
-    // Viewmodel parts (positioned from the camera each frame; own-FOV pass
-    // is not possible here, so it shares the world camera/FOV — limitation).
+    // Viewmodel parts (positioned from the camera each frame; rendered
+    // only by the dedicated viewmodel camera on VIEWMODEL_LAYER at
+    // VIEWMODEL_FOV_RAD — see the constants at the top of this module).
     let mut parts = Vec::new();
     for (name, mesh) in [
         ("ViewmodelBody", assets.body.clone().unwrap()),
@@ -467,12 +498,42 @@ fn setup_visuals(
                     Mesh3d(mesh),
                     MeshMaterial3d(vm_mat.clone()),
                     Transform::from_xyz(0.0, -100.0, 0.0),
+                    RenderLayers::layer(VIEWMODEL_LAYER),
+                    NotShadowCaster,
                     Name::new(name),
                 ))
                 .id(),
         );
     }
     viewmodel.parts = parts;
+    // Dedicated viewmodel camera: order 1 (drawn on top of the world),
+    // layer 1 only, no colour clear so the world shows through where no
+    // gun pixel lands. Its transform is synced to the world camera in
+    // update_camera. NOTE: render.rs apply_quality_to_cameras iterates
+    // every Camera3d, so this camera also gets preset far/fog/AA state;
+    // excluding ViewmodelCamera there is a render.rs follow-up.
+    viewmodel.camera = Some(
+        commands
+            .spawn((
+                Camera3d::default(),
+                Camera {
+                    order: 1,
+                    clear_color: ClearColorConfig::None,
+                    ..default()
+                },
+                Projection::from(PerspectiveProjection {
+                    fov: VIEWMODEL_FOV_RAD,
+                    near: 0.01,
+                    far: 10.0,
+                    ..default()
+                }),
+                RenderLayers::layer(VIEWMODEL_LAYER),
+                ViewmodelCamera,
+                Transform::default(),
+                Name::new("ViewmodelCamera"),
+            ))
+            .id(),
+    );
     viewmodel.muzzle_light = Some(
         commands
             .spawn((
@@ -483,6 +544,7 @@ fn setup_visuals(
                     ..default()
                 },
                 Transform::from_xyz(0.0, -100.0, 0.0),
+                RenderLayers::from_layers(&[0, VIEWMODEL_LAYER]),
                 Name::new("MuzzleFlash"),
             ))
             .id(),
@@ -544,8 +606,12 @@ fn fixed_tick(
     mut local: ResMut<LocalPlayer>,
     mut net: ResMut<NetClient>,
     mut audio_q: ResMut<AudioEventQueue>,
+    menu: Res<MenuState>,
 ) {
     let dt = world.cfg.tick_dt();
+    // While a menu screen is up, gameplay input is inert (cursor is
+    // clickable in menu.rs); Hello/prediction ticks still run.
+    let menu_open = menu.screen != MenuScreen::Hidden;
     if !net.hello_sent && net.socket.is_some() {
         net.send(&ClientMsg::Hello {
             version: PROTOCOL_VERSION,
@@ -565,7 +631,15 @@ fn fixed_tick(
     if local.ammo == 0 && local.reloading <= 0.0 && local.state.alive {
         local.reloading = local.weapon.reload_s;
     }
+    // Local-only reload (cosmetic prediction): the timer above refills
+    // ammo after weapon.reload_s (1.6 s for the default rifle) and the
+    // HUD shows RELOADING meanwhile.
+    // INTEGRATOR (post-merge, when ReliableClientEvent::Reload exists in
+    // the shared protocol): also send it here, once per press:
+    //   net.send(&ClientMsg::Reliable(ReliableClientEvent::Reload));
+    // The server then owns the authoritative timer/ammo via AmmoUpdate.
     if keys.just_pressed(bindings.reload)
+        && !menu_open
         && local.ammo < local.weapon.mag_size
         && local.reloading <= 0.0
     {
@@ -603,6 +677,14 @@ fn fixed_tick(
         jump = false;
         slide = false;
         grapple_held = false;
+    }
+    if menu_open {
+        mv = Vec2::ZERO;
+        jump = false;
+        slide = false;
+        sprint = false;
+        grapple_held = false;
+        pad_fire_edge = false;
     }
 
     let seq = local.seq;
@@ -768,7 +850,7 @@ fn fixed_tick(
 // Update: networking
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unreachable_patterns)] // wildcard below is unreachable until the LobbyUpdate/MatchStart/AmmoUpdate protocol variants land (integrator patch point)
 fn net_recv(
     mut commands: Commands,
     world: Res<LocalWorld>,
@@ -777,6 +859,7 @@ fn net_recv(
     mut net: ResMut<NetClient>,
     mut remotes: ResMut<RemotePlayers>,
     mut audio_q: ResMut<AudioEventQueue>,
+    mut menu: ResMut<MenuState>,
 ) {
     // Drain socket first so the borrow ends before processing mutates net.
     let mut packets: Vec<Vec<u8>> = Vec::new();
@@ -926,6 +1009,10 @@ fn net_recv(
                     killed,
                     ammo_left,
                 } => {
+                    // INTEGRATOR (post-merge): HitConfirm gains
+                    // `ammo_left: u32` — add it to the pattern above
+                    // (dropping `..`) and set `local.ammo = ammo_left;`
+                    // here. See the exact patch snippet in the PR body.
                     local.hitmarker_timer = HITMARKER_S;
                     local.tentative_hitmarker = false;
                     local.ammo = ammo_left;
@@ -941,6 +1028,9 @@ fn net_recv(
                     total,
                     state,
                 } => {
+                    menu.lobby_ready_count = ready.len() as u32;
+                    menu.lobby_total = total as u32;
+                    menu.lobby_state = state;
                     local.lobby_ready = ready;
                     local.lobby_total = total;
                     local.lobby_state = state;
@@ -1002,6 +1092,11 @@ fn net_recv(
                 }
                 ReliableServerEvent::MatchEnd { winner_id } => {
                     eprintln!("client: MatchEnd winner={winner_id}");
+                    // Back to the main menu for the next Play/Ready cycle.
+                    menu.screen = MenuScreen::Main;
+                    menu.play_pressed = false;
+                    menu.ready_sent = false;
+                    menu.lobby_state = 3;
                 }
                 ReliableServerEvent::ZoneWarning { new_radius } => {
                     eprintln!("client: ZoneWarning radius={new_radius:.1}");
@@ -1018,8 +1113,29 @@ fn net_recv(
                     });
                     eprintln!("client: ShopResult {skin_id} ok={ok} ({reason})");
                 }
+                // === INTEGRATOR PATCH POINT (one place, post-merge) ===
+                // The shared protocol gains LobbyUpdate / MatchStart /
+                // AmmoUpdate variants in the server PR; they do not exist
+                // on this branch yet, so they land here first. Add their
+                // arms directly above this wildcard (exact snippet in the
+                // PR body): LobbyUpdate -> MenuState counts/state,
+                // MatchStart -> log + seed, AmmoUpdate -> local.ammo +
+                // reloading. Until then they are logged and ignored.
+                _other => {
+                    eprintln!("client: unhandled reliable event (pre-merge protocol): {_other:?}");
+                }
             },
         }
+    }
+}
+
+/// One-shot lobby Ready: Play in menu.rs sets `play_pressed` (and clears
+/// `ready_sent`); send exactly one reliable Ready per Play press. The
+/// server's LobbyUpdate reply (integrator patch) fills in the counts.
+fn menu_ready_tick(mut menu: ResMut<MenuState>, mut net: ResMut<NetClient>) {
+    if menu.play_pressed && !menu.ready_sent {
+        net.send(&ClientMsg::Reliable(ReliableClientEvent::Ready));
+        menu.ready_sent = true;
     }
 }
 
@@ -1243,6 +1359,7 @@ fn camera_input(
     mut windows: Query<(&mut CursorOptions, &Window), With<PrimaryWindow>>,
     gamepads: Query<&Gamepad>,
     mut cam: ResMut<CameraState>,
+    menu: Res<MenuState>,
 ) {
     let dt = time.delta_secs();
     for (mut cursor, _win) in windows.iter_mut() {
@@ -1250,7 +1367,14 @@ fn camera_input(
             cam.locked = false;
             cursor.grab_mode = CursorGrabMode::None;
             cursor.visible = true;
-        } else if mouse.just_pressed(MouseButton::Left) && !cam.locked {
+        } else if mouse.just_pressed(MouseButton::Left)
+            && !cam.locked
+            && menu.screen == MenuScreen::Hidden
+        {
+            // Pointer lock engages only with the menu hidden (menu.rs
+            // keeps the cursor free while any screen is up to make the
+            // buttons clickable). So the Play click itself does not lock;
+            // the next left click in-game does.
             cam.locked = true;
             // Bevy 0.20 Window cursor API: CursorOptions.grab_mode on the
             // primary window entity (Locked; X11 falls back to Confined).
@@ -1277,13 +1401,45 @@ fn camera_input(
     cam.yaw = wrap_yaw(cam.yaw);
 }
 
-/// Adopts the skeleton's static Camera3d (spawned in main.rs `spawn_scene`)
-/// and drives it from the predicted state each frame.
+/// Tags the skeleton world camera (spawned by main.rs `spawn_scene`
+/// without markers) as [`WorldCamera`] and sets its FOV to
+/// [`WORLD_FOV_RAD`] (75°), distinct from the viewmodel camera's 55°.
+fn adopt_world_camera(
+    mut commands: Commands,
+    mut cameras: Query<
+        (Entity, &mut Projection),
+        (
+            With<Camera3d>,
+            Without<ViewmodelCamera>,
+            Without<WorldCamera>,
+        ),
+    >,
+) {
+    for (entity, mut projection) in cameras.iter_mut() {
+        *projection = Projection::from(PerspectiveProjection {
+            fov: WORLD_FOV_RAD,
+            ..default()
+        });
+        commands.entity(entity).insert(WorldCamera);
+    }
+}
+
+/// Adopts the skeleton's static Camera3d (spawned in main.rs `spawn_scene`,
+/// tagged by [`adopt_world_camera`]) and drives it from the predicted
+/// state each frame. The viewmodel camera (same eye transform, own FOV)
+/// is synced to the identical transform.
 fn update_camera(
     time: Res<Time>,
     cam: Res<CameraState>,
     mut local: ResMut<LocalPlayer>,
-    mut cameras: Query<&mut Transform, With<Camera3d>>,
+    mut cameras: Query<
+        (
+            &mut Transform,
+            Option<&WorldCamera>,
+            Option<&ViewmodelCamera>,
+        ),
+        With<Camera3d>,
+    >,
 ) {
     let dt = time.delta_secs();
     // Visual (reconciliation) offset decays to zero over ~100 ms.
@@ -1295,10 +1451,19 @@ fn update_camera(
         }
     }
     let eye = local.state.eye_pos() + local.visual_offset;
-    for mut tf in cameras.iter_mut() {
-        tf.translation = eye;
-        tf.rotation = Quat::from_euler(EulerRot::YXZ, cam.yaw, cam.pitch, 0.0);
-        break; // first Camera3d only
+    let rotation = Quat::from_euler(EulerRot::YXZ, cam.yaw, cam.pitch, 0.0);
+    let mut saw_world = false;
+    for (mut tf, world, viewmodel_cam) in cameras.iter_mut() {
+        if viewmodel_cam.is_some() {
+            // Viewmodel camera coincides with the world eye; only its
+            // FOV/layers differ.
+            tf.translation = eye;
+            tf.rotation = rotation;
+        } else if world.is_some() || !saw_world {
+            saw_world = true;
+            tf.translation = eye;
+            tf.rotation = rotation;
+        }
     }
 }
 
@@ -1327,7 +1492,13 @@ fn update_viewmodel(
     viewmodel: Res<Viewmodel>,
     // One Transform query (camera found via Option<&Camera3d>): separate
     // &Transform and &mut Transform queries in one system conflict (B0001).
-    mut transforms: Query<(&mut Transform, Option<&Camera3d>)>,
+    // Prefer the world camera for the viewmodel anchor transform.
+    mut transforms: Query<(
+        &mut Transform,
+        Option<&Camera3d>,
+        Option<&WorldCamera>,
+        Option<&ViewmodelCamera>,
+    )>,
     mut visibility: Query<&mut Visibility>,
     mut lights: Query<&mut PointLight>,
 ) {
@@ -1341,12 +1512,22 @@ fn update_viewmodel(
     local.grapple_rejected_timer = (local.grapple_rejected_timer - dt).max(0.0);
 
     let mut cam_tf: Option<Transform> = None;
-    for (tf, cam) in transforms.iter() {
-        if cam.is_some() {
+    let mut fallback_tf: Option<Transform> = None;
+    for (tf, cam, world, viewmodel_cam) in transforms.iter() {
+        if cam.is_none() {
+            continue;
+        }
+        if world.is_some() {
             cam_tf = Some(*tf);
             break;
         }
+        if viewmodel_cam.is_none() && fallback_tf.is_none() {
+            fallback_tf = Some(*tf);
+        } else if fallback_tf.is_none() {
+            fallback_tf = Some(*tf);
+        }
     }
+    let cam_tf = cam_tf.or(fallback_tf);
     let Some(cam_tf) = cam_tf else {
         return;
     };
@@ -1370,7 +1551,7 @@ fn update_viewmodel(
     ];
     for (i, part) in viewmodel.parts.iter().enumerate() {
         let (off, _) = offsets.get(i).copied().unwrap_or((Vec3::ZERO, i));
-        if let Ok((mut tf, _)) = transforms.get_mut(*part) {
+        if let Ok((mut tf, ..)) = transforms.get_mut(*part) {
             tf.translation = base + off;
             tf.rotation = cam_tf.rotation;
         }
@@ -1379,7 +1560,7 @@ fn update_viewmodel(
         }
     }
     if let Some(light_e) = viewmodel.muzzle_light {
-        if let Ok((mut tf, _)) = transforms.get_mut(light_e) {
+        if let Ok((mut tf, ..)) = transforms.get_mut(light_e) {
             tf.translation = base + fwd * 0.6 + up * 0.05;
             tf.rotation = cam_tf.rotation;
         }
@@ -1450,12 +1631,22 @@ fn update_tracers(
 fn draw_grapple(
     mut gizmos: bevy::gizmos::gizmos::Gizmos,
     local: Res<LocalPlayer>,
-    cameras: Query<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&ViewmodelCamera>), With<Camera3d>>,
 ) {
     if local.state.grapple.phase != GrapplePhase::Attached {
         return;
     }
-    let Some(cam_tf) = cameras.iter().next() else {
+    // World camera transform (falls back to any camera); the viewmodel
+    // camera shares the eye transform but is not the anchor reference.
+    let mut picked: Option<Transform> = None;
+    for (tf, viewmodel_cam) in cameras.iter() {
+        if viewmodel_cam.is_none() {
+            picked = Some(*tf);
+            break;
+        }
+        picked = picked.or(Some(*tf));
+    }
+    let Some(cam_tf) = picked.as_ref() else {
         return;
     };
     gizmos.line(
