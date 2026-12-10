@@ -7,6 +7,7 @@
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{Backends, RenderCreation, WgpuSettings};
+use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
 use bevy::window::WindowResolution;
 use bevy_seedling::prelude::*;
 
@@ -14,6 +15,7 @@ use bevy_seedling::prelude::*;
 mod audio;
 mod game;
 mod hud;
+mod menu;
 mod render;
 #[derive(Resource, Default)]
 struct PerfOverlay {
@@ -96,6 +98,61 @@ fn update_overlay(
 #[derive(Component)]
 struct PerfOverlayText;
 
+/// `BR_SCREENSHOT=<path.png>` capture driver (see `screenshot_tick`).
+#[derive(Resource)]
+struct ScreenshotRequest {
+    path: String,
+    frames: u32,
+    menu_shot: bool,
+    world_shot: bool,
+    exit_sent: bool,
+}
+
+/// Frame-counted screenshot for headless render verification:
+/// frame 150 captures the main menu to `<path>_menu.png` (or
+/// `<path>.menu.png` fallback), frame 160 hides the menu
+/// (screenshot mode only), frame 210 captures again to `<path>` so
+/// that file shows world + viewmodel, and frame 240 exits. All
+/// captures log `Screenshot saved to …`.
+fn screenshot_tick(
+    mut commands: Commands,
+    mut shot: ResMut<ScreenshotRequest>,
+    mut exit: MessageWriter<AppExit>,
+    mut menu: Option<ResMut<menu::MenuState>>,
+) {
+    shot.frames += 1;
+    if shot.frames % 50 == 0 {
+        eprintln!("BR_SCREENSHOT frame {}", shot.frames);
+    }
+    if shot.frames == 150 && !shot.menu_shot {
+        let menu_path = shot
+            .path
+            .strip_suffix(".png")
+            .map(|p| format!("{p}_menu.png"))
+            .unwrap_or_else(|| format!("{}.menu.png", shot.path));
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(menu_path));
+        shot.menu_shot = true;
+    }
+    if shot.frames == 160 {
+        if let Some(m) = menu.as_deref_mut() {
+            m.screen = menu::MenuScreen::Hidden;
+            m.ready_sent = true;
+        }
+    }
+    if shot.frames == 210 && !shot.world_shot {
+        commands
+            .spawn(Screenshot::primary_window())
+            .observe(save_to_disk(shot.path.clone()));
+        shot.world_shot = true;
+    }
+    if shot.frames >= 240 && !shot.exit_sent {
+        shot.exit_sent = true;
+        exit.write(AppExit::Success);
+    }
+}
+
 fn main() {
     eprintln!(
         "battle-royale client: Bevy 0.20.1, backends=VULKAN|GL, protocol v{}",
@@ -133,5 +190,18 @@ fn main() {
     game::install(&mut app);
     hud::install(&mut app);
     audio::install(&mut app);
+    menu::install(&mut app);
+    if let Ok(path) = std::env::var("BR_SCREENSHOT") {
+        if !path.is_empty() {
+            app.insert_resource(ScreenshotRequest {
+                path,
+                frames: 0,
+                menu_shot: false,
+                world_shot: false,
+                exit_sent: false,
+            })
+            .add_systems(Update, screenshot_tick);
+        }
+    }
     app.run();
 }
