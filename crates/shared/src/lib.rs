@@ -7,6 +7,8 @@
 pub mod combat;
 pub mod config;
 pub mod data;
+pub mod map_format;
+pub mod mapgen;
 pub mod movement;
 pub mod netcode;
 pub mod protocol;
