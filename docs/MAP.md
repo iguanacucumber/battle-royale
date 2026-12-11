@@ -89,9 +89,13 @@ point, with **no headroom check** (loot is a small pickup, not a
 1.8 m capsule) and no grapple coverage. They apply only where
 embedded loot exists — the BRMP paths (`validate_map_data`,
 `mapcheck <file.brmp>`, and `--active` under `BR_MAP_FILE`, the latter
-via the single-load `build_active_map_with_spawns_and_loot`); the dump
-path and generated `--active` kinds have no embedded loot and are
-unchanged. Loot issues are appended after all spawn/structure issues
+via the single-load `build_active_map_with_spawns_and_loot`) **and
+both startup paths** (server `ServerSim::build` and client install
+in `game.rs`, each feeding the same as-authored embedded set from
+that same single-load seam); the dump path and generated
+`--active` kinds have no embedded loot and are unchanged, as are
+generated startup modes (derived loot is not startup-validated).
+Loot issues are appended after all spawn/structure issues
 (`validate_map_with_loot`; `validate_map`'s signature is unchanged).
 Points are validated **as authored**, before the server snap
 (`snap_loot_to_grid` re-derives Y from the column top surface + 0.5 m,
@@ -99,9 +103,18 @@ discarding authored Y): a correctly snapped authored point's top
 solid sits 3 voxels below its cell, inside the 4-voxel search, so
 snapped authorship passes, while a point authored inside solid,
 outside the grid, or floating >1 m above any surface is flagged at
-mapcheck time instead of being silently relocated by the snap to
+validation time instead of being silently relocated by the snap to
 whatever surface tops its column (roof, wall top, or the floor below a
-missing platform).
+missing platform). Startup follows the same raw rule — deliberately
+not the snapped positions the server places: a snapped point's cell
+is always 3 voxels above its column's top solid, so validating the
+snapped set could never fire `LootInsideSolid`/`LootNoGround` and
+would relocate authored errors silently. This is an intentional
+asymmetry with spawns, whose startup set stays the snapped join set
+(existing behaviour); the identical raw loot set on server and
+client is available verbatim from `build_active_map_with_spawns_and_loot`
+(the server-only snap has no shared/client seam, and replicating it
+would risk the two sides diverging).
 
 Complexity `O(N)` scans/floods over `N` cells, `O(S)` spawn checks.
 Reachability is voxel-air connectivity, **not** capsule pathing: a
@@ -233,14 +246,24 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    embedding none, and all generated modes, keep the derived grid
    loot unchanged. Loot points are validated by `mapcheck` on the
    BRMP paths (`validate_map_data`, `mapcheck <file.brmp>`, and
-   `--active` under `BR_MAP_FILE` via the same single-load seam):
-   per authored point, out-of-bounds / inside-solid / no-ground
-   within 4 voxels below are errors (`LootOutOfBounds` /
-   `LootInsideSolid` / `LootNoGround`, no headroom check), appended
-   after spawn/structure issues; generated modes and the dump path
-   embed no loot, so they are unchanged. This is an authoring gate
-   on the points as authored — the runtime snap still re-derives Y
-   from the column top surface (see Validation rules).
+   `--active` under `BR_MAP_FILE` via the same single-load seam)
+   **and at startup on both binaries**: server `ServerSim::build`
+   and client install validate the same as-authored embedded set
+   from that seam (`validate_startup_map_with_loot` server-side,
+   the mirror helper in client `game.rs`; client install now uses
+   the `and_loot` construction, still a single load — its local
+   spawn derivation is unchanged). Per authored point,
+   out-of-bounds / inside-solid / no-ground within 4 voxels below
+   are errors (`LootOutOfBounds` / `LootInsideSolid` /
+   `LootNoGround`, no headroom check), appended after
+   spawn/structure issues; generated modes and the dump path embed
+   no loot, so they are unchanged, and derived (generated-mode)
+   loot is not startup-validated. Startup is warn-only by default
+   and, under `BR_MAP_STRICT`, a loot error fails strict boot on
+   both sides like any other error. This is an authoring gate on
+   the points as authored — the runtime snap still re-derives Y
+   from the column top surface (see Validation rules for the
+   raw-vs-snapped decision).
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.
@@ -260,12 +283,18 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 
 1. Wire `validate_map` into map loading: server startup logs
    validation over the active map + snapped spawns (the BRMP embedded
-   set in `BR_MAP_FILE` mode, else `cfg.max_players` derived spawns);
+   set in `BR_MAP_FILE` mode, else `cfg.max_players` derived spawns)
+   plus, in `BR_MAP_FILE` mode, the as-authored BRMP embedded loot
+   points (`brmp_loot_points` verbatim, appended after
+   spawn/structure issues via `validate_map_with_loot`; generated
+   modes and files embedding no loot validate no loot);
    client startup does the same check at install
    (`crates/client/src/game.rs`: active grid + the same full spawn
    set the server validates — `validation_spawns_on_grid` over the
    already-built grid and embedded spawns via the shared pure cores,
-   no second build; count from the client install's `cfg`
+   no second build — plus the identical as-authored embedded loot
+   set from the same single-load `build_active_map_with_spawns_and_loot`
+   construction; count from the client install's `cfg`
    (`Config::default()` there today, `max_players` 20 matching
    `data/config.ron`, which the server loads live) in generated and
    BRMP-empty modes, the snapped embedded set itself in BRMP mode —
@@ -289,8 +318,10 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    and client install-time loading on errors for shipped maps when
    opted in — on the client the verdict now covers the full
    validated spawn set, so an invalid remote join spawn fails strict
-   client boot too (the default dev map's `BorderOpen` panics under strict
-   by design — do not enable strict against dev maps). Still open:
+   client boot too, and on both sides a bad as-authored embedded
+   loot point (`Loot*` error) fails strict boot too (the default
+   dev map's `BorderOpen` panics under strict by design — do not
+   enable strict against dev maps). Still open:
    mesher-side gating beyond startup (refusing to mesh/stream chunks
    of an invalid map after load).
 2. Decide the spawnfile format (or drop the CLI argument and require

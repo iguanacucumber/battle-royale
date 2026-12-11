@@ -189,7 +189,7 @@ pub struct ViewmodelCamera;
 // ---------------------------------------------------------------------------
 
 /// Flat floor + boxes/stairs/tower for collision/prediction only.
-#[allow(dead_code)] // install uses `build_active_map_with_spawns` (single load); tests pin this grid-only form
+#[allow(dead_code)] // install uses `build_active_map_with_spawns_and_loot` (single load); tests pin this grid-only form
 pub fn build_game_map() -> VoxelGrid {
     // Unified at integration: identical grid to server + renderer.
     // BR_MAP=procedural swaps in the remapped procedural map everywhere.
@@ -580,12 +580,37 @@ fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
     });
 }
 
+/// Pure startup-validation composition shared with
+/// [`log_startup_map_validation`]: `tools::mapcheck::validate_map_with_loot`
+/// under the default config (spawn/structure issues first, loot
+/// issues appended after, matching PR #133 ordering). `spawns` is
+/// the caller-snapped set from [`validation_spawns_on_grid`];
+/// `loot` is the **as-authored** embedded set from
+/// `build_active_map_with_spawns_and_loot`, verbatim — the same raw
+/// set the server validates in `ServerSim::build` (see server
+/// `validate_startup_map_with_loot` for the raw-vs-snapped decision
+/// and `docs/MAP.md`). Empty loot (generated modes, files embedding
+/// none) is exactly spawns-only validation.
+fn validate_startup_map_with_loot(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+    loot: &[Vec3],
+) -> Vec<tools::mapcheck::MapIssue> {
+    tools::mapcheck::validate_map_with_loot(
+        grid,
+        spawns,
+        loot,
+        &tools::mapcheck::MapValidationConfig::default(),
+    )
+}
+
 /// Startup map validation, mirroring the server's
 /// `log_startup_map_validation` (server `sim.rs`, PR #38): validate the
 /// active grid with the full server-parity spawn set (see
 /// [`validation_spawns_on_grid`]: `cfg.max_players` derived spawns in
-/// generated modes, the snapped BRMP embedded set in file mode) under
-/// the default `tools::mapcheck` config and log via the shared
+/// generated modes, the snapped BRMP embedded set in file mode) plus
+/// the as-authored BRMP embedded loot set (empty in generated modes)
+/// under the default `tools::mapcheck` config and log via the shared
 /// `summarize_map_issues` summarizer plus per-issue lines in the server
 /// format. Warn-only by default — never aborts startup: dev maps
 /// intentionally fail `BorderOpen` (jumpable lip, zone containment), so
@@ -598,13 +623,11 @@ fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
 /// `'[client] strict map validation failed: {summary}'` so a shipped
 /// client refuses to load an invalid map instead of meshing it. Strict
 /// now covers the full spawn set: a bad remote join spawn fails strict
-/// client boot too, not just spawn #0. Non-strict logging is unchanged.
-fn log_startup_map_validation(grid: &VoxelGrid, spawns: &[Vec3]) {
-    let issues = tools::mapcheck::validate_map(
-        grid,
-        spawns,
-        &tools::mapcheck::MapValidationConfig::default(),
-    );
+/// client boot too, not just spawn #0 — and likewise a bad embedded
+/// loot point (loot errors included in the verdict, unchanged
+/// warn-only behaviour otherwise). Non-strict logging is unchanged.
+fn log_startup_map_validation(grid: &VoxelGrid, spawns: &[Vec3], loot: &[Vec3]) {
+    let issues = validate_startup_map_with_loot(grid, spawns, loot);
     let summary = tools::mapcheck::summarize_map_issues(&issues);
     let strict = tools::mapcheck::strict_validation_enabled();
     let fail = tools::mapcheck::strict_should_fail(&issues, strict);
@@ -659,10 +682,14 @@ pub fn install(app: &mut App) {
     let starter_id = weapon.id.clone();
     let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
     ammo_by_weapon.insert(starter_id.clone(), ammo);
-    // One shared construction for grid + BRMP embedded spawns (the
-    // spawn set is empty in generated modes): install never builds
-    // the active map twice, on any mode.
-    let (grid_map, embedded_spawns) = shared::voxel::build_active_map_with_spawns();
+    // One shared construction for grid + BRMP embedded spawns + loot
+    // (both embedded sets are empty in generated modes): install
+    // never builds the active map twice, on any mode. This is the
+    // `and_loot` variant of the former `build_active_map_with_spawns`
+    // call (which delegated here and discarded the loot), so the
+    // local-spawn derivation below is unchanged single-construction.
+    let (grid_map, embedded_spawns, embedded_loot) =
+        shared::voxel::build_active_map_with_spawns_and_loot();
     let grid = Arc::new(grid_map);
     // Initial spawn from the shared source of truth (see
     // `local_spawn_on_grid`): fixed -> LOCAL_SPAWN (32, 1, 32)
@@ -674,15 +701,18 @@ pub fn install(app: &mut App) {
     let spawn_pos = local_spawn_on_grid(&grid, &embedded_spawns);
     // Once-per-startup map validation over the SAME full spawn set the
     // server validates (see `validation_spawns_on_grid`), derived from
-    // the grid + embedded spawns above — no second active-map build.
-    // Count source: this install's `cfg` (`Config::default()` at the
-    // top of `install`; `cfg.max_players` = 20 today, matching
-    // `data/config.ron`, which the server loads live). In BRMP mode
-    // with embedded spawns the validated set is that embedded set
-    // (snapped) and the count does not apply, exactly as server-side.
-    // Warn-only by default; under opt-in BR_MAP_STRICT the helper
-    // panics on errors so a shipped client refuses an invalid map at
-    // load — now over every join spawn, not just the local one.
+    // the grid + embedded spawns above, plus the SAME as-authored
+    // embedded loot set the server validates (from the single
+    // construction above; empty in generated modes) — no second
+    // active-map build. Count source: this install's `cfg`
+    // (`Config::default()` at the top of `install`; `cfg.max_players`
+    // = 20 today, matching `data/config.ron`, which the server loads
+    // live). In BRMP mode with embedded spawns the validated spawn
+    // set is that embedded set (snapped) and the count does not
+    // apply, exactly as server-side. Warn-only by default; under
+    // opt-in BR_MAP_STRICT the helper panics on errors (loot errors
+    // included) so a shipped client refuses an invalid map at load —
+    // now over every join spawn, not just the local one.
     let validation_kind = if shared::voxel::brmp_map_path().is_some() {
         None
     } else {
@@ -690,7 +720,7 @@ pub fn install(app: &mut App) {
     };
     let validation_spawns =
         validation_spawns_on_grid(&grid, validation_kind, &embedded_spawns, cfg.max_players);
-    log_startup_map_validation(&grid, &validation_spawns);
+    log_startup_map_validation(&grid, &validation_spawns, &embedded_loot);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -2516,6 +2546,95 @@ mod tests {
         for &p in &spawns {
             assert_spawn_feet_on_grid(&grid, p);
         }
+    }
+
+    /// Small border-closed arena for startup-loot tests (mirrors the
+    /// server arena in `sim.rs`): 16x8x16 voxels, floor at y=0
+    /// (surface 0.25 m), perimeter walls solid for all y (so no
+    /// `BorderOpen` error can mask the loot verdict).
+    fn startup_loot_arena() -> VoxelGrid {
+        let mut grid = VoxelGrid::empty(IVec3::new(16, 8, 16));
+        grid.fill_box(IVec3::new(0, 0, 0), IVec3::new(15, 0, 15), 1);
+        for (min, max) in [
+            (IVec3::new(0, 0, 0), IVec3::new(15, 7, 0)),
+            (IVec3::new(0, 0, 15), IVec3::new(15, 7, 15)),
+            (IVec3::new(0, 0, 0), IVec3::new(0, 7, 15)),
+            (IVec3::new(15, 0, 0), IVec3::new(15, 7, 15)),
+        ] {
+            grid.fill_box(min, max, 1);
+        }
+        grid
+    }
+
+    fn is_loot_kind(kind: tools::mapcheck::MapIssueKind) -> bool {
+        matches!(
+            kind,
+            tools::mapcheck::MapIssueKind::LootOutOfBounds
+                | tools::mapcheck::MapIssueKind::LootInsideSolid
+                | tools::mapcheck::MapIssueKind::LootNoGround
+        )
+    }
+
+    #[test]
+    fn startup_validation_with_loot_snapped_valid_loot_has_no_loot_issues() {
+        // Pure helper (no install/Bevy app): loot authored at the
+        // snapped height (floor surface 0.25 m + 0.5 m = 0.75 m) is
+        // clean, and empty loot (generated modes) is exactly
+        // spawns-only validation.
+        let grid = startup_loot_arena();
+        let spawns = [Vec3::new(2.0, 0.25, 2.0)];
+        let snapped_valid = [Vec3::new(2.0, 0.75, 2.0)];
+        let issues = validate_startup_map_with_loot(&grid, &spawns, &snapped_valid);
+        assert!(
+            issues.iter().all(|i| !is_loot_kind(i.kind)),
+            "snapped-valid loot must produce no loot issues: {issues:?}"
+        );
+        assert_eq!(
+            validate_startup_map_with_loot(&grid, &spawns, &[]),
+            tools::mapcheck::validate_map(
+                &grid,
+                &spawns,
+                &tools::mapcheck::MapValidationConfig::default(),
+            ),
+            "empty loot must match spawns-only validation"
+        );
+    }
+
+    #[test]
+    fn startup_validation_with_loot_flags_authored_inside_solid() {
+        // Pins the raw-vs-snapped decision, client mirror of the
+        // server test: the authored point sits inside the floor
+        // solid (cell y=0), which the server snap would relocate to
+        // the valid snapped position (2.0, 0.75, 2.0). Client
+        // startup validates the AS-AUTHORED embedded set (the same
+        // set the server validates), so `LootInsideSolid` fires as
+        // a suffix and fails strict composition.
+        let grid = startup_loot_arena();
+        let spawns = [Vec3::new(2.0, 0.25, 2.0)];
+        let authored_inside_solid = [Vec3::new(2.0, 0.0, 2.0)];
+        let issues = validate_startup_map_with_loot(&grid, &spawns, &authored_inside_solid);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == tools::mapcheck::MapIssueKind::LootInsideSolid),
+            "expected LootInsideSolid in composed startup issues: {issues:?}"
+        );
+        let first_loot = issues
+            .iter()
+            .position(|i| is_loot_kind(i.kind))
+            .expect("loot issue present");
+        assert!(
+            issues[first_loot..].iter().all(|i| is_loot_kind(i.kind)),
+            "loot issues must be a suffix (PR #133 ordering): {issues:?}"
+        );
+        assert!(
+            tools::mapcheck::strict_should_fail(&issues, true),
+            "strict mode must fail on a loot error: {issues:?}"
+        );
+        assert!(
+            !tools::mapcheck::strict_should_fail(&issues, false),
+            "non-strict (warn-only) mode must not fail: {issues:?}"
+        );
     }
 
     #[test]

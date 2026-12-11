@@ -279,10 +279,38 @@ pub fn build_server_world_with_spawns_and_loot() -> (VoxelGrid, Option<Vec<Vec3>
 
 /// Startup map validation with the default `tools::mapcheck` config.
 /// See `docs/MAP.md` for the rules and the dev-map `BorderOpen` pin.
+/// Loot-less form: exactly [`validate_startup_map_with_loot`] with an
+/// empty loot slice (which is exactly `tools::mapcheck::validate_map`).
 pub fn validate_startup_map(grid: &VoxelGrid, spawns: &[Vec3]) -> Vec<tools::mapcheck::MapIssue> {
-    tools::mapcheck::validate_map(
+    validate_startup_map_with_loot(grid, spawns, &[])
+}
+
+/// [`validate_startup_map`] plus embedded-loot validation, via
+/// `tools::mapcheck::validate_map_with_loot` (spawn/structure issues
+/// first, loot issues appended after, matching PR #133 ordering).
+///
+/// `loot` is the **as-authored** embedded set (`brmp_loot_points`,
+/// unsnapped) — deliberately NOT the snapped positions the server
+/// places (`snap_loot_to_grid` discards authored Y and yields
+/// surface + 0.5 m, whose cell is always 3 voxels above the top
+/// solid, so `LootInsideSolid`/`LootNoGround` could never fire on
+/// the snapped set). Validating as authored is the authoring gate
+/// `validate_loot_points` was designed as (PR #133; see
+/// `docs/MAP.md`): a point authored inside solid, out of bounds, or
+/// floating >1 m above any surface is flagged here instead of being
+/// silently relocated by the snap to whatever tops its column.
+/// Spawns keep their existing snapped-set validation in `build`
+/// (existing behaviour, unchanged); the asymmetry is intentional
+/// and documented in `docs/MAP.md`.
+pub fn validate_startup_map_with_loot(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+    loot: &[Vec3],
+) -> Vec<tools::mapcheck::MapIssue> {
+    tools::mapcheck::validate_map_with_loot(
         grid,
         spawns,
+        loot,
         &tools::mapcheck::MapValidationConfig::default(),
     )
 }
@@ -303,7 +331,21 @@ pub fn log_startup_map_validation(
     grid: &VoxelGrid,
     spawns: &[Vec3],
 ) -> Vec<tools::mapcheck::MapIssue> {
-    let issues = validate_startup_map(grid, spawns);
+    log_startup_map_validation_with_loot(grid, spawns, &[])
+}
+
+/// [`log_startup_map_validation`] over spawns plus the as-authored
+/// embedded loot set (see [`validate_startup_map_with_loot`] for the
+/// raw-vs-snapped decision). Logging and strict (`BR_MAP_STRICT`)
+/// semantics are unchanged: every issue (loot errors included) is
+/// logged with the same format, and in strict mode any
+/// error-severity issue — loot included — panics fail-fast at boot.
+pub fn log_startup_map_validation_with_loot(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+    loot: &[Vec3],
+) -> Vec<tools::mapcheck::MapIssue> {
+    let issues = validate_startup_map_with_loot(grid, spawns, loot);
     let summary = tools::mapcheck::summarize_map_issues(&issues);
     let strict = tools::mapcheck::strict_validation_enabled();
     let fail = tools::mapcheck::strict_should_fail(&issues, strict);
@@ -854,13 +896,21 @@ impl ServerSim {
             brmp_loot_points.as_deref().unwrap_or(&[]),
         );
         // Startup validation (docs/MAP.md): warn-only by default
-        // logging mapcheck issues for the snapped join spawns; under
-        // opt-in BR_MAP_STRICT the log fn panics on errors (shipped
-        // maps fail fast at boot — see log_startup_map_validation).
-        // In BRMP mode with embedded spawns the validated set is that
-        // same embedded set (snapped), not `max_players` spiral
-        // points; every other mode validates the `max_players`
-        // derivation exactly as before.
+        // logging mapcheck issues for the snapped join spawns plus,
+        // in BRMP mode, the as-authored embedded loot points
+        // (`brmp_loot_points` verbatim — NOT the snapped `loot`
+        // entities above; see `validate_startup_map_with_loot` for
+        // the raw-vs-snapped decision); under opt-in BR_MAP_STRICT
+        // the log fn panics on errors, loot errors included
+        // (shipped maps fail fast at boot — see
+        // log_startup_map_validation_with_loot). In BRMP mode with
+        // embedded spawns the validated spawn set is that same
+        // embedded set (snapped), not `max_players` spiral points;
+        // every other mode validates the `max_players` derivation
+        // exactly as before. `brmp_loot_points` is `None`/empty in
+        // generated modes and for files embedding no loot, so those
+        // modes validate no loot (derived loot is not validated,
+        // matching mapcheck `--active` on generated kinds).
         let startup_spawns: Vec<Vec3> = match &brmp_spawn_points {
             Some(embedded) if !embedded.is_empty() => embedded
                 .iter()
@@ -875,7 +925,11 @@ impl ServerSim {
                 })
                 .collect(),
         };
-        let _ = log_startup_map_validation(&world, &startup_spawns);
+        let _ = log_startup_map_validation_with_loot(
+            &world,
+            &startup_spawns,
+            brmp_loot_points.as_deref().unwrap_or(&[]),
+        );
         Self {
             cfg,
             world,
@@ -2989,6 +3043,97 @@ mod tests {
         assert_eq!(
             log_startup_map_validation(&grid, &spawns).len(),
             issues.len()
+        );
+    }
+
+    /// Small border-closed arena for startup-loot tests: 16x8x16
+    /// voxels, floor at y=0 (surface 0.25 m), perimeter walls solid
+    /// for all y (so no `BorderOpen` error can mask the loot verdict
+    /// under strict composition).
+    fn startup_loot_arena() -> VoxelGrid {
+        let mut grid = VoxelGrid::empty(glam::IVec3::new(16, 8, 16));
+        grid.fill_box(glam::IVec3::new(0, 0, 0), glam::IVec3::new(15, 0, 15), 1);
+        for (min, max) in [
+            (glam::IVec3::new(0, 0, 0), glam::IVec3::new(15, 7, 0)),
+            (glam::IVec3::new(0, 0, 15), glam::IVec3::new(15, 7, 15)),
+            (glam::IVec3::new(0, 0, 0), glam::IVec3::new(0, 7, 15)),
+            (glam::IVec3::new(15, 0, 0), glam::IVec3::new(15, 7, 15)),
+        ] {
+            grid.fill_box(min, max, 1);
+        }
+        grid
+    }
+
+    fn is_loot_kind(kind: tools::mapcheck::MapIssueKind) -> bool {
+        matches!(
+            kind,
+            tools::mapcheck::MapIssueKind::LootOutOfBounds
+                | tools::mapcheck::MapIssueKind::LootInsideSolid
+                | tools::mapcheck::MapIssueKind::LootNoGround
+        )
+    }
+
+    #[test]
+    fn startup_validation_with_loot_snapped_valid_loot_has_no_loot_issues() {
+        // Pure helper (no Sim::build): loot authored at the snapped
+        // height (floor surface 0.25 m + 0.5 m = 0.75 m, cell 3
+        // voxels above the top solid) is clean, and an empty loot
+        // slice is exactly the spawns-only validation (generated
+        // modes unchanged).
+        let grid = startup_loot_arena();
+        let spawns = [Vec3::new(2.0, 0.25, 2.0)];
+        let snapped_valid = [Vec3::new(2.0, 0.75, 2.0)];
+        let issues = validate_startup_map_with_loot(&grid, &spawns, &snapped_valid);
+        assert!(
+            issues.iter().all(|i| !is_loot_kind(i.kind)),
+            "snapped-valid loot must produce no loot issues: {issues:?}"
+        );
+        assert_eq!(
+            validate_startup_map_with_loot(&grid, &spawns, &[]),
+            validate_startup_map(&grid, &spawns),
+            "empty loot must match spawns-only validation"
+        );
+    }
+
+    #[test]
+    fn startup_validation_with_loot_flags_authored_inside_solid_despite_snap() {
+        // Pins the raw-vs-snapped decision (docs/MAP.md): the
+        // authored point sits inside the floor solid (cell y=0),
+        // which `snap_loot_to_grid` would silently relocate to the
+        // valid snapped position (2.0, 0.75, 2.0). Startup validates
+        // the AS-AUTHORED point, so `LootInsideSolid` fires, is
+        // appended after every spawn/structure issue, and fails
+        // strict composition (warn-only when strict is off).
+        let grid = startup_loot_arena();
+        let spawns = [Vec3::new(2.0, 0.25, 2.0)];
+        let authored_inside_solid = [Vec3::new(2.0, 0.0, 2.0)];
+        assert_eq!(
+            snap_loot_to_grid(&grid, authored_inside_solid[0]),
+            Vec3::new(2.0, 0.75, 2.0),
+            "precondition: the server snap would relocate this point"
+        );
+        let issues = validate_startup_map_with_loot(&grid, &spawns, &authored_inside_solid);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == tools::mapcheck::MapIssueKind::LootInsideSolid),
+            "expected LootInsideSolid in composed startup issues: {issues:?}"
+        );
+        let first_loot = issues
+            .iter()
+            .position(|i| is_loot_kind(i.kind))
+            .expect("loot issue present");
+        assert!(
+            issues[first_loot..].iter().all(|i| is_loot_kind(i.kind)),
+            "loot issues must be a suffix (PR #133 ordering): {issues:?}"
+        );
+        assert!(
+            tools::mapcheck::strict_should_fail(&issues, true),
+            "strict mode must fail on a loot error: {issues:?}"
+        );
+        assert!(
+            !tools::mapcheck::strict_should_fail(&issues, false),
+            "non-strict (warn-only) mode must not fail: {issues:?}"
         );
     }
 
