@@ -1537,6 +1537,36 @@ mod tests {
     }
 
     #[test]
+    fn slide_jump_caps_horizontal_speed_and_clears_slide() {
+        // Jumping out of a slide first caps horizontal speed at
+        // sprint * slide_jump_cap_mult, clears slide timer/boost,
+        // then applies jump velocity (gravity already subtracted
+        // for this tick), ending airborne.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let cap = cfg.sprint_speed * cfg.slide_jump_cap_mult;
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = cap;
+        s.vel = Vec3::new(0.0, 0.0, -10.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert!((hs(&out) - cap).abs() < 1e-4, "hs {} want {cap}", hs(&out));
+        assert!(
+            (out.vel.y - (cfg.jump_speed() - cfg.gravity * dt)).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            cfg.jump_speed() - cfg.gravity * dt
+        );
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
