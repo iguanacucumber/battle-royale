@@ -31,7 +31,9 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   unused (grid empty). Only the first SIZE/XYZI model is imported.
   Imports are allocation-capped (`MAX_VOXEL_IMPORT_CELLS` = 128M cells,
   covering the 400 m map); an oversized SIZE is a typed `InvalidSize`
-  error before any grid allocation.
+  error before any grid allocation. Chunk nesting is likewise capped
+  (`MAX_VOXEL_CHUNK_DEPTH` = 32, typed `TooDeep`) so crafted deep
+  nesting cannot overflow the recursive walker stack.
   Optional `vox <path> <out.dump|.brmp>` writes the grid as a tools dump
   (for `mapcheck`) or, by `.brmp` extension, as BRMP v1 with the full
   palette (loadable via `BR_MAP_FILE`, validated by `mapcheck`).
