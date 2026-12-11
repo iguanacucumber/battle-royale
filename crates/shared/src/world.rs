@@ -489,6 +489,11 @@ mod tests {
         assert!(w.raycast(origin, Vec3::Y, 10.0).is_none());
         assert!(w.raycast(origin, Vec3::ZERO, 10.0).is_none());
         assert!(w.raycast(origin, Vec3::X, 0.0).is_none());
+        // Guard branches: negative/NaN range and NaN direction
+        // (normalize_or_zero collapses NaN to ZERO) all miss.
+        assert!(w.raycast(origin, Vec3::X, -1.0).is_none());
+        assert!(w.raycast(origin, Vec3::X, f32::NAN).is_none());
+        assert!(w.raycast(origin, Vec3::NAN, 10.0).is_none());
     }
 
     #[test]
