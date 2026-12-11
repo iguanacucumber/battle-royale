@@ -137,6 +137,12 @@ over the <1500 budget below — chunk streaming/LOD/culling (in flight
 in the client) is what brings per-frame calls down, and that remains
 to be measured on target hardware.
 
+Generation/memory cost (large400 smoke, PR #33, debug dev machine):
+4,005.9 ms construction (excludes stats/BRMP encode) and a
+245,760,000-byte grid payload (122,880,000 voxel bytes +
+122,880,000 no-grapple flag bytes). Treat these as dev-machine
+floors for 400 m startup time/RAM budgeting, not target claims.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |
