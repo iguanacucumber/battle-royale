@@ -2566,6 +2566,40 @@ mod tests {
     }
 
     #[test]
+    fn mantling_blocks_slide_restart() {
+        // Slide start requires !mantling: a mantling body at sprint
+        // speed with slide held does not restart a slide — the
+        // mantle timer just ticks down and boost storage (ledge
+        // top) is untouched while creep velocity runs.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.move_state = MoveState::Mantling;
+        s.slide_timer = 0.3;
+        s.slide_boost_speed = 2.0;
+        s.grounded = true;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        inp.slide = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert!((out.slide_timer - (0.3 - dt)).abs() < 1e-6);
+        assert_eq!(out.slide_boost_speed, 2.0);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, -0.6);
+        assert!(
+            (out.vel.y - (1.0 / (0.3 - dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            1.0 / (0.3 - dt)
+        );
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Mantling);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
