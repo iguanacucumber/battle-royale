@@ -211,10 +211,7 @@ pub fn build_server_world() -> VoxelGrid {
 
 /// Startup map validation with the default `tools::mapcheck` config.
 /// See `docs/MAP.md` for the rules and the dev-map `BorderOpen` pin.
-pub fn validate_startup_map(
-    grid: &VoxelGrid,
-    spawns: &[Vec3],
-) -> Vec<tools::mapcheck::MapIssue> {
+pub fn validate_startup_map(grid: &VoxelGrid, spawns: &[Vec3]) -> Vec<tools::mapcheck::MapIssue> {
     tools::mapcheck::validate_map(
         grid,
         spawns,
@@ -2064,8 +2061,14 @@ impl ServerSim {
     }
 
     /// Spawn (pos, yaw) for a join-order index on the active grid:
-    /// test/procedural maps use the historic plateau spiral; large400
-    /// spirals wider (<=48 m) around the map centre. Callers snap Y.
+    /// large400 spirals wider (<=48 m) around the map centre; generated
+    /// 64 m maps use the shared unified spawns
+    /// (`shared::voxel::spawn_points_on_grid` — fixed golden spiral, or
+    /// mapgen plateau points under `BR_MAP=procedural`, spawn #0
+    /// `(32, 1, 32)` fixed / `(33.875, 3.25, 26.875)` procedural);
+    /// BRMP-file maps keep the historic fixed-centre spiral. Callers
+    /// snap Y (idempotent on the shared branch, which already snaps) —
+    /// including the warn-only startup validation in `Self::build`.
     fn spawn_pos_yaw_impl(world: &VoxelGrid, index: usize) -> (Vec3, f32) {
         if is_large_grid(world) {
             let centre = zone_centre_for(world);
@@ -2081,6 +2084,15 @@ impl ServerSim {
                 centre.z + angle.sin() * radius,
             );
             let to_centre = centre - pos;
+            (pos, (-to_centre.x).atan2(-to_centre.z))
+        } else if shared::voxel::brmp_map_path().is_none() {
+            let kind = if shared::voxel::procedural_map_enabled() {
+                shared::voxel::ActiveMapKind::Procedural
+            } else {
+                shared::voxel::ActiveMapKind::Fixed
+            };
+            let pos = shared::voxel::spawn_points_on_grid(world, kind, index + 1)[index];
+            let to_centre = zone_centre_for(world) - pos;
             (pos, (-to_centre.x).atan2(-to_centre.z))
         } else {
             spawn_position_for(index)
@@ -2817,11 +2829,75 @@ mod tests {
             "{issues:?}"
         );
         assert!(
-            issues.iter().all(|i| i.kind == tools::mapcheck::MapIssueKind::BorderOpen),
+            issues
+                .iter()
+                .all(|i| i.kind == tools::mapcheck::MapIssueKind::BorderOpen),
             "expected only BorderOpen on the fixed dev map: {issues:?}"
         );
         // The logging wrapper returns the same verdict.
-        assert_eq!(log_startup_map_validation(&grid, &spawns).len(), issues.len());
+        assert_eq!(
+            log_startup_map_validation(&grid, &spawns).len(),
+            issues.len()
+        );
+    }
+
+    #[test]
+    fn spawn_zero_matches_shared_fixed_derivation() {
+        use shared::voxel::ActiveMapKind;
+
+        // Pure shared path (env-independent): fixed spawn #0 on the
+        // fixed grid is exactly (32, 1, 32), and the legacy pure spiral
+        // agrees with the shared fixed-points formula.
+        let grid = shared::voxel::build_map_for_kind(ActiveMapKind::Fixed);
+        assert_eq!(
+            shared::voxel::spawn_points_on_grid(&grid, ActiveMapKind::Fixed, 1)[0],
+            Vec3::new(32.0, 1.0, 32.0)
+        );
+        assert_eq!(spawn_position_for(0).0, Vec3::new(32.0, 1.0, 32.0));
+        assert_eq!(
+            spawn_position_for(3).0,
+            shared::voxel::fixed_spawn_points(4)[3]
+        );
+        // Live impl path (default fixed test env, no BRMP file): the
+        // same derivation the warn-only startup validation snaps in
+        // `Self::build`, with the legacy centre yaw preserved verbatim.
+        let (pos, yaw) = ServerSim::spawn_pos_yaw_impl(&grid, 0);
+        assert_eq!(snap_spawn_to_grid(&grid, pos), Vec3::new(32.0, 1.0, 32.0));
+        assert_eq!(yaw, (-0.0f32).atan2(-0.0f32));
+    }
+
+    #[test]
+    fn spawn_points_procedural_matches_mapgen() {
+        use shared::voxel::ActiveMapKind;
+
+        // Pure shared path (env-independent; the live impl delegates
+        // here under BR_MAP=procedural): procedural spawns are the
+        // mapgen points for the shared seed, snapped onto the
+        // procedural grid (identity snap — same solid set).
+        let grid = shared::voxel::build_map_for_kind(ActiveMapKind::Procedural);
+        let pts = shared::voxel::spawn_points_on_grid(&grid, ActiveMapKind::Procedural, 20);
+        assert_eq!(pts.len(), 20);
+        assert_eq!(pts[0], Vec3::new(33.875, 3.25, 26.875));
+        assert_eq!(
+            pts,
+            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
+        );
+    }
+
+    #[test]
+    fn joined_players_spawn_on_shared_points() {
+        // Default (fixed) test env, like the rest of this suite: player
+        // 0 sits exactly at the shared fixed spawn #0, player 1 at the
+        // shared fixed spawn #1.
+        let (sim, ids) = sim_with(2);
+        assert_eq!(
+            sim.player(ids[0]).unwrap().state.pos,
+            Vec3::new(32.0, 1.0, 32.0)
+        );
+        assert_eq!(
+            sim.player(ids[1]).unwrap().state.pos,
+            shared::voxel::fixed_spawn_points(2)[1]
+        );
     }
 
     fn input(seq: u32) -> PlayerInput {
