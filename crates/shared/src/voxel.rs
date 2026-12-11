@@ -121,6 +121,46 @@ impl VoxelGrid {
         .any(|&d| self.get(v + d) == 0)
     }
 
+    /// Exact exposed-face count over the whole grid: every non-empty
+    /// voxel contributes one face per empty/out-of-grid face neighbour
+    /// (the naive mesher's face count; greedy meshing emits fewer).
+    /// Fast slice-indexing path for well-formed storage; 0 on
+    /// empty/degenerate grids and on malformed storage (length != dims
+    /// product), never panicking on inconsistent grids.
+    pub fn exposed_face_count(&self) -> u64 {
+        let (dx, dy, dz) = (self.dims.x.max(0), self.dims.y.max(0), self.dims.z.max(0));
+        if dx == 0 || dy == 0 || dz == 0 || self.voxels.is_empty() {
+            return 0;
+        }
+        let expected = (dx as usize)
+            .checked_mul(dy as usize)
+            .and_then(|xy| xy.checked_mul(dz as usize));
+        if expected != Some(self.voxels.len()) {
+            // Malformed storage: `get` indexing would panic, so report
+            // 0 faces rather than guessing (callers validate lengths).
+            return 0;
+        }
+        let (dxu, dyu) = (dx as usize, dy as usize);
+        let mut faces = 0u64;
+        for z in 0..dz as usize {
+            for y in 0..dyu {
+                let row = z * dxu * dyu + y * dxu;
+                for x in 0..dxu {
+                    if self.voxels[row + x] == 0 {
+                        continue;
+                    }
+                    faces += u64::from(x == 0 || self.voxels[row + x - 1] == 0);
+                    faces += u64::from(x + 1 == dxu || self.voxels[row + x + 1] == 0);
+                    faces += u64::from(y == 0 || self.voxels[row - dxu + x] == 0);
+                    faces += u64::from(y + 1 == dyu || self.voxels[row + dxu + x] == 0);
+                    faces += u64::from(z == 0 || self.voxels[row - dxu * dyu + x] == 0);
+                    faces += u64::from(z + 1 == dz as usize || self.voxels[row + dxu * dyu + x] == 0);
+                }
+            }
+        }
+        faces
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -637,6 +677,25 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn exposed_face_count_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        assert_eq!(g.exposed_face_count(), 0);
+        g.set(IVec3::new(1, 1, 1), 1);
+        assert_eq!(g.exposed_face_count(), 6);
+        g.set(IVec3::new(2, 1, 1), 1);
+        assert_eq!(g.exposed_face_count(), 10);
+        let mut block = VoxelGrid::empty(IVec3::new(5, 5, 5));
+        block.fill_box(IVec3::new(1, 1, 1), IVec3::new(3, 3, 3), 1);
+        assert_eq!(block.exposed_face_count(), 54);
+        // Malformed storage (voxels shorter than dims): reports 0,
+        // never panics (get() indexing would be out of range).
+        let mut bad = VoxelGrid::empty(IVec3::new(2, 2, 2));
+        bad.voxels.truncate(3);
+        bad.no_grapple.truncate(3);
+        assert_eq!(bad.exposed_face_count(), 0);
     }
 
     #[test]

@@ -192,56 +192,9 @@ fn exposed_faces_at(grid: &VoxelGrid, coord: IVec3) -> u64 {
 /// Exact exposed-face count over the whole grid: every non-empty
 /// voxel contributes one face per empty/out-of-grid face neighbour.
 /// This is the naive mesher's face count (no greedy merging).
+/// Delegates to [`VoxelGrid::exposed_face_count`] (shared impl).
 pub fn exposed_face_count(grid: &VoxelGrid) -> u64 {
-    let (dx, dy, dz) = (grid.dims.x.max(0), grid.dims.y.max(0), grid.dims.z.max(0));
-    if dx == 0 || dy == 0 || dz == 0 || grid.voxels.is_empty() {
-        return 0;
-    }
-    // Neighbour emptiness via direct slice indexing (bounds are the
-    // grid dims; storage is assumed well-formed, as in VoxelGrid::get's
-    // callers). Falls back to 0 faces on a malformed grid rather than
-    // indexing out of the slice.
-    let n = grid.voxels.len();
-    let expected = (dx as usize)
-        .checked_mul(dy as usize)
-        .and_then(|xy| xy.checked_mul(dz as usize));
-    if expected != Some(n) {
-        // Malformed storage: use the bounds-checked accessors instead.
-        let mut faces = 0;
-        for z in 0..dz {
-            for y in 0..dy {
-                for x in 0..dx {
-                    let c = IVec3::new(x, y, z);
-                    if grid.get(c) != 0 {
-                        faces += exposed_faces_at(grid, c);
-                    }
-                }
-            }
-        }
-        return faces;
-    }
-    let (dxu, dyu) = (dx as usize, dy as usize);
-    let mut faces = 0u64;
-    for z in 0..dz as usize {
-        for y in 0..dyu {
-            let row = z * dxu * dyu + y * dxu;
-            for x in 0..dxu {
-                if grid.voxels[row + x] == 0 {
-                    continue;
-                }
-                // -x / +x
-                faces += u64::from(x == 0 || grid.voxels[row + x - 1] == 0);
-                faces += u64::from(x + 1 == dxu || grid.voxels[row + x + 1] == 0);
-                // -y / +y
-                faces += u64::from(y == 0 || grid.voxels[row - dxu + x] == 0);
-                faces += u64::from(y + 1 == dyu || grid.voxels[row + dxu + x] == 0);
-                // -z / +z
-                faces += u64::from(z == 0 || grid.voxels[row - dxu * dyu + x] == 0);
-                faces += u64::from(z + 1 == dz as usize || grid.voxels[row + dxu * dyu + x] == 0);
-            }
-        }
-    }
-    faces
+    grid.exposed_face_count()
 }
 
 /// Exposed faces contributed by the voxels inside one chunk. Neighbours
