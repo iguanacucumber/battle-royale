@@ -99,8 +99,10 @@
   pass is likewise clean on shared (#173), tools (#172) and server
   (#174); the client `--all-targets` pass is clean outside
   chunk_stream (#203), with its chunk_stream subset being cleared
-  separately. New warnings in these crates should be fixed in the
-  introducing PR, not suppressed wholesale.
+  separately. Formatting is likewise canonical: `cargo fmt --all
+  -- --check` exits clean workspace-wide (PR #215). New warnings
+  in these crates should be fixed in the introducing PR, not
+  suppressed wholesale.
 - **Allocation caps on untrusted dims**: `VoxelGrid::empty` caps at
   `MAX_GRID_CELLS` (256M cells; above → empty storage, and the
   length-safe accessors read empty), BRMP decode rejects dims above
