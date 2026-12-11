@@ -687,8 +687,8 @@ mod tests {
         voxels[300..400].fill(2);
         voxels[500..503].fill(3);
         let mut no_grapple = vec![false; 512];
-        for i in 0..10 {
-            no_grapple[i] = true; // crosses the first byte boundary (bit 8)
+        for flag in no_grapple.iter_mut().take(10) {
+            *flag = true; // crosses the first byte boundary (bit 8)
         }
         for i in [255usize, 256, 257, 511] {
             no_grapple[i] = true;
@@ -718,7 +718,7 @@ mod tests {
             vec![
                 [0.0, 0.25, -1.234],
                 [12.345, 2.5, 100.001],
-                [-0.004, 0.0, 3.14159],
+                [-0.004, 0.0, std::f32::consts::PI],
             ],
         )
     }
