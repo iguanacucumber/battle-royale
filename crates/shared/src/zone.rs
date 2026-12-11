@@ -196,4 +196,29 @@ mod tests {
         assert!(z.is_outside(Vec3::new(10.0 + 50.01, 0.0, -20.0)));
         assert!(!z.is_outside(Vec3::new(10.0 + 49.99, 0.0, -20.0)));
     }
+
+    #[test]
+    fn huge_dt_hits_iteration_guard() {
+        // One absurd finite dt would span ~11M intervals; the loop cap
+        // stops at 100k stages instead of spinning, leaving the radius
+        // parked at the end radius with timer still backed up.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        z.update(1e9, &cfg);
+        assert_eq!(z.stage, 100_000);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert_eq!(z.current_radius, cfg.zone_end_radius);
+        assert!(z.timer_s >= cfg.zone_shrink_interval_s);
+    }
+
+    #[test]
+    fn nan_position_is_not_outside() {
+        // NaN XZ distance compares false against the radius, so a
+        // non-finite position reads as inside (no zone damage);
+        // +inf distance is outside as expected.
+        let cfg = Config::default();
+        let z = ZoneState::new(&cfg, Vec3::ZERO);
+        assert!(!z.is_outside(Vec3::NAN));
+        assert!(z.is_outside(Vec3::new(f32::INFINITY, 0.0, 0.0)));
+    }
 }
