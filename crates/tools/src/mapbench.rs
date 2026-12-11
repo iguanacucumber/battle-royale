@@ -51,12 +51,15 @@
 //!   chunks) needs the nonempty chunk coords, so `fixed`/`procedural`
 //!   build their cheap 64 m grids in stream-sim mode (via
 //!   [`build_map`] + [`per_chunk_stats`] coords) and `active` builds
-//!   its env-selected grid as before. Only explicit `large400` stays
-//!   dims-only via [`sim_dims_for_kind`] — building its ~246 MB /
-//!   seconds-long grid just for truth would defeat the dims-only fast
-//!   path — so its nonempty-aware fields are positional-only null
-//!   (see [`StreamSimGridReport`]). Positional results are identical
-//!   on either path (same dims give the same chunk grid).
+//!   its env-selected grid as before. Explicit `large400` stays
+//!   grid-free via [`sim_dims_for_kind`] but now gets its truth from
+//!   a [`VoxelGrid`]-free [`nonempty_chunk_set_via_voxel_at`] scan
+//!   (with `generate_large_map`'s resampling) instead of building
+//!   its ~246 MB grid — so its nonempty-aware fields are numbers
+//!   too. Positional results are identical on either path (same
+//!   dims give the same chunk grid); only the `nonempty_*` fields
+//!   differ between truth-supplied and dims-only
+//!   ([`stream_sim_for_dims`]) reports.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -65,7 +68,8 @@ use glam::{IVec3, Vec3};
 use shared::map_format::{MapData, encode_map};
 use shared::voxel::{ActiveMapKind, build_map_for_kind};
 use shared::{
-    CHUNK_SIZE, TEST_MAP_DIMS, VOXEL_SIZE, VoxelGrid, build_active_map, procedural_map_enabled,
+    CHUNK_SIZE, TEST_MAP_DIMS, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, build_active_map,
+    procedural_map_enabled,
 };
 
 /// Map name used for the BRMP size estimate (fixed so sizes are
@@ -82,10 +86,10 @@ usage: tools mapbench [--json] [--chunks|--stream-sim] [active|fixed|procedural|
               centre-row camera path; combinable with `--json`, not
               with `--chunks`; `all` runs fixed+procedural sequentially.
               Also reports a nonempty-aware bound (managed ∩ nonempty
-              chunks) when ground truth is available: `fixed` /
-              `procedural` / `active` build their grid for it, while
-              explicit `large400` stays dims-only positional (no grid
-              built; nonempty-aware fields reported as null)
+              chunks): `fixed` / `procedural` / `active` build their
+              grid for it, while explicit `large400` stays grid-free
+              (dims from LARGE_MAP_DIMS, nonempty truth from a
+              voxel_at scan — no ~246 MB grid built)
   active      shared::build_active_map() (default; honors BR_MAP_FILE, \
 then BR_MAP=large400/procedural, else the fixed test map)
   fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
@@ -275,6 +279,117 @@ pub fn nonempty_chunk_count(grid: &VoxelGrid) -> u64 {
 /// decimated category and an upper bound for full-res bands.
 pub fn nonempty_chunk_set(grid: &VoxelGrid) -> HashSet<IVec3> {
     per_chunk_stats(grid).into_iter().map(|c| c.chunk).collect()
+}
+
+/// Nonempty-chunk set of a `mapgen` grid of `dims`, computed by
+/// scanning [`shared::mapgen::voxel_at`] directly — **without
+/// allocating a [`VoxelGrid`]** (the large400 grid's voxel +
+/// no-grapple payloads total ~246 MB). A chunk is in the set iff
+/// any voxel in it is solid (`voxel_at(...).0 != 0`), exactly the
+/// [`per_chunk_stats`] definition; the scan early-exits each chunk
+/// at its first solid voxel.
+///
+/// # Coordinate mapping (the scaling trap)
+///
+/// `voxel_at` is defined only on the small 256x48x256 test map:
+/// outside `0..MAP_WIDTH` / `0..MAP_HEIGHT` / `0..MAP_DEPTH` it
+/// returns `(0, false)` (`mapgen.rs` `voxel_at`). Calling it at raw
+/// large400 coordinates would therefore read empty for every
+/// `x >= 256` or `z >= 256`. [`shared::mapgen::generate_large_map`]
+/// does **not** fill the large grid that way: it builds the small
+/// map and resamples it, every large voxel `(x, y, z)` copying the
+/// base voxel at `(x * MAP_WIDTH / LARGE_MAP_DIMS.x, y,
+/// z * MAP_DEPTH / LARGE_MAP_DIMS.z)` (y unscaled). This helper
+/// applies that same resampling formula for arbitrary `dims`
+/// (`bx = x * MAP_WIDTH / dims.x`, `bz = z * MAP_DEPTH / dims.z`,
+/// y unchanged), so it reproduces both generated grids exactly:
+///
+/// - `dims == MAP_DIMS` (`generate_test_map`): the formula is the
+///   identity and this is a direct `voxel_at(seed, x, y, z)` scan
+///   of the coords `generate_test_map` fills from.
+/// - `dims == LARGE_MAP_DIMS` (`generate_large_map`): the formula
+///   is byte-for-byte `generate_large_map`'s own sampling.
+/// - any other `dims` is interpreted as that resampling (no other
+///   `mapgen` grid exists); the only callers are the two cases
+///   above.
+///
+/// Palette remapping does not disturb the equivalence:
+/// `build_map_for_kind` maps the procedural/large grids through
+/// `remap_mapgen_palette`, which sends 0 -> 0 and every non-zero
+/// id to a non-zero id (unknown ids fall back to stone), so
+/// "nonempty" is the same before and after the remap. Equivalence
+/// is pinned by tests against `build_map(Procedural)` (identity
+/// case) and against a resampled copy of that grid (scaled case);
+/// the large400 count is pinned against the known built-grid
+/// count (2759, from the #128 large400 smoke).
+///
+/// # Scan order and cost
+///
+/// Chunks are visited `cz, cy, cx` (as [`per_chunk_stats`] and
+/// `VoxelGrid::nonempty_chunk_count` do) and voxels inside a chunk
+/// `x` fastest, then `y`, then `z` (the [`VoxelGrid::chunk_voxels`]
+/// order), stopping at the first solid voxel. Terrain chunks hit
+/// solid at their very first voxel: terrain is solid for
+/// `y <= surface_y(...)` and `surface_y` clamps to `>= 2`, so a
+/// chunk covering `y = 0` exits after one query. Chunks above the
+/// terrain (for large400, the `y = 32..48` layer) that contain no
+/// structure must scan every voxel logically — but consecutive
+/// `x` steps usually resample the *same* base voxel, and
+/// `voxel_at` is pure, so a one-entry memo of the previous query
+/// reuses its result without changing scan order or outcome.
+/// That keeps a large400 scan to roughly one `voxel_at` call per
+/// distinct base voxel in the unscanned layer (~1M calls) instead
+/// of one per large voxel (~41M); see `docs/TOOLS.md` for the
+/// measured smoke wall time. No `surface_y` shortcut is taken:
+/// structures (tower, houses, boundary walls) sit above the
+/// terrain surface, so a surface-only test would miss chunks
+/// whose only solids are above it. Non-positive `dims` yield an
+/// empty set.
+pub fn nonempty_chunk_set_via_voxel_at(seed: u64, dims: IVec3) -> HashSet<IVec3> {
+    let mut out = HashSet::new();
+    if dims.x <= 0 || dims.y <= 0 || dims.z <= 0 {
+        return out;
+    }
+    let chunks = VoxelGrid::chunks_for_dims(dims);
+    // One-entry memo of the previous pure `voxel_at` query: the
+    // resampling repeats the same base voxel for several
+    // consecutive x steps, so this avoids recomputing it. Being the
+    // immediately previous query, it can never change a result.
+    let mut last: Option<(i32, i32, i32, u8)> = None;
+    for cz in 0..chunks.z {
+        for cy in 0..chunks.y {
+            'next_chunk: for cx in 0..chunks.x {
+                let chunk = IVec3::new(cx, cy, cz);
+                let (min, max_exclusive) = VoxelGrid::chunk_bounds(chunk);
+                let min = min.clamp(IVec3::ZERO, dims);
+                let max_exclusive = max_exclusive.clamp(IVec3::ZERO, dims);
+                // x fastest, then y, then z (`chunk_voxels` order).
+                for z in min.z..max_exclusive.z {
+                    let bz = (i64::from(z) * i64::from(shared::mapgen::MAP_DEPTH)
+                        / i64::from(dims.z)) as i32;
+                    for y in min.y..max_exclusive.y {
+                        for x in min.x..max_exclusive.x {
+                            let bx = (i64::from(x) * i64::from(shared::mapgen::MAP_WIDTH)
+                                / i64::from(dims.x)) as i32;
+                            let palette = match last {
+                                Some((lx, ly, lz, p)) if (lx, ly, lz) == (bx, y, bz) => p,
+                                _ => {
+                                    let p = shared::mapgen::voxel_at(seed, bx, y, bz).0;
+                                    last = Some((bx, y, bz, p));
+                                    p
+                                }
+                            };
+                            if palette != 0 {
+                                out.insert(chunk);
+                                continue 'next_chunk;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Sorted distinct non-zero palette ids actually used by `grid`.
@@ -630,7 +745,8 @@ pub fn render_json_array(objects: &[String]) -> String {
 //   `1021-1031`; Startup spawn at `render.rs:1427-1431`), so
 //   positional managed/decimated counts are upper bounds on spawned
 //   entities. When a nonempty set is supplied ([`nonempty_chunk_set`]
-//   from a built grid), the sim additionally tracks the
+//   from a built grid, or [`nonempty_chunk_set_via_voxel_at`] for
+//   explicit `large400`), the sim additionally tracks the
 //   nonempty-aware intersection (managed ∩ nonempty, its visible
 //   subset excluding Beyond, its decimated Far+Beyond subset, and
 //   spawn/despawn events restricted to the set), mirroring those
@@ -642,11 +758,13 @@ pub fn render_json_array(objects: &[String]) -> String {
 //   face) despite being in the set (`chunk_stream.rs:808-812`,
 //   `900-902`). Category-change respawns of such a chunk (decimated
 //   shell -> nothing at full res) are therefore not modelled. The
-//   dims-only path ([`stream_sim_for_dims`], now used only for
-//   explicit `large400`) cannot know the set without building the
-//   ~246 MB grid, so it reports the nonempty-aware fields as
-//   null/skipped (`None`); positional counts are unaffected because
-//   they depend only on the chunk grid derived from the same dims.
+//   grid-free helper ([`stream_sim_for_dims`]) still reports the
+//   nonempty-aware fields as null/skipped (`None`) for callers that
+//   suppress truth entirely, but the CLI `large400` path supplies
+//   the set via the `voxel_at` scan instead of building the
+//   ~246 MB grid; positional counts are unaffected either way
+//   because they depend only on the chunk grid derived from the
+//   same dims.
 // - Category changes are counted (`category_changes`) but do not fold
 //   into spawn/despawn churn: the client despawn+respawn in the same
 //   pass (lines 597-628) keeps the chunk managed, so load/unload
@@ -1164,9 +1282,11 @@ pub fn stream_sim_camera_path(grid_dims: IVec3) -> Vec<IVec3> {
 /// `Active` returns `None`: its grid is selected by env (`BR_MAP_FILE`
 /// / `BR_MAP`) at build time and has no dims const, so stream-sim on
 /// `active` must build the grid via [`build_map`]. The CLI stream-sim
-/// path uses this dims-only route only for `Large400` (building its
-/// ~246 MB grid just for nonempty truth defeats the point); for
-/// `Fixed`/`Procedural` it now builds the cheap grid so the
+/// path uses this dims-only route (no grid built) only for
+/// `Large400`, pairing these dims with a
+/// [`nonempty_chunk_set_via_voxel_at`] scan for truth (building its
+/// ~246 MB grid just for truth defeats the point); for
+/// `Fixed`/`Procedural` it builds the cheap grid so the
 /// nonempty-aware fields carry truth. This function remains the
 /// positional-only dims source for callers/tests that want it.
 /// Pure: no env reads, no allocation beyond the returned dims.
@@ -1205,13 +1325,15 @@ pub fn sim_dims_source_label(kind: MapKind) -> Option<&'static str> {
 pub struct StreamSimGridReport {
     pub chunks_dims: IVec3,
     pub total_chunks: u64,
-    /// Nonempty-chunk ground truth from a built grid
-    /// ([`stream_sim_for_grid`]), or `None` on the dims-only path
-    /// ([`stream_sim_for_dims`]), where knowing it would require
-    /// building the grid the path exists to avoid. Rendered as
-    /// `null`/skipped; every other field is present on both paths.
-    /// The result's `nonempty_*` fields follow the same rule: numbers
-    /// on the grid path, `null` on the dims-only path.
+    /// Nonempty-chunk ground truth: from a built grid
+    /// ([`stream_sim_for_grid`]) or, for explicit `large400`, from
+    /// the grid-free `voxel_at` scan (see
+    /// [`nonempty_chunk_set_via_voxel_at`]); `None` only on the
+    /// truth-suppressed [`stream_sim_for_dims`] path. Rendered as
+    /// `null`/skipped when `None`; every other field is present on
+    /// all paths. The result's `nonempty_*` fields follow the same
+    /// rule: numbers whenever a truth set was supplied, `null`
+    /// otherwise.
     pub nonempty_chunks: Option<u64>,
     pub path: Vec<IVec3>,
     pub result: StreamSimResult,
@@ -1249,12 +1371,15 @@ pub fn stream_sim_for_grid(grid: &VoxelGrid, cfg: &StreamSimConfig) -> StreamSim
 }
 
 /// Build the [`StreamSimGridReport`] for raw `grid_dims` under `cfg`
-/// without any grid existing (dims-only path, used for explicit
-/// `large400` via [`sim_dims_for_kind`]): the positional sim is
-/// identical to [`stream_sim_for_grid`] on a grid of the same dims,
-/// but `nonempty_chunks` and the result's `nonempty_*` fields are
-/// `None` (null/skipped in reports) because the ground truth cannot
-/// be known without building the grid.
+/// without any grid existing and without truth (positional-only
+/// path): the positional sim is identical to
+/// [`stream_sim_for_grid`] on a grid of the same dims, but
+/// `nonempty_chunks` and the result's `nonempty_*` fields are
+/// `None` (null/skipped in reports) because no truth set was
+/// supplied. Explicit `large400` in the CLI no longer uses this
+/// variant — it supplies the scan-derived set via
+/// `stream_sim_report_for_dims` instead (see
+/// `stream_sim_source_and_report`).
 pub fn stream_sim_for_dims(grid_dims: IVec3, cfg: &StreamSimConfig) -> StreamSimGridReport {
     stream_sim_report_for_dims(grid_dims, cfg, None, None)
 }
@@ -1310,8 +1435,9 @@ pub fn render_stream_sim_text(
         }
         _ => out.push_str("path: empty (no chunks)\n"),
     }
-    // Ground truth exists only on the grid path; the dims-only
-    // large400 path reports null/skipped (see StreamSimGridReport).
+    // Ground truth when a truth set was supplied (grid path or
+    // large400 voxel_at scan); null/skipped only when none was
+    // (see StreamSimGridReport).
     let nonempty = match report.nonempty_chunks {
         Some(n) => format!("{n} (ground truth)"),
         None => "null (skipped: dims-only, no grid built)".to_string(),
@@ -1365,7 +1491,7 @@ pub fn render_stream_sim_text(
         r.final_visible,
     ));
     // Nonempty-aware summary (second footer line): numbers when a
-    // nonempty set was supplied (grid path), null/skipped dims-only.
+    // nonempty set was supplied, null/skipped when none was.
     if r.peak_nonempty_managed.is_some() {
         out.push_str(&format!(
             "nonempty-aware: peak nonempty managed: {} peak nonempty visible: {} \
@@ -1402,10 +1528,13 @@ pub fn render_stream_sim_text(
 
 /// Render one stream-sim report as a JSON object (see `--json`):
 /// config, per-step array, and summary aggregates. Pure (no I/O).
-/// `nonempty_chunks` and every `nonempty_*` field are numbers on the
-/// grid path (`fixed`/`procedural`/`active`) and `null` on the
-/// dims-only path (explicit `large400`) — the keys are always
-/// present, so the schema is stable apart from those nullable fields.
+/// `nonempty_chunks` and every `nonempty_*` field are numbers
+/// whenever a truth set was supplied — the grid path
+/// (`fixed`/`procedural`/`active`) and explicit `large400` (via
+/// the `voxel_at` scan) alike — and `null` only on the
+/// truth-suppressed [`stream_sim_for_dims`] path. The keys are
+/// always present, so the schema is stable apart from those
+/// nullable fields.
 pub fn render_stream_sim_json(
     kind: MapKind,
     source: &str,
@@ -1446,7 +1575,8 @@ pub fn render_stream_sim_json(
         })
         .collect::<Vec<_>>()
         .join(",\n");
-    // Nullable ground truth: number on the grid path, null dims-only.
+    // Nullable ground truth: number when a truth set was supplied,
+    // null only when none was.
     let nonempty_chunks = match report.nonempty_chunks {
         Some(n) => n.to_string(),
         None => "null".to_string(),
@@ -1517,18 +1647,22 @@ pub fn render_stream_sim_json(
     )
 }
 
-/// `(source, report)` for stream-sim on `kind`, by truth availability:
+/// `(source, report)` for stream-sim on `kind`, by truth source:
 ///
 /// | kind | grid built? | nonempty-aware fields |
 /// |---|---|---|
 /// | `Fixed` / `Procedural` | yes (cheap 64 m builds) | numbers |
 /// | `Active` | yes (env/BRMP selection, no dims const) | numbers |
-/// | `Large400` | no — dims-only via [`sim_dims_for_kind`] | `null` |
+/// | `Large400` | no — dims via [`sim_dims_for_kind`], truth via [`nonempty_chunk_set_via_voxel_at`] scan | numbers |
 ///
 /// Building explicit `large400` (~246 MB, seconds of generation)
-/// just for truth would defeat the dims-only fast path, so it stays
-/// positional-only with null truth (documented in [`USAGE`]).
-/// Positional results are identical either way (shared core in
+/// just for truth would defeat the grid-free fast path, so its
+/// nonempty set comes from the `voxel_at` scan at
+/// `TEST_MAP_SEED as u64` — the same seed
+/// `build_map_for_kind(ActiveMapKind::Large)` generates with —
+/// applying `generate_large_map`'s resampling (see
+/// [`nonempty_chunk_set_via_voxel_at`]). Positional results are
+/// identical either way (shared core in
 /// [`stream_sim_report_for_dims`]).
 fn stream_sim_source_and_report(
     kind: MapKind,
@@ -1536,10 +1670,16 @@ fn stream_sim_source_and_report(
 ) -> (String, StreamSimGridReport) {
     if kind == MapKind::Large400 {
         let dims = sim_dims_for_kind(kind).expect("large400 has dims const");
-        let source = sim_dims_source_label(kind)
-            .expect("large400 has a dims source label")
-            .to_string();
-        (source, stream_sim_for_dims(dims, cfg))
+        let source = format!(
+            "{} (nonempty truth via nonempty_chunk_set_via_voxel_at scan)",
+            sim_dims_source_label(kind).expect("large400 has a dims source label")
+        );
+        let set = nonempty_chunk_set_via_voxel_at(TEST_MAP_SEED as u64, dims);
+        let truth = set.len() as u64;
+        (
+            source,
+            stream_sim_report_for_dims(dims, cfg, Some(truth), Some(&set)),
+        )
     } else {
         let built = build_map(kind);
         let report = stream_sim_for_grid(&built.grid, cfg);
@@ -1634,9 +1774,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     if stream_sim_mode {
-        // Truth availability per kind is decided by the helper:
-        // fixed/procedural/active build, explicit large400 alone
-        // stays dims-only positional (null truth).
+        // Truth source per kind is decided by the helper:
+        // fixed/procedural/active build their grid, explicit
+        // large400 scans voxel_at grid-free.
         let cfg = StreamSimConfig::default();
         let (source, report) = stream_sim_source_and_report(kind, &cfg);
         if json {
@@ -2399,8 +2539,11 @@ mod tests {
             assert!(json.contains("\"peak_nonempty_visible\": null"), "{json}");
             assert!(json.contains("\"nonempty_churn\": null"), "{json}");
         }
-        // large400 dims-only, without building the large grid: 50x2x50
-        // chunk grid, 50-step centre-row walk at (y=0, z=25).
+        // large400 via the truth-suppressed stream_sim_for_dims
+        // helper, without building the large grid: 50x2x50 chunk
+        // grid, 50-step centre-row walk at (y=0, z=25). (The CLI
+        // large400 path supplies scan truth instead; see
+        // large400_stream_sim_truth_via_voxel_at_scan.)
         let large_dims = sim_dims_for_kind(MapKind::Large400).expect("explicit kind");
         let large = stream_sim_for_dims(large_dims, &cfg);
         assert_eq!(large.chunks_dims, IVec3::new(50, 2, 50));
@@ -2419,8 +2562,8 @@ mod tests {
         assert_eq!(large.result.peak_visible, 2202);
         assert_eq!(large.result.churn, 6416);
         assert_eq!(large.result.final_managed, 1384);
-        // large400 explicit stays dims-only positional: every
-        // nonempty-aware field is None (null in both renderers).
+        // This helper stays positional-only: every nonempty-aware
+        // field is None (null in both renderers).
         assert_eq!(large.result.final_nonempty_managed, None);
         assert_eq!(large.result.peak_nonempty_visible, None);
         assert_eq!(large.result.nonempty_churn, None);
@@ -2531,5 +2674,153 @@ mod tests {
         assert_eq!(zero.nonempty_churn, Some(0));
         assert_eq!(zero.final_nonempty_managed, Some(0));
         assert_eq!(zero.final_managed, no_set.final_managed);
+    }
+
+    #[test]
+    fn voxel_at_scan_matches_procedural_grid_nonempty_set() {
+        // Identity case (dims == MAP_DIMS): the resampling formula
+        // in nonempty_chunk_set_via_voxel_at is the identity, so
+        // the scan must reproduce the built procedural grid's
+        // nonempty coords exactly. build_map(Procedural) goes
+        // through remap_mapgen_palette (0 -> 0, non-zero -> non-zero),
+        // which preserves nonempty-ness.
+        let built = build_map(MapKind::Procedural);
+        assert_eq!(built.grid.dims, shared::mapgen::MAP_DIMS);
+        let grid_set = nonempty_chunk_set(&built.grid);
+        let scan = nonempty_chunk_set_via_voxel_at(TEST_MAP_SEED as u64, shared::mapgen::MAP_DIMS);
+        assert_eq!(scan, grid_set);
+        assert_eq!(scan.len() as u64, nonempty_chunk_count(&built.grid));
+        assert!(!scan.is_empty());
+        // Non-positive dims scan nothing.
+        assert!(nonempty_chunk_set_via_voxel_at(TEST_MAP_SEED as u64, IVec3::ZERO).is_empty());
+    }
+
+    #[test]
+    fn voxel_at_scan_matches_scaled_resampling_of_base_grid() {
+        // Scaled analog of generate_large_map at 2x instead of
+        // 6.25x: build the expected set by sampling the built
+        // procedural (base) grid with generate_large_map's own
+        // formula (bx = x * MAP_WIDTH / dims.x, bz likewise, y
+        // unchanged), early-exiting per chunk. Together with the
+        // identity-case test above (voxel_at == base grid) this
+        // proves the scan reproduces a resampled grid's nonempty
+        // set; LARGE_MAP_DIMS is the same formula with different
+        // dims, and its count is pinned in
+        // large400_stream_sim_truth_via_voxel_at_scan below. The
+        // large grid itself (~246 MB) is deliberately not built.
+        let dims = IVec3::new(512, shared::mapgen::MAP_HEIGHT, 512);
+        let base = build_map(MapKind::Procedural).grid;
+        assert_eq!(base.dims, shared::mapgen::MAP_DIMS);
+        let chunks = VoxelGrid::chunks_for_dims(dims);
+        let mut expected = HashSet::new();
+        for cz in 0..chunks.z {
+            for cy in 0..chunks.y {
+                'next_chunk: for cx in 0..chunks.x {
+                    let chunk = IVec3::new(cx, cy, cz);
+                    let (min, max_exclusive) = VoxelGrid::chunk_bounds(chunk);
+                    let min = min.clamp(IVec3::ZERO, dims);
+                    let max_exclusive = max_exclusive.clamp(IVec3::ZERO, dims);
+                    for z in min.z..max_exclusive.z {
+                        let bz = z * shared::mapgen::MAP_DEPTH / dims.z;
+                        for y in min.y..max_exclusive.y {
+                            for x in min.x..max_exclusive.x {
+                                let bx = x * shared::mapgen::MAP_WIDTH / dims.x;
+                                if base.get(IVec3::new(bx, y, bz)) != 0 {
+                                    expected.insert(chunk);
+                                    continue 'next_chunk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let scan = nonempty_chunk_set_via_voxel_at(TEST_MAP_SEED as u64, dims);
+        assert_eq!(scan, expected);
+        assert!(!expected.is_empty());
+    }
+
+    #[test]
+    fn large400_stream_sim_truth_via_voxel_at_scan() {
+        // Explicit large400 CLI path: no grid built, but the
+        // nonempty set comes from the voxel_at scan. 2759 is the
+        // known nonempty-chunk count of the built large grid
+        // (mapbench large400 smoke, #128); the scan is the system
+        // under test here and runs in a few seconds in debug
+        // thanks to per-chunk early exit + the repeated-base-voxel
+        // memo, so this stays un-ignored. Positional results must
+        // be identical to the truth-suppressed dims report (and
+        // to the #140 headline numbers asserted there).
+        let cfg = StreamSimConfig::default();
+        let (source, report) = stream_sim_source_and_report(MapKind::Large400, &cfg);
+        assert!(
+            source.contains("nonempty_chunk_set_via_voxel_at"),
+            "{source}"
+        );
+        assert_eq!(report.chunks_dims, IVec3::new(50, 2, 50));
+        assert_eq!(report.total_chunks, 5000);
+        assert_eq!(report.nonempty_chunks, Some(2759));
+        let dims_report = stream_sim_for_dims(shared::mapgen::LARGE_MAP_DIMS, &cfg);
+        assert_eq!(dims_report.nonempty_chunks, None);
+        // Positional identity (same dims/path, shared core).
+        let (r, d) = (&report.result, &dims_report.result);
+        assert_eq!(r.peak_managed, d.peak_managed);
+        assert_eq!(r.peak_managed_columns, d.peak_managed_columns);
+        assert_eq!(r.peak_decimated, d.peak_decimated);
+        assert_eq!(r.peak_far, d.peak_far);
+        assert_eq!(r.peak_beyond, d.peak_beyond);
+        assert_eq!(r.peak_visible, d.peak_visible);
+        assert_eq!(r.total_spawned, d.total_spawned);
+        assert_eq!(r.total_despawned, d.total_despawned);
+        assert_eq!(r.churn, d.churn);
+        assert_eq!(r.total_category_changes, d.total_category_changes);
+        assert_eq!(r.final_managed, d.final_managed);
+        assert_eq!(r.final_decimated, d.final_decimated);
+        assert_eq!(r.final_visible, d.final_visible);
+        assert_eq!(r.steps.len(), d.steps.len());
+        for (a, b) in r.steps.iter().zip(&d.steps) {
+            assert_eq!(a.chunk, b.chunk);
+            assert_eq!(a.managed, b.managed);
+            assert_eq!(a.managed_columns, b.managed_columns);
+            assert_eq!(a.decimated, b.decimated);
+            assert_eq!(a.far, b.far);
+            assert_eq!(a.beyond, b.beyond);
+            assert_eq!(a.visible, b.visible);
+            assert_eq!(a.spawned_this_step, b.spawned_this_step);
+            assert_eq!(a.despawned_this_step, b.despawned_this_step);
+            assert_eq!(a.category_changes, b.category_changes);
+            assert_eq!(b.nonempty_managed, None);
+            assert!(a.nonempty_managed.is_some());
+        }
+        // Headline nonempty numbers from the first smoke of this
+        // path (deterministic for TEST_MAP_SEED): step 0 loads
+        // 629 nonempty chunks, peaking at 1297 managed.
+        assert_eq!(r.steps[0].nonempty_managed, Some(629));
+        assert_eq!(r.peak_nonempty_managed, Some(1297));
+        assert_eq!(r.peak_nonempty_visible, Some(1156));
+        assert_eq!(r.peak_nonempty_decimated, Some(789));
+        assert_eq!(r.total_nonempty_spawned, Some(2083));
+        assert_eq!(r.total_nonempty_despawned, Some(1319));
+        assert_eq!(r.nonempty_churn, Some(3402));
+        assert_eq!(r.final_nonempty_managed, Some(764));
+        assert_eq!(r.final_nonempty_visible, Some(635));
+        assert_eq!(r.final_nonempty_decimated, Some(472));
+        // Renderers emit numbers, never null, for large400.
+        let text = render_stream_sim_text(MapKind::Large400, &source, &report, &cfg);
+        assert!(
+            text.contains("nonempty_chunks=2759 (ground truth)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("nonempty-aware: peak nonempty managed: 1297"),
+            "{text}"
+        );
+        assert!(!text.contains("nonempty_chunks=null"), "{text}");
+        assert!(!text.contains("nonempty-aware: null"), "{text}");
+        let json = render_stream_sim_json(MapKind::Large400, &source, &report, &cfg);
+        assert!(json.contains("\"nonempty_chunks\": 2759"), "{json}");
+        assert!(json.contains("\"peak_nonempty_managed\": 1297"), "{json}");
+        assert!(!json.contains("\"nonempty_chunks\": null"), "{json}");
+        assert!(!json.contains("\"peak_nonempty_visible\": null"), "{json}");
     }
 }
