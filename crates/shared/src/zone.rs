@@ -662,6 +662,44 @@ mod tests {
     }
 
     #[test]
+    fn stage12_shrink_settles_to_target_then_holds() {
+        // Stage-12 settled plateau (cf. stage-11 settle/hold):
+        // stage 12 starts at 1080 s, target is max(200 * 0.75^12, 5)
+        // = 6.335270404815674, prev_radius is 200 * 0.75^11, and
+        // at 1080 + 45 = 1125 s progress has clamped at 1.0 so
+        // current == target; it then holds until stage 13 at 1170 s.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1125.0);
+        assert_eq!(z.stage, 12);
+        assert!(
+            (z.target_radius - 6.3353).abs() < 0.01,
+            "target {} want ~6.3353",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 6.3353).abs() < 0.05,
+            "current {} want ~6.3353",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=1155, before stage 13 at 1170 s
+        assert_eq!(z.stage, 12);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 65.0); // 5 * (1 + 12)
+    }
+
+    #[test]
     fn stage5_mid_shrink_radius_is_linear_midpoint() {
         // Stage-5 midpoint (t = 450 + 22.5 s): prev_radius is
         // 200 * 0.75^4 = 63.28125, target is 200 * 0.75^5 =
