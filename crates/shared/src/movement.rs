@@ -2990,9 +2990,11 @@ mod tests {
     fn spawn_defaults_match_config() {
         // spawn() seeds health/shield from cfg (not literals), Walk
         // state, ready grapple, zeroed motion/slide, ungrounded alive.
-        let mut cfg = Config::default();
-        cfg.max_health = 37.0;
-        cfg.max_shield = 11.0;
+        let cfg = Config {
+            max_health: 37.0,
+            max_shield: 11.0,
+            ..Config::default()
+        };
         let s = PlayerState::spawn(Vec3::new(1.0, 2.0, 3.0), 0.7, &cfg);
         assert_eq!(s.pos, Vec3::new(1.0, 2.0, 3.0));
         assert_eq!(s.vel, Vec3::ZERO);
