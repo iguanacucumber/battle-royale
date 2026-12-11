@@ -358,7 +358,7 @@ pub fn compute_stats(grid: &VoxelGrid) -> MapBenchStats {
         dims: grid.dims,
         total_voxels: grid.voxels.len() as u64,
         nonempty_voxels,
-        no_grapple_voxels: grid.no_grapple.iter().filter(|&&b| b).count() as u64,
+        no_grapple_voxels: grid.no_grapple_flag_count() as u64,
         palette_ids_used: used_palette_ids(grid),
         total_chunks: (chunks_dims.x.max(0) as u64)
             * (chunks_dims.y.max(0) as u64)
