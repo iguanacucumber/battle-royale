@@ -1317,6 +1317,26 @@ mod tests {
     }
 
     #[test]
+    fn validate_grapple_ok_anchor_on_wall_face() {
+        // Horizontal aim at a wall face: verdict Ok and the anchor is
+        // the raycast surface point at eye height (spawn y + 1.62).
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let (v, anchor) = validate_grapple(&s, &inp, &w, &cfg);
+        assert_eq!(v, GrappleVerdict::Ok);
+        let a = anchor.expect("anchor on wall face");
+        assert!((a.x - 15.0).abs() < 1e-4, "anchor x={}", a.x);
+        assert!((a.y - 2.62).abs() < 1e-4, "anchor y={}", a.y);
+        assert!((a.z - 24.0).abs() < 1e-4, "anchor z={}", a.z);
+    }
+
+    #[test]
     fn sprint_reaches_sprint_speed_and_walk_is_slower() {
         let cfg = Config::default();
         let w = long_flat_world();
