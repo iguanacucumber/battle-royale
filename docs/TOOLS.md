@@ -78,15 +78,29 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   and in summary, `nonempty_managed` = managed ∩ nonempty chunks,
   `nonempty_visible` (that minus Beyond), `nonempty_decimated`
   (Far+Beyond ∩ nonempty), and spawn/despawn churn restricted to
-  the nonempty set. Truth availability by kind: `fixed` /
+  the nonempty set. Truth source by kind: `fixed` /
   `procedural` (and `all`) build their cheap 64 m grids in
   stream-sim mode for the nonempty coords (`per_chunk_stats`), and
-  `active` builds its env-selected grid — all three report numbers.
-  Explicit `large400` alone stays dims-only positional from
-  `shared::mapgen::LARGE_MAP_DIMS` (building its ~246 MB grid just
-  for truth defeats the fast path), so its `nonempty_chunks` and
-  every `nonempty_*` field are `null` (JSON) / skipped (text) while
-  positional numbers stay identical to the grid path. The bounds
+  `active` builds its env-selected grid. Explicit `large400`
+  stays grid-free — dims from `shared::mapgen::LARGE_MAP_DIMS`
+  (building its ~246 MB grid just for truth defeats the fast
+  path) — but its nonempty coords now come from a scan of
+  `shared::mapgen::voxel_at` at seed `TEST_MAP_SEED`
+  (`nonempty_chunk_set_via_voxel_at` in `mapbench.rs`) that
+  applies `generate_large_map`'s own resampling
+  (`bx = x * 256 / 1600`, `bz` likewise, y unscaled; raw
+  large-coordinate `voxel_at` would read empty beyond the small
+  map's 256-wide bounds), early-exiting per chunk at the first
+  solid voxel with no `VoxelGrid` allocated. So `large400` also
+  reports numbers (`nonempty_chunks=2759` of 5000; peak nonempty
+  managed 1297 / visible 1156 / decimated 789, final nonempty
+  managed 764) while positional numbers stay identical to the
+  dims-only path. Debug smoke wall time for
+  `--stream-sim large400` end-to-end (scan + positional sim) was
+  ~2.6 s on the dev machine (terrain chunks exit at their first
+  voxel; mostly-empty upper chunks scan all voxels but reuse the
+  previous pure `voxel_at` result when consecutive x steps
+  resample the same base voxel). The bounds
   use the voxel-nonempty set: exact for the decimated category,
   still an upper bound at full resolution (a fully-buried chunk
   meshes empty full-res but is voxel-nonempty). Full↔decimated
