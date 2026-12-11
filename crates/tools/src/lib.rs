@@ -840,7 +840,10 @@ mod tests {
         assert!(json.contains("\"distinct_colors\": 2"), "{json}");
         assert!(json.contains("\"bounds_min\": [0, 0, 0]"), "{json}");
         assert!(json.contains("\"bounds_max\": [1, 0, 0]"), "{json}");
-        assert!(json.contains("\"palette_counts\": {\"1\": 1, \"2\": 1}"), "{json}");
+        assert!(
+            json.contains("\"palette_counts\": {\"1\": 1, \"2\": 1}"),
+            "{json}"
+        );
         assert!(!json.contains("\"0\":"), "{json}");
     }
 

@@ -9,8 +9,8 @@ use std::process::ExitCode;
 use tools::mapbench;
 use tools::mapcheck;
 use tools::{
-    builtin_replay_scenario, parse_vox_file, replay_digest, vox_import_to_brmp_bytes,
-    vox_stats, vox_stats_json,
+    builtin_replay_scenario, parse_vox_file, replay_digest, vox_import_to_brmp_bytes, vox_stats,
+    vox_stats_json,
 };
 
 const HELP: &str = "\
