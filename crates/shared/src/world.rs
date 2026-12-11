@@ -229,22 +229,33 @@ pub trait WorldQuery {
     /// check that the voxel above the returned top is empty (movement does).
     fn ground_height(&self, xz: Vec3, from_y: f32) -> Option<f32> {
         let vs = self.voxel_size();
-        if vs <= 0.0 || !vs.is_finite() || !from_y.is_finite() {
+        if vs <= 0.0
+            || !vs.is_finite()
+            || !from_y.is_finite()
+            || !xz.x.is_finite()
+            || !xz.z.is_finite()
+        {
             return None;
         }
         let cx = (xz.x / vs).floor() as i32;
         let cz = (xz.z / vs).floor() as i32;
         // First candidate: voxel containing from_y (its top is above
         // from_y and gets skipped), then straight down, at most 4 m.
-        let mut y = (from_y / vs).floor() as i32;
+        // i64 y (clamped per-cell to i32) mirrors ground_height_within:
+        // saturating casts for absurd from_y cannot overflow i32 here.
+        let mut y = (from_y / vs).floor() as i64;
         let limit = from_y - 4.0 - SURFACE_EPS;
         loop {
-            let top = (y + 1) as f32 * vs;
+            let cy = y.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            let top = (cy as f32 + 1.0) * vs;
             if top < limit {
                 return None;
             }
-            if top <= from_y + SURFACE_EPS && self.is_solid(IVec3::new(cx, y, cz)) {
+            if top <= from_y + SURFACE_EPS && self.is_solid(IVec3::new(cx, cy, cz)) {
                 return Some(top);
+            }
+            if y <= i32::MIN as i64 {
+                return None;
             }
             y -= 1;
         }
@@ -264,6 +275,8 @@ pub trait WorldQuery {
         if vs <= 0.0
             || !vs.is_finite()
             || !from_y.is_finite()
+            || !xz.x.is_finite()
+            || !xz.z.is_finite()
             || max_down_m.is_nan()
             || max_down_m <= 0.0
         {
@@ -466,6 +479,21 @@ mod tests {
         assert!(w.raycast(origin, Vec3::Y, 10.0).is_none());
         assert!(w.raycast(origin, Vec3::ZERO, 10.0).is_none());
         assert!(w.raycast(origin, Vec3::X, 0.0).is_none());
+    }
+
+    #[test]
+    fn ground_probes_reject_nonfinite_xz_and_extreme_y() {
+        let w = world();
+        assert_eq!(w.ground_height(Vec3::new(f32::NAN, 0.0, 0.0), 5.0), None);
+        assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, f32::INFINITY), 5.0), None);
+        assert_eq!(
+            w.ground_height_within(Vec3::new(f32::NEG_INFINITY, 0.0, 0.0), 5.0, 4.0),
+            None
+        );
+        // Absurd finite from_y must not overflow/panic in the scan loop.
+        assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, 0.0), -1e30), None);
+        assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, 0.0), 1e30), None);
+        assert_eq!(w.ground_height_within(Vec3::new(0.0, 0.0, 0.0), -1e30, 4.0), None);
     }
 
     #[test]
