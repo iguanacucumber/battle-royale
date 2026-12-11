@@ -14,6 +14,12 @@
   0.31 does support Bevy 0.20 (verified) and remains the fallback if the
   custom layer proves insufficient. ASSUMPTION: single unreliable UDP
   socket + reliable-event resend queue is enough for 20 players, <1200 B.
+  Decode stays deliberately lax at the boundary (tag check plus
+  postcard, trailing bytes ignored per PR #250; oversized client
+  packets decode per PR #261): size discipline lives in encode's
+  debug assert, server snapshot construction (worst case 687 B at
+  max players, PR #233), and validate_client_msg field caps, not
+  in a decode length check.
 
 ## Gameplay defaults (plan bracketed items)
 - **ASSUMPTION: first-person** (plan says "[or third-person]"). Change:
