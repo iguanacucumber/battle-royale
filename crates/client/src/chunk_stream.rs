@@ -474,10 +474,23 @@ fn skirt_plane_normal(a: [f32; 3], b: [f32; 3], extent_m: Vec3) -> Option<[f32; 
 }
 
 /// Quantized position key for positional edge deduplication.
+type SkirtPositionKey = (i64, i64, i64);
+
+/// Undirected positional edge key: a pair of quantized positions.
+type SkirtPositionalEdgeKey = (SkirtPositionKey, SkirtPositionKey);
+
+/// Dominant-axis triangle normal, as a signed axis tuple.
+type SkirtTriangleNormalKey = (i32, i32, i32);
+
+/// Per-positional-edge info: triangle use count plus the distinct
+/// dominant-axis face normals seen on that edge.
+type SkirtPositionalEdgeInfo = (usize, HashSet<SkirtTriangleNormalKey>);
+
+/// Quantized position key for positional edge deduplication.
 /// `mesh_chunk` duplicates corner positions across quads with
 /// bit-identical floats; quantization at 1e-4 m also absorbs
 /// hand-built synthetic duplicates.
-fn skirt_position_key(p: [f32; 3]) -> (i64, i64, i64) {
+fn skirt_position_key(p: [f32; 3]) -> SkirtPositionKey {
     (
         (p[0] * 10_000.0).round() as i64,
         (p[1] * 10_000.0).round() as i64,
@@ -488,7 +501,7 @@ fn skirt_position_key(p: [f32; 3]) -> (i64, i64, i64) {
 /// Dominant-axis unit normal of a triangle, as signed axis tuple
 /// (greedy voxel faces are axis-aligned). Degenerate triangles map
 /// to `(0, 0, 0)`.
-fn skirt_triangle_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (i32, i32, i32) {
+fn skirt_triangle_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> SkirtTriangleNormalKey {
     let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
     let n = [
@@ -580,11 +593,15 @@ pub fn add_border_skirts(data: &mut ChunkMeshData, extent_m: Vec3, depth_m: f32)
 
     // Pass 1: index-edge triangle counts + positional edge info.
     let mut index_counts: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut positional: HashMap<
-        ((i64, i64, i64), (i64, i64, i64)),
-        (usize, HashSet<(i32, i32, i32)>),
-    > = HashMap::new();
-    for tri in data.indices.chunks_exact(3) {
+    let mut positional: HashMap<SkirtPositionalEdgeKey, SkirtPositionalEdgeInfo> = HashMap::new();
+    // Manual index stepping over complete triangles only (a trailing
+    // partial triangle is ignored), mirroring `decode_rle_runs` in
+    // `shared::map_format`; `tri_start` advances before any
+    // `continue`, so skipped triangles are not revisited.
+    let mut tri_start = 0;
+    while tri_start + 3 <= data.indices.len() {
+        let tri = &data.indices[tri_start..tri_start + 3];
+        tri_start += 3;
         let (Some(pa), Some(pb), Some(pc)) = (
             pos_of(data, tri[0]),
             pos_of(data, tri[1]),
@@ -615,8 +632,12 @@ pub fn add_border_skirts(data: &mut ChunkMeshData, extent_m: Vec3, depth_m: f32)
     // `down x edge` points along the outward normal — that makes
     // both skirt triangles front-facing outward.
     let mut candidates: Vec<(u32, u32, [f32; 3])> = Vec::new();
-    let mut seen_positional: HashSet<((i64, i64, i64), (i64, i64, i64))> = HashSet::new();
-    for tri in data.indices.chunks_exact(3) {
+    let mut seen_positional: HashSet<SkirtPositionalEdgeKey> = HashSet::new();
+    // Same manual triangle stepping as pass 1.
+    let mut tri_start = 0;
+    while tri_start + 3 <= data.indices.len() {
+        let tri = &data.indices[tri_start..tri_start + 3];
+        tri_start += 3;
         for e in 0..3 {
             let (i, j) = (tri[e], tri[(e + 1) % 3]);
             if i == j || index_counts.get(&(i.min(j), i.max(j))).copied() != Some(1) {
