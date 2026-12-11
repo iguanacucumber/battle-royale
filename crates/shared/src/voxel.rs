@@ -1057,6 +1057,26 @@ mod tests {
     }
 
     #[test]
+    fn fill_box_inclusive_and_clipped() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        // Inclusive corners: (1,1,1)..=(2,2,2) is 8 voxels.
+        g.fill_box(IVec3::new(1, 1, 1), IVec3::new(2, 2, 2), 3);
+        assert_eq!(g.solid_count(), 8);
+        assert_eq!(g.get(IVec3::new(1, 1, 1)), 3);
+        assert_eq!(g.get(IVec3::new(2, 2, 2)), 3);
+        assert_eq!(g.get(IVec3::new(0, 1, 1)), 0);
+        assert_eq!(g.get(IVec3::new(3, 1, 1)), 0);
+        // Inverted range is a no-op (empty loops).
+        g.fill_box(IVec3::new(2, 2, 2), IVec3::new(1, 1, 1), 5);
+        assert_eq!(g.solid_count(), 8);
+        assert_eq!(g.get(IVec3::new(1, 1, 1)), 3);
+        // Partially out-of-bounds: only in-grid voxels are written.
+        g.fill_box(IVec3::new(-2, -2, -2), IVec3::new(0, 0, 0), 7);
+        assert_eq!(g.get(IVec3::new(0, 0, 0)), 7);
+        assert_eq!(g.solid_count(), 9);
+    }
+
+    #[test]
     fn solid_count_cases() {
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
         assert_eq!(g.solid_count(), 0);
