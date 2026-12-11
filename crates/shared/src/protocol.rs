@@ -1266,6 +1266,20 @@ mod tests {
     }
 
     #[test]
+    fn ammo_update_exact_bytes() {
+        // Reliable(AmmoUpdate): server tag + Reliable variant (4) +
+        // AmmoUpdate variant (12) + ammo varint 300 + reloading bool:
+        // [2, 4, 12, 0xAC, 0x02, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::AmmoUpdate {
+            ammo_left: 300,
+            reloading: false,
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 12, 0xAC, 0x02, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
