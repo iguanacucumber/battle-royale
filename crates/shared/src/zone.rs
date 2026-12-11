@@ -395,6 +395,30 @@ mod tests {
     }
 
     #[test]
+    fn stage5_mid_shrink_radius_is_linear_midpoint() {
+        // Stage-5 midpoint (t = 450 + 22.5 s): prev_radius is
+        // 200 * 0.75^4 = 63.28125, target is 200 * 0.75^5 =
+        // 47.4609375, halfway through the shrink window the
+        // radius sits at their linear midpoint, damage at stage 5.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 472.5);
+        assert_eq!(z.stage, 5);
+        assert!((z.target_radius - 47.4609375).abs() < 0.01);
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 55.37109375).abs() < 0.05,
+            "current {} want ~55.37109375",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 30.0); // 5 * (1 + 5)
+    }
+
+    #[test]
     fn nan_position_is_not_outside() {
         // NaN XZ distance compares false against the radius, so a
         // non-finite position reads as inside (no zone damage);
