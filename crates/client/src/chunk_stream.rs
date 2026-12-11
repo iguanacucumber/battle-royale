@@ -1978,22 +1978,31 @@ mod tests {
     }
 
     struct ManagedChunkSnapshot {
+        entity: Entity,
         coord: IVec3,
         lod: LodBand,
+        range: Option<VisibilityRange>,
         scale: Vec3,
         name: String,
         mesh: Handle<Mesh>,
     }
 
     fn managed_chunk_snapshots(app: &mut App) -> Vec<ManagedChunkSnapshot> {
-        let mut query = app
-            .world_mut()
-            .query::<(&ChunkCoord, &Transform, &Name, &Mesh3d)>();
+        let mut query = app.world_mut().query::<(
+            Entity,
+            &ChunkCoord,
+            &Transform,
+            &Name,
+            &Mesh3d,
+            Option<&VisibilityRange>,
+        )>();
         query
             .iter(app.world())
-            .map(|(cc, transform, name, mesh)| ManagedChunkSnapshot {
+            .map(|(entity, cc, transform, name, mesh, range)| ManagedChunkSnapshot {
+                entity,
                 coord: cc.coord,
                 lod: cc.lod,
+                range: range.cloned(),
                 scale: transform.scale,
                 name: name.as_str().to_owned(),
                 mesh: mesh.0.clone(),
@@ -2408,5 +2417,331 @@ mod tests {
         assert_eq!(far_again.scale, Vec3::splat(FAR_LOD_SCALE));
         let far_again_handle = far_again.mesh.clone();
         assert_far_asset_carries_border_skirts(&mut app, &far_again_handle, far_coord);
+    }
+
+    // --- Runtime Scenario E: Beyond band + full band cycle ---------------
+    //
+    // Beyond was the one band path Scenarios A-D never asserted at
+    // runtime: it shares Far's decimated mesh category
+    // (`LodBand::uses_decimated_mesh`, chunk_stream.rs:238-240), so
+    // `chunk_mesh_data` (chunk_stream.rs:736-753) meshes it
+    // decimated and appends border skirts, but its
+    // `VisibilityRange` is the empty range: `LodBand::range_m`
+    // returns `(far, far)` for Beyond (chunk_stream.rs:249) and
+    // `visibility_range_for_band` (chunk_stream.rs:717-725) wraps
+    // that in `VisibilityRange::abrupt(start, end)` with
+    // `use_aabb = true`. In bevy_camera 0.20.1
+    // (`bevy_camera::visibility::range::VisibilityRange`, fields
+    // `start_margin`/`end_margin: Range<f32>` + `use_aabb: bool`;
+    // `abrupt` sets `start..start`/`end..end`) that stores
+    // `150.0..150.0` / `150.0..150.0`, and `is_visible_at_all(d)`
+    // (`d >= start_margin.start && d < end_margin.end`) is false
+    // for every `d` — culled at all distances, which is exactly
+    // the documented Beyond behaviour (chunk_stream.rs:221-227).
+    //
+    // Geometry (Low preset: load 19 / unload 21 chunks, LOD
+    // [50, 100, 150] m; chunk centres are 8 m apart on the same
+    // row, so centre distance = 8 * dx): subject chunk (30,0,1).
+    //   Near   camera (30,0,1):    0 m
+    //   Mid    camera (23,0,1):   56 m  (dx 7)
+    //   Far    camera (15,0,1):  120 m  (dx 15)
+    //   Beyond camera (10,0,1):  160 m  (dx 20: > load 19, <= unload
+    //                                   21 — hysteresis retention,
+    //                                   never a fresh spawn there)
+
+    fn expected_visibility_range(band: LodBand, cfg: &ChunkStreamConfig) -> VisibilityRange {
+        let (start, end) = band.range_m(cfg.lod_distances_m);
+        let mut range = VisibilityRange::abrupt(start, end);
+        range.use_aabb = true;
+        range
+    }
+
+    fn assert_exactly_one_managed_at<'a>(
+        rows: &'a [ManagedChunkSnapshot],
+        coord: IVec3,
+        phase: &str,
+    ) -> &'a ManagedChunkSnapshot {
+        let count = rows.iter().filter(|row| row.coord == coord).count();
+        assert_eq!(
+            count, 1,
+            "{phase}: expected exactly one managed entity for subject {coord:?} \
+             at phase end, got {count} (0 = lost/desynced, >1 = duplicate)"
+        );
+        rows.iter()
+            .find(|row| row.coord == coord)
+            .expect("exactly-one count already asserted")
+    }
+
+    /// One phase-end assertion bundle for the subject chunk: no
+    /// duplicate coords anywhere, exactly one subject entity, the
+    /// expected band for the exact centre distance, the expected
+    /// mesh-category scale (1.0 full / `FAR_LOD_SCALE` decimated),
+    /// the managed name, and the stored `VisibilityRange` equal to
+    /// what `visibility_range_for_band` sets for the band.
+    fn assert_subject_phase<'a>(
+        rows: &'a [ManagedChunkSnapshot],
+        subject: IVec3,
+        expected_band: LodBand,
+        camera_pos: Vec3,
+        expected_dist_m: f32,
+        cfg: &ChunkStreamConfig,
+        phase: &str,
+    ) -> &'a ManagedChunkSnapshot {
+        assert_no_duplicate_coords(rows);
+        let snap = assert_exactly_one_managed_at(rows, subject, phase);
+
+        let dist_m = (chunk_center_world(subject) - camera_pos).length();
+        assert!(
+            (dist_m - expected_dist_m).abs() <= 1e-3,
+            "{phase}: subject centre distance {dist_m} m != expected {expected_dist_m} m \
+             (camera placement arithmetic drifted)"
+        );
+        assert_eq!(
+            cfg.lod_for_distance(dist_m),
+            expected_band,
+            "{phase}: distance {dist_m} m must classify as {expected_band:?} \
+             under LOD {:?} m",
+            cfg.lod_distances_m
+        );
+        assert_eq!(
+            snap.lod, expected_band,
+            "{phase}: stored ChunkCoord lod must be {expected_band:?}"
+        );
+
+        let xz = chunk_distance_xz(subject, chunk_coord_of(camera_pos));
+        assert!(
+            xz <= cfg.unload_radius_chunks as f32,
+            "{phase}: subject XZ distance {xz} chunks exceeds unload radius {} \
+             — placement would despawn it, test geometry invalid",
+            cfg.unload_radius_chunks
+        );
+        if expected_band == LodBand::Beyond {
+            assert!(
+                xz > cfg.load_radius_chunks as f32,
+                "{phase}: Beyond subject at XZ distance {xz} chunks must sit in the \
+                 hysteresis band (>{} load, <= {} unload) so its presence proves \
+                 retention within unload radius, not a fresh spawn",
+                cfg.load_radius_chunks,
+                cfg.unload_radius_chunks
+            );
+            assert!(
+                dist_m >= cfg.lod_distances_m[2],
+                "{phase}: Beyond distance {dist_m} m must be >= view distance {} m",
+                cfg.lod_distances_m[2]
+            );
+        }
+
+        let expected_scale = if expected_band.uses_decimated_mesh() {
+            Vec3::splat(FAR_LOD_SCALE)
+        } else {
+            Vec3::ONE
+        };
+        assert_eq!(
+            snap.scale, expected_scale,
+            "{phase}: {expected_band:?} entity scale must be {expected_scale:?} \
+             (full 1.0 vs decimated FAR_LOD_SCALE)"
+        );
+        assert_eq!(
+            snap.name,
+            format!("chunk_{},{},{}", subject.x, subject.y, subject.z),
+            "{phase}: managed name must follow chunk_<x>,<y>,<z>"
+        );
+
+        let range = snap
+            .range
+            .as_ref()
+            .unwrap_or_else(|| panic!("{phase}: subject must carry a VisibilityRange"));
+        let expected = expected_visibility_range(expected_band, cfg);
+        assert_eq!(
+            range.start_margin, expected.start_margin,
+            "{phase}: VisibilityRange start_margin for {expected_band:?}"
+        );
+        assert_eq!(
+            range.end_margin, expected.end_margin,
+            "{phase}: VisibilityRange end_margin for {expected_band:?}"
+        );
+        assert!(
+            range.use_aabb,
+            "{phase}: production sets use_aabb=true (centre-based bands)"
+        );
+        // `VisibilityRange` has no `Debug` impl in bevy 0.20.1, so
+        // `assert_eq!` cannot be used on it; field-wise equality
+        // above plus this whole-struct `PartialEq` check suffice.
+        assert!(
+            *range == expected,
+            "{phase}: stored VisibilityRange must equal abrupt(band range) + use_aabb"
+        );
+        assert!(range.is_abrupt(), "{phase}: ranges are abrupt (no crossfade)");
+        if expected_band == LodBand::Beyond {
+            let view = cfg.lod_distances_m[2];
+            assert_eq!(
+                range.start_margin,
+                view..view,
+                "{phase}: Beyond start_margin must be the empty range [view, view)"
+            );
+            assert_eq!(
+                range.end_margin,
+                view..view,
+                "{phase}: Beyond end_margin must be the empty range [view, view)"
+            );
+            for d in [
+                0.0,
+                cfg.lod_distances_m[0],
+                cfg.lod_distances_m[1],
+                view - 0.01,
+                view,
+                dist_m,
+                1000.0,
+            ] {
+                assert!(
+                    !range.is_visible_at_all(d) && range.is_culled(d),
+                    "{phase}: Beyond empty range must cull at every distance, \
+                     but is_visible_at_all({d}) returned true"
+                );
+            }
+        } else {
+            assert!(
+                range.is_visible_at_all(dist_m),
+                "{phase}: {expected_band:?} range must be visible at its phase \
+                 distance {dist_m} m"
+            );
+        }
+        snap
+    }
+
+    #[test]
+    fn streaming_beyond_chunk_keeps_skirted_decimated_mesh_and_empty_range() {
+        use shared::config::QualityPreset;
+
+        let subject = IVec3::new(30, 0, 1);
+        let near_cam_pos = chunk_center_world(subject);
+        let (mut app, camera) = streaming_app(QualityPreset::Low, near_cam_pos);
+        run_streaming_frames(&mut app, 2);
+
+        let cfg = current_config(&mut app);
+        assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
+        assert_eq!(cfg.load_radius_chunks, 19);
+        assert_eq!(cfg.unload_radius_chunks, 21);
+
+        // Phase 1: Near control — full mesh, no skirt level.
+        let rows = managed_chunk_snapshots(&mut app);
+        let (near_entity, near_handle) = {
+            let snap = assert_subject_phase(
+                &rows,
+                subject,
+                LodBand::Near,
+                near_cam_pos,
+                0.0,
+                &cfg,
+                "Scenario E phase 1 (Near control)",
+            );
+            (snap.entity, snap.mesh.clone())
+        };
+        assert_full_asset_has_no_skirt_level(&mut app, &near_handle);
+
+        // Phase 2: teleport so the subject centre is 160 m out
+        // (Beyond, >= 150 m view distance) at XZ distance 20
+        // chunks — inside the unload radius (21) but outside the
+        // load radius (19), so only hysteresis retention can keep
+        // it managed. Direct Near->Beyond jump, so the category
+        // change must despawn+respawn a decimated, skirted entity
+        // in the same pass (assert_subject_phase checks empty
+        // VisibilityRange). Scenario D's extractor applies
+        // unchanged: Beyond shares the decimated category.
+        let beyond_cam_pos = chunk_center_world(IVec3::new(10, 0, 1));
+        teleport_camera(&mut app, camera, beyond_cam_pos);
+        run_streaming_frames(&mut app, 2);
+
+        let rows = managed_chunk_snapshots(&mut app);
+        let (beyond_entity, beyond_handle) = {
+            let snap = assert_subject_phase(
+                &rows,
+                subject,
+                LodBand::Beyond,
+                beyond_cam_pos,
+                160.0,
+                &cfg,
+                "Scenario E phase 2 (Beyond, hysteresis retention)",
+            );
+            (snap.entity, snap.mesh.clone())
+        };
+        assert_ne!(
+            beyond_entity, near_entity,
+            "Near->Beyond crosses the mesh category: entity must be respawned"
+        );
+        assert_ne!(
+            beyond_handle, near_handle,
+            "Beyond must not share the Near full-res mesh asset"
+        );
+        assert_far_asset_carries_border_skirts(&mut app, &beyond_handle, subject);
+    }
+
+    #[test]
+    fn streaming_subject_cycles_near_mid_far_beyond_near_without_duplicates() {
+        use shared::config::QualityPreset;
+
+        let subject = IVec3::new(30, 0, 1);
+        // (phase label, camera chunk, expected band, centre distance m)
+        let phases: [(&str, IVec3, LodBand, f32); 5] = [
+            ("cycle Near (initial)", IVec3::new(30, 0, 1), LodBand::Near, 0.0),
+            ("cycle Mid", IVec3::new(23, 0, 1), LodBand::Mid, 56.0),
+            ("cycle Far", IVec3::new(15, 0, 1), LodBand::Far, 120.0),
+            ("cycle Beyond", IVec3::new(10, 0, 1), LodBand::Beyond, 160.0),
+            ("cycle Near (return)", IVec3::new(30, 0, 1), LodBand::Near, 0.0),
+        ];
+        let (mut app, camera) =
+            streaming_app(QualityPreset::Low, chunk_center_world(phases[0].1));
+        let cfg = current_config(&mut app);
+        assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
+
+        let mut previous: Option<(Entity, LodBand)> = None;
+        for (phase, cam_chunk, band, expected_dist_m) in phases {
+            let camera_pos = chunk_center_world(cam_chunk);
+            teleport_camera(&mut app, camera, camera_pos);
+            run_streaming_frames(&mut app, 2);
+
+            let rows = managed_chunk_snapshots(&mut app);
+            let (entity, handle) = {
+                let snap = assert_subject_phase(
+                    &rows,
+                    subject,
+                    band,
+                    camera_pos,
+                    expected_dist_m,
+                    &cfg,
+                    phase,
+                );
+                (snap.entity, snap.mesh.clone())
+            };
+            // Exactly-one was asserted above; now pin entity
+            // identity to the production transition rules:
+            // same-category moves (Near<->Mid, Far<->Beyond)
+            // update VisibilityRange in place on the same
+            // entity, category-crossing moves despawn+respawn.
+            if let Some((prev_entity, prev_band)) = previous {
+                if prev_band.uses_decimated_mesh() == band.uses_decimated_mesh() {
+                    assert_eq!(
+                        entity, prev_entity,
+                        "{phase}: same-category transition {prev_band:?}->{band:?} \
+                         must keep the entity (in-place range update, no remesh)"
+                    );
+                } else {
+                    assert_ne!(
+                        entity, prev_entity,
+                        "{phase}: category-changing transition {prev_band:?}->{band:?} \
+                         must despawn+respawn the entity in the same pass"
+                    );
+                }
+            }
+            if band.uses_decimated_mesh() {
+                // Far and Beyond alike: decimated asset must
+                // carry skirt verts at local y = slab_top -
+                // SKIRT_DEPTH_M on the boundary planes.
+                assert_far_asset_carries_border_skirts(&mut app, &handle, subject);
+            } else {
+                assert_full_asset_has_no_skirt_level(&mut app, &handle);
+            }
+            previous = Some((entity, band));
+        }
     }
 }
