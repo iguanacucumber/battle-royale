@@ -30,8 +30,9 @@ use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
 use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
 use shared::protocol::{
-    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
-    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
+    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, LOOT_PICKUP_RANGE_M,
+    LootItem, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
+    WeaponSlotState,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -45,7 +46,7 @@ use std::time::Instant;
 pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared-map plateau centre == server spawn #0
 const MOUSE_SENS: f32 = 0.0022;
 const TRACER_POOL: usize = 32;
-const TRACER_LIFE_S: f32 = 0.06;
+const TRACER_LIFE_S: f32 = 0.12;
 const HITMARKER_S: f32 = 0.1;
 const RECON_DECAY_S: f32 = 0.1;
 const INTERP_DELAY_S: f32 = 0.1;
@@ -157,6 +158,9 @@ pub struct LocalPlayer {
     pub prev_grounded: bool,
     pub prev_vy: f32,
     pub prev_move_state: shared::movement::MoveState,
+    /// Equipped weapon def (drives the fire path + HUD). Updated
+    /// optimistically on switch keys and corrected by the server's
+    /// `WeaponState`, which is authoritative.
     pub weapon: WeaponDef,
     // HUD-state feed (menus #2): counters fed by reliable events in
     // `net_recv`, consumed read-only by hud.rs / menu.rs lobby blocks.
@@ -176,6 +180,104 @@ pub struct LocalPlayer {
     /// observed from snapshot health; 1 when MatchEnd names us winner.
     pub placement_est: Option<u32>,
     pub match_winner: Option<u16>,
+    /// Full weapon catalog (`data/weapons.ron` when readable, else the
+    /// built-in table mirroring it) for id -> def lookups.
+    pub weapon_catalog: Vec<WeaponDef>,
+    /// Owned weapons in slot order (slot 1 first), server-synced.
+    pub owned_weapons: Vec<WeaponDef>,
+    /// Previously equipped weapon id (Q target; server-synced).
+    pub previous_weapon_id: String,
+    /// Last server/predicted magazine per weapon id.
+    pub ammo_by_weapon: HashMap<String, u32>,
+    /// Floor loot currently known to be on the map (LootSpawn/Despawn).
+    pub loot_items: Vec<LootItem>,
+    /// HUD interact prompt line ("" = none), recomputed each tick.
+    pub interact_prompt: String,
+}
+
+impl LocalPlayer {
+    fn weapon_def(&self, id: &str) -> WeaponDef {
+        self.weapon_catalog
+            .iter()
+            .find(|w| w.id == id)
+            .cloned()
+            .unwrap_or_else(WeaponDef::default)
+    }
+
+    /// Apply the server's authoritative inventory (`WeaponState`):
+    /// owned slots, equipped weapon + its ammo/reload, previous weapon.
+    fn apply_weapon_state(
+        &mut self,
+        equipped: &str,
+        previous: &str,
+        slots: &[WeaponSlotState],
+    ) {
+        self.owned_weapons =
+            slots.iter().map(|s| self.weapon_def(&s.weapon_id)).collect();
+        self.ammo_by_weapon = slots
+            .iter()
+            .map(|s| (s.weapon_id.clone(), s.ammo_left))
+            .collect();
+        self.previous_weapon_id = previous.to_string();
+        self.weapon = self.weapon_def(equipped);
+        if let Some(slot) = slots.iter().find(|s| s.weapon_id == equipped) {
+            self.ammo = slot.ammo_left;
+            if slot.reloading {
+                if self.reloading <= 0.0 {
+                    self.reloading = self.weapon.reload_s;
+                }
+            } else {
+                self.reloading = 0.0;
+            }
+        }
+    }
+}
+
+/// Weapon catalog for the client fire path: `data/weapons.ron` when a
+/// candidate path is readable (same convention as the server), else a
+/// built-in table mirroring that file exactly, so stats never diverge
+/// from the server's authoritative rows in the common case.
+pub fn weapon_catalog() -> Vec<WeaponDef> {
+    for p in [
+        "data/weapons.ron",
+        "../../data/weapons.ron",
+        "../data/weapons.ron",
+    ] {
+        if let Ok(s) = std::fs::read_to_string(p)
+            && let Ok(v) = shared::data::load_weapons_ron(&s)
+            && !v.is_empty()
+        {
+            return v;
+        }
+    }
+    let mk = |id: &str,
+              name: &str,
+              damage: f32,
+              hs: f32,
+              interval: f32,
+              mag: u32,
+              reload: f32,
+              range: f32,
+              pellets: u32,
+              auto: bool| WeaponDef {
+        id: id.into(),
+        name: name.into(),
+        damage,
+        headshot_mult: hs,
+        fire_interval_s: interval,
+        mag_size: mag,
+        reload_s: reload,
+        range_m: range,
+        pellets,
+        automatic: auto,
+    };
+    vec![
+        mk("rifle", "Rifle", 25.0, 2.0, 0.12, 30, 1.6, 200.0, 1, true),
+        mk("shotgun", "Scattergun", 9.0, 1.5, 0.9, 6, 2.2, 60.0, 8, false),
+        mk("sniper", "Longshot", 95.0, 2.0, 1.4, 5, 2.8, 400.0, 1, false),
+        mk("smg", "Ripper SMG", 14.0, 1.8, 0.07, 40, 1.8, 120.0, 1, true),
+        mk("lmg", "Bulkhead LMG", 18.0, 1.8, 0.09, 75, 3.5, 180.0, 1, true),
+    ]
 }
 
 #[derive(Resource, Clone, Copy)]
@@ -339,8 +441,12 @@ pub fn install(app: &mut App) {
             None
         }
     };
-    let weapon = WeaponDef::default();
+    let catalog = weapon_catalog();
+    let weapon = catalog.first().cloned().unwrap_or_else(WeaponDef::default);
     let ammo = weapon.mag_size;
+    let starter_id = weapon.id.clone();
+    let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
+    ammo_by_weapon.insert(starter_id.clone(), ammo);
     let state = PlayerState::spawn(LOCAL_SPAWN, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -379,6 +485,11 @@ pub fn install(app: &mut App) {
             prev_grounded: false,
             prev_vy: 0.0,
             prev_move_state: shared::movement::MoveState::Walk,
+            owned_weapons: vec![weapon.clone()],
+            previous_weapon_id: String::new(),
+            ammo_by_weapon,
+            loot_items: Vec::new(),
+            interact_prompt: String::new(),
             weapon,
             kills: 0,
             last_hit_killed: false,
@@ -387,6 +498,7 @@ pub fn install(app: &mut App) {
             token_balance: None,
             placement_est: None,
             match_winner: None,
+            weapon_catalog: catalog,
         })
         .insert_resource(CameraState::default())
         .insert_resource(NetClient {
@@ -473,9 +585,14 @@ fn setup_visuals(
         unlit: true,
         ..default()
     });
+    // Additive + unlit: tracer adds bloom-like heat over the world instead
+    // of occluding it (fade is the thickness shrink in update_tracers —
+    // the material is shared across the pool, so no per-tracer alpha).
     let tracer_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.85, 0.4),
-        emissive: Color::srgb(1.0, 0.7, 0.25).into(),
+        emissive: Color::srgb(1.6, 1.05, 0.35).into(),
+        alpha_mode: bevy::material::AlphaMode::Add,
+        unlit: true,
         ..default()
     });
     // Downloaded CC0 Blocky Characters (assets/models/blocky-characters):
@@ -654,6 +771,7 @@ fn fixed_tick(
     mut local: ResMut<LocalPlayer>,
     mut net: ResMut<NetClient>,
     mut audio_q: ResMut<AudioEventQueue>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     menu: Res<MenuState>,
 ) {
     let dt = world.cfg.tick_dt();
@@ -693,6 +811,85 @@ fn fixed_tick(
     {
         local.reloading = local.weapon.reload_s;
         net.send(&ClientMsg::Reliable(ReliableClientEvent::Reload));
+    }
+
+    // Weapon switching (1/2/3 slots, Q = previous) and floor-loot
+    // pickup (E). These are requests only: the server validates
+    // (owned/alive/Live/cooldown, loot range+LOS) and replies with
+    // WeaponState / LootPickupResult. The local equip below is an
+    // optimistic prediction corrected by that reply; the prompt uses
+    // the shared LOOT_PICKUP_RANGE_M so it agrees with the server gate.
+    {
+        let mut nearest_loot: Option<(u32, String, f32)> = None;
+        for item in &local.loot_items {
+            let pos = Vec3::new(
+                dequantize_cm(item.pos_cm[0]),
+                dequantize_cm(item.pos_cm[1]),
+                dequantize_cm(item.pos_cm[2]),
+            );
+            let d = local.state.pos.distance(pos);
+            if nearest_loot.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
+                nearest_loot = Some((item.loot_id, item.weapon_id.clone(), d));
+            }
+        }
+        let can_interact = !menu_open && local.state.alive;
+        local.interact_prompt = if can_interact {
+            match &nearest_loot {
+                Some((_, wid, d)) if *d <= LOOT_PICKUP_RANGE_M => {
+                    format!("[E] Pick up {}", local.weapon_def(wid).name)
+                }
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if can_interact {
+            let slot_keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3];
+            for (i, key) in slot_keys.into_iter().enumerate() {
+                if keys.just_pressed(key)
+                    && let Some(target) = local.owned_weapons.get(i).cloned()
+                    && target.id != local.weapon.id
+                {
+                    local.previous_weapon_id = local.weapon.id.clone();
+                    local.weapon = target.clone();
+                    local.ammo = *local
+                        .ammo_by_weapon
+                        .get(&target.id)
+                        .unwrap_or(&target.mag_size);
+                    local.reloading = 0.0;
+                    net.send(&ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+                        weapon_id: target.id,
+                    }));
+                }
+            }
+            if keys.just_pressed(KeyCode::KeyQ)
+                && let Some(target) = local
+                    .owned_weapons
+                    .iter()
+                    .find(|w| w.id == local.previous_weapon_id)
+                    .cloned()
+                && target.id != local.weapon.id
+            {
+                local.previous_weapon_id = local.weapon.id.clone();
+                local.weapon = target.clone();
+                local.ammo = *local
+                    .ammo_by_weapon
+                    .get(&target.id)
+                    .unwrap_or(&target.mag_size);
+                local.reloading = 0.0;
+                net.send(&ClientMsg::Reliable(
+                    ReliableClientEvent::SwitchWeaponPrevious,
+                ));
+            }
+            if keys.just_pressed(KeyCode::KeyE)
+                && let Some((loot_id, _, d)) = nearest_loot
+                && d <= LOOT_PICKUP_RANGE_M
+            {
+                net.send(&ClientMsg::Reliable(ReliableClientEvent::PickupLoot {
+                    loot_id,
+                }));
+            }
+        }
     }
 
     // Sample input.
@@ -804,10 +1001,12 @@ fn fixed_tick(
     local.prev_vy = predicted.vel.y;
     local.prev_move_state = predicted.move_state;
 
-    // Fire: click edge (mouse left / gamepad RT), fire-interval + ammo gated.
-    // NOTE: edge-only per spec even though WeaponDef::rifle is automatic;
-    // holding the trigger does not stream shots locally (limitation).
-    let want_fire = mouse.just_pressed(MouseButton::Left) || pad_fire_edge;
+    // Fire: click edge (mouse left / gamepad RT); automatic weapons also
+    // fire while held. All stats (interval/ammo/range) come from the
+    // equipped `local.weapon` def, synced by the server's WeaponState.
+    let want_fire = mouse.just_pressed(MouseButton::Left)
+        || pad_fire_edge
+        || (local.weapon.automatic && mouse.pressed(MouseButton::Left));
     if want_fire
         && cam.locked
         && local.state.alive
@@ -816,6 +1015,9 @@ fn fixed_tick(
         && local.ammo > 0
     {
         local.ammo -= 1;
+        let wid = local.weapon.id.clone();
+        let ammo_now = local.ammo;
+        local.ammo_by_weapon.insert(wid, ammo_now);
         local.fire_cooldown = local.weapon.fire_interval_s;
         local.recoil = 1.0;
         local.muzzle_timer = 0.08;
@@ -869,8 +1071,11 @@ fn fixed_tick(
             local.hitmarker_timer = HITMARKER_S;
         }
         local.pending_tracers.push((origin + dir * 0.6, end));
+        if world_end.is_some() || remote_hit {
+            vfx_q.impact_burst(end, remote_hit);
+        }
         audio_q.push_event(SfxEvent::WeaponFire {
-            weapon: WeaponKind::Rifle,
+            weapon: WeaponKind::from_weapon_id(&local.weapon.id),
             far: false,
         });
         if world_end.is_some() {
@@ -882,7 +1087,7 @@ fn fixed_tick(
             server_time_estimate: server_t_est,
             origin,
             dir,
-            weapon_id: "rifle".into(),
+            weapon_id: local.weapon.id.clone(),
         });
     }
 
@@ -907,6 +1112,7 @@ fn net_recv(
     mut net: ResMut<NetClient>,
     mut remotes: ResMut<RemotePlayers>,
     mut audio_q: ResMut<AudioEventQueue>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     mut menu: ResMut<MenuState>,
 ) {
     // Drain socket first so the borrow ends before processing mutates net.
@@ -997,6 +1203,7 @@ fn net_recv(
                 }
                 if !ack.alive && local.death_cause.is_none() {
                     local.death_cause = Some("server".into());
+                    vfx_q.death_puff(local.state.pos + Vec3::new(0.0, 0.9, 0.0));
                 }
             }
             ServerMsg::Snapshot {
@@ -1069,11 +1276,14 @@ fn net_recv(
                     if killed {
                         local.kills = local.kills.saturating_add(1);
                     }
+                    let wid = local.weapon.id.clone();
+                    local.ammo_by_weapon.insert(wid, ammo_left);
                     audio_q.push_event(if killed {
                         SfxEvent::KillConfirm
                     } else {
                         SfxEvent::HitMarker
                     });
+                    vfx_q.hit_pop(killed);
                     eprintln!("client: HitConfirm seq={seq} dmg={damage:.0} killed={killed}");
                 }
                 ReliableServerEvent::LobbyUpdate {
@@ -1106,6 +1316,8 @@ fn net_recv(
                     reloading,
                 } => {
                     local.ammo = ammo_left;
+                    let wid = local.weapon.id.clone();
+                    local.ammo_by_weapon.insert(wid, ammo_left);
                     if reloading {
                         if local.reloading <= 0.0 {
                             local.reloading = local.weapon.reload_s;
@@ -1125,6 +1337,7 @@ fn net_recv(
                     local.state.grapple.phase = GrapplePhase::Attached;
                     local.state.grapple.anchor = anchor;
                     audio_q.push_event(SfxEvent::GrappleAttach);
+                    vfx_q.grapple_spark(anchor);
                 }
                 ReliableServerEvent::GrappleReject => {
                     local.grapple_rejected_timer = 0.6;
@@ -1132,6 +1345,9 @@ fn net_recv(
                     local.state.grapple.cooldown_timer = world.cfg.grapple_cooldown;
                 }
                 ReliableServerEvent::Death { cause } => {
+                    if local.death_cause.is_none() {
+                        vfx_q.death_puff(local.state.pos + Vec3::new(0.0, 0.9, 0.0));
+                    }
                     audio_q.push_event(SfxEvent::Death);
                     // Placement estimate: snapshot-alive remotes + self,
                     // labelled approximate in the UI (20 Hz snapshots).
@@ -1193,6 +1409,32 @@ fn net_recv(
                         SfxEvent::PurchaseFail
                     });
                     eprintln!("client: ShopResult {skin_id} ok={ok} ({reason})");
+                }
+                ReliableServerEvent::WeaponState {
+                    equipped,
+                    previous,
+                    slots,
+                } => {
+                    // Authoritative inventory: overrides optimistic switch.
+                    local.apply_weapon_state(&equipped, &previous, &slots);
+                    eprintln!(
+                        "client: WeaponState equipped={equipped} previous={previous} slots={}",
+                        slots.len()
+                    );
+                }
+                ReliableServerEvent::LootSpawn { items } => {
+                    local.loot_items = items;
+                    eprintln!("client: LootSpawn {} items", local.loot_items.len());
+                }
+                ReliableServerEvent::LootDespawn { loot_id } => {
+                    local.loot_items.retain(|i| i.loot_id != loot_id);
+                }
+                ReliableServerEvent::LootPickupResult {
+                    loot_id,
+                    ok,
+                    reason,
+                } => {
+                    eprintln!("client: LootPickupResult loot={loot_id} ok={ok} ({reason})");
                 }
                 // === INTEGRATOR PATCH POINT (one place, post-merge) ===
                 // The shared protocol gains LobbyUpdate / MatchStart /
@@ -1371,6 +1613,7 @@ fn update_remotes(
     world: Res<LocalWorld>,
     mut audio_q: ResMut<AudioEventQueue>,
     mut remotes: ResMut<RemotePlayers>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
 ) {
@@ -1437,12 +1680,19 @@ fn update_remotes(
             tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, 0.0, 0.0);
         }
         let dead = remotes.health.get(&id).copied().unwrap_or(1) == 0;
+        let was_visible = visibility
+            .get(vis.root)
+            .map(|v| *v != Visibility::Hidden)
+            .unwrap_or(true);
         if let Ok(mut v) = visibility.get_mut(vis.root) {
             *v = if dead {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
             };
+        }
+        if dead && was_visible {
+            vfx_q.death_puff(pos + Vec3::new(0.0, 0.9, 0.0));
         }
         // Procedural limb swing scaled by speed (parts rotate about centre;
         // pivot-perfect voxel animation is a polish item).
@@ -1731,16 +1981,21 @@ fn update_tracers(
             }
             continue;
         }
-        let dir = tr.to - tr.from;
+        // Fade curve: thickness tapers 0.05 -> ~0.006 and the tail end
+        // recedes toward the target (shared additive material, so scale
+        // is the fade proxy). Reads faster than the old 0.03/0.06s streak.
+        let t01 = (tr.age / TRACER_LIFE_S).clamp(0.0, 1.0);
+        let from = tr.from.lerp(tr.to, t01 * 0.45);
+        let dir = tr.to - from;
         let len = dir.length().max(0.001);
         let up = if dir.normalize().abs().dot(Vec3::Y) > 0.99 {
             Vec3::X
         } else {
             Vec3::Y
         };
-        let mid = (tr.from + tr.to) * 0.5;
+        let mid = (from + tr.to) * 0.5;
         let mut tf = Transform::from_translation(mid).looking_at(tr.to, up);
-        let thick = 0.03 * (1.0 - tr.age / TRACER_LIFE_S).max(0.1);
+        let thick = 0.05 * (1.0 - t01).powf(1.5).max(0.12);
         tf.scale = Vec3::new(thick, thick, len);
         if let Ok(mut t) = transforms.get_mut(e) {
             *t = tf;

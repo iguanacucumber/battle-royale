@@ -19,6 +19,7 @@ mod hud;
 mod menu;
 mod render;
 mod sky;
+mod vfx;
 #[derive(Resource, Default)]
 struct PerfOverlay {
     frames: u32,
@@ -200,6 +201,7 @@ fn main() {
     // === SUBAGENT WIRING (append your install() line here) ===
     render::install(&mut app);
     game::install(&mut app);
+    vfx::install(&mut app);
     hud::install(&mut app);
     audio::install(&mut app);
     app.add_plugins(fsr1::Fsr1Plugin);
