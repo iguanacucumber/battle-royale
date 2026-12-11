@@ -2404,6 +2404,33 @@ mod tests {
     }
 
     #[test]
+    fn mantle_trigger_requires_wish_input() {
+        // Same ledge as mantle_onto_ledge_above_step_height, but
+        // with zero wish input the mantle trigger's wish gate
+        // (wish_now_len > 0.1) rejects even on wall contact: the
+        // body never enters Mantling and instead step-assist
+        // climbs the voxel layers onto the ledge top.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 20, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(36, 4, 24), IVec3::new(43, 9, 31), 5);
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 8.6), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -5.0);
+        let mut saw_mantling = false;
+        for i in 0..30u32 {
+            s = step(&s, &PlayerInput::neutral(i), cfg.tick_dt(), &w, &cfg);
+            if s.move_state == MoveState::Mantling {
+                saw_mantling = true;
+            }
+        }
+        assert!(!saw_mantling, "no wish input must not trigger a mantle");
+        assert_eq!(s.slide_timer, 0.0);
+        assert!(s.grounded);
+        assert!((s.pos.y - 2.5).abs() < 0.01, "step-assist climbs to ledge top y={}", s.pos.y);
+        assert!((s.pos.z - 8.4).abs() < 1e-3, "stopped at face+radius on ledge top edge, z={}", s.pos.z);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
