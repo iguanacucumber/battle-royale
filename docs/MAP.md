@@ -96,8 +96,8 @@ consciously; battle-royale maps must close the border.
 The 400 m map (`generate_large_map`, `BR_MAP=large400`) validates
 **PASS (0 errors, 1 warning)** via `mapcheck --active large400`
 (smoke-run 2026-12-11; not a unit test — 123M cells is too heavy for
-the suite). With the replicated server large-map spiral spawns
-(20 snapped spawns; ASSUMPTION pending shared spawn unification) all
+the suite). With the shared large-map spiral spawns
+(20 snapped spawns from `shared::voxel::spawn_points_on_grid`) all
 spawn/border/no-grapple/floating/grapple checks pass; the single
 warning is reachability being skipped above the 64M-cell guard.
 
@@ -125,10 +125,14 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   severity/kind/voxel/message). Exit codes are unchanged; usage/IO/format
   errors still go to stderr as text.
 - `--active [fixed|procedural|large400|active]` validates the live
-  generated map in-process (no file): fixed uses the server golden-spiral
-  spawns replicated in tools (pending the shared spawn unification),
-  procedural uses `mapgen::spawn_points`, large400 uses the replicated
-  server large-map spiral spawns; under `BR_MAP_FILE`, `active` uses
+  generated map in-process (no file): all generated kinds take their
+  spawns from the shared spawn API
+  (`shared::voxel::spawn_points_on_grid` — the same source server sim
+  and client local spawn use): fixed uses the shared golden-spiral
+  spawns, procedural uses `mapgen::spawn_points` (the shared snap is
+  the identity on the remapped procedural grid, whose solid set is
+  unchanged by the palette remap), large400 uses the shared wide
+  centre-spiral spawns; under `BR_MAP_FILE`, `active` uses
   the BRMP's embedded spawn points. Combinable with `--json` (source
   label `active:<kind>`, or `active:brmp:<path>` under `BR_MAP_FILE`);
   exit codes unchanged.
@@ -145,16 +149,15 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    writes BRMP by extension (PR #32); the dump format remains as the
    `vox` default interim interchange. The procedural map's validation
    outcome is pinned clean (PR #26), and large400 validates with
-   replicated spiral spawns (PR #47; reachability skipped >64M cells).
+   shared spiral spawns (reachability skipped >64M cells).
 2. **Procedural map is live but opt-in, and not yet a 400 m match map**:
    `build_active_map()` defaults to the deterministic dev arena;
    `BR_MAP=procedural` (64 m) is the exception. A full-size match map
    assembled from the downloaded kit still has to pass `validate_map`
-   (all 20 spawns, closed border) before meshing. Spawn sources also
-   still differ by mode (server golden spiral / procedural cells vs.
-   `mapgen::spawn_points`); unifying them behind the active-map seam is
-   in flight, since spawn #0 must stay identical on server and client in
-   both modes.
+   (all 20 spawns, closed border) before meshing. Spawn sources are
+   unified behind the active-map seam (`shared::voxel::spawn_points_on_grid`,
+   PR #66): server, client and `mapcheck --active` all derive spawns
+   from it, so spawn #0 stays identical across consumers in every mode.
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.

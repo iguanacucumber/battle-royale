@@ -5,7 +5,7 @@
 //! meshing/streaming exists. [`validate_map_data`] adapts a BRMP
 //! [`MapData`] (see [`shared::map_format`]) to the same checks.
 //!
-//! Spawn semantics (ASSUMPTION, documented for the integrator): a spawn
+//! Spawn semantics: a spawn
 //! `Vec3` is a *feet* position in world metres, matching
 //! `PlayerState::pos` (`eye_pos` adds 1.62 m). Its voxel cell is
 //! `VoxelGrid::world_to_voxel` (floor division by `VOXEL_SIZE` = 0.25 m).
@@ -560,7 +560,8 @@ const USAGE: &str = "\
 usage: tools mapcheck [--json] [--active [fixed|procedural|large400|active]] <dumpfile|.brmp> [spawnfile]
   --active    validate the live generated map in-process instead of a
               file (kind defaults to `active`, i.e. BR_MAP selection);
-              large400 uses the replicated server large-map spiral spawns
+              spawns come from the shared spawn API
+              (`shared::voxel::spawn_points_on_grid`)
 
 Validate a voxel map. Prints issues grouped by severity, or one JSON
 object with `--json` (exit codes unchanged; usage/IO/format errors
@@ -766,70 +767,6 @@ fn format_voxel(v: Option<IVec3>) -> String {
     }
 }
 
-/// Spawn list for `--active fixed`: replica of the server's golden-spiral
-/// spawns (`crates/server/src/sim.rs` `spawn_position_for` — centre
-/// (32, 32) m, radius ≤ 8 m, index 0 at the centre) snapped to `grid`'s
-/// surface. ASSUMPTION: replicated here because tools cannot import the
-/// server crate; when spawn unification lands a shared spawn fn, this
-/// should call it instead of duplicating the formula.
-pub fn active_fixed_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
-    use shared::WorldQuery as _;
-    let top_m = grid.dims.y as f32 * shared::voxel::VOXEL_SIZE;
-    (0..count)
-        .map(|i| {
-            let angle = i as f32 * 2.399_963;
-            let radius = if i == 0 {
-                0.0
-            } else {
-                (1.5 + i as f32 * 0.9).min(8.0)
-            };
-            let pos = Vec3::new(
-                32.0 + angle.cos() * radius,
-                1.0,
-                32.0 + angle.sin() * radius,
-            );
-            match grid.ground_height_within(pos, top_m, top_m) {
-                Some(y) => Vec3::new(pos.x, y, pos.z),
-                None => pos,
-            }
-        })
-        .collect()
-}
-
-/// Spawn list for `--active large400`: replica of the server's
-/// large-map spiral (`crates/server/src/sim.rs` `spawn_pos_yaw_impl`
-/// large branch — golden angle around the grid centre, radius
-/// 0 / min(1.5+i*2.2, 48) m) snapped to `grid`'s surface.
-/// ASSUMPTION: replicated here because tools cannot import the server
-/// crate; swap for the shared spawn fn when spawn unification lands.
-pub fn active_large_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
-    let centre = Vec3::new(
-        grid.dims.x as f32 * shared::voxel::VOXEL_SIZE * 0.5,
-        0.0,
-        grid.dims.z as f32 * shared::voxel::VOXEL_SIZE * 0.5,
-    );
-    let top_m = grid.dims.y as f32 * shared::voxel::VOXEL_SIZE;
-    (0..count)
-        .map(|i| {
-            let angle = i as f32 * 2.399_963;
-            let radius = if i == 0 {
-                0.0
-            } else {
-                (1.5 + i as f32 * 2.2).min(48.0)
-            };
-            let pos = Vec3::new(
-                centre.x + angle.cos() * radius,
-                1.0,
-                centre.z + angle.sin() * radius,
-            );
-            match grid.ground_height_within(pos, top_m, top_m) {
-                Some(y) => Vec3::new(pos.x, y, pos.z),
-                None => pos,
-            }
-        })
-        .collect()
-}
-
 /// Spawn count validated by `--active`: the default player count
 /// (`Config::default().max_players`, currently 20). The server's
 /// warn-only startup validation uses its live config value instead;
@@ -839,30 +776,45 @@ pub fn active_spawn_count() -> usize {
 }
 
 /// Spawn list for one `--active` kind on an already-built grid.
+///
+/// Generated kinds delegate to the shared spawn API
+/// (`shared::voxel::spawn_points_on_grid`, the single source of truth
+/// also used by server sim and client local spawn since the spawn
+/// unification): `Fixed` is the shared golden spiral (spawn #0
+/// `(32, 1, 32)`) snapped onto `grid`, `Large400` is the shared wide
+/// centre spiral snapped onto `grid`, and `Procedural` is
+/// `mapgen::spawn_points(TEST_MAP_SEED, count)` snapped onto `grid` —
+/// on the remapped procedural grid the snap is the identity (the remap
+/// rewrites palette ids only, so the solid set is identical to
+/// mapgen's and each mapgen spawn already sits on its surface), i.e.
+/// the same points the old unsnapped mapgen call returned.
+///
 /// `Active` with BRMP data (BR_MAP_FILE selected) uses the file's
 /// embedded spawns, mirroring `build_active_map` precedence; without
-/// BRMP data it resolves by the current BR_MAP env flags.
+/// BRMP data it resolves by the current BR_MAP env flags
+/// (`shared::voxel::active_map_kind`) through the same shared call.
+/// `grid` must be the map built for `kind`, as
+/// [`shared::voxel::spawn_points_on_grid`] requires.
 pub fn active_spawns_for(
     kind: crate::mapbench::MapKind,
     grid: &VoxelGrid,
     brmp_data: Option<&MapData>,
 ) -> Vec<Vec3> {
+    use shared::voxel::{ActiveMapKind, spawn_points_on_grid};
     let count = active_spawn_count();
     match kind {
-        crate::mapbench::MapKind::Fixed => active_fixed_spawns(grid, count),
+        crate::mapbench::MapKind::Fixed => spawn_points_on_grid(grid, ActiveMapKind::Fixed, count),
         crate::mapbench::MapKind::Procedural => {
-            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, count)
+            spawn_points_on_grid(grid, ActiveMapKind::Procedural, count)
         }
-        crate::mapbench::MapKind::Large400 => active_large_spawns(grid, count),
+        crate::mapbench::MapKind::Large400 => {
+            spawn_points_on_grid(grid, ActiveMapKind::Large, count)
+        }
         crate::mapbench::MapKind::Active => {
             if let Some(md) = brmp_data {
                 map_data_spawns(md)
-            } else if shared::large_map_enabled() {
-                active_large_spawns(grid, count)
-            } else if shared::procedural_map_enabled() {
-                shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, count)
             } else {
-                active_fixed_spawns(grid, count)
+                spawn_points_on_grid(grid, shared::voxel::active_map_kind(), count)
             }
         }
     }
@@ -883,8 +835,8 @@ pub fn active_json_source(
 /// Build the grid + spawn list for `--active <kind>` via
 /// [`crate::mapbench::build_map`] (same construction as the live game
 /// maps). Returns (grid, spawns, structure_only, source label).
-/// Large400 spawns replicate the server large-map spiral (see
-/// [`active_large_spawns`]); reachability still skips above 64M cells.
+/// Generated-kind spawns come from the shared spawn API (see
+/// [`active_spawns_for`]); reachability still skips above 64M cells.
 /// Under `BR_MAP_FILE`, Active spawns come from the BRMP's embedded
 /// spawn points (reloaded here; an invalid file already panics inside
 /// `build_active_map` before this point, matching the seam).
@@ -1544,30 +1496,66 @@ mod tests {
     }
 
     #[test]
-    fn active_large_spawns_centre_and_snap() {
+    fn active_spawns_for_large400_centre_and_snap() {
         // 512x8x512 voxels (128 m): the <=48 m spiral fits inside.
+        // The shared Large-kind path is grid-relative (centre spiral +
+        // snap), so it expresses this synthetic grid directly.
         let mut g = VoxelGrid::empty(IVec3::new(512, 8, 512));
         g.fill_box(IVec3::new(0, 0, 0), IVec3::new(511, 0, 511), 1);
-        let spawns = active_large_spawns(&g, 20);
-        assert_eq!(spawns.len(), 20);
+        let spawns = active_spawns_for(crate::mapbench::MapKind::Large400, &g, None);
+        assert_eq!(spawns.len(), active_spawn_count());
+        // Exactly the shared Large-kind spawns on this grid.
+        assert_eq!(
+            spawns,
+            shared::voxel::spawn_points_on_grid(
+                &g,
+                shared::voxel::ActiveMapKind::Large,
+                active_spawn_count(),
+            )
+        );
         // Centre of the 128 m grid at (64, _, 64), snapped to the floor
         // top (y=0 voxel -> surface 0.25 m).
         assert_eq!(spawns[0], Vec3::new(64.0, 0.25, 64.0));
         for s in &spawns {
-            assert!(s.x >= 0.0 && s.x <= 128.0 && s.z >= 0.0 && s.z <= 128.0, "{s:?}");
+            assert!(
+                s.x >= 0.0 && s.x <= 128.0 && s.z >= 0.0 && s.z <= 128.0,
+                "{s:?}"
+            );
             assert_eq!(s.y, 0.25);
         }
-        assert!(active_large_spawns(&g, 0).is_empty());
     }
 
     #[test]
-    fn active_fixed_spawns_match_server_spiral() {
+    fn active_spawns_for_fixed_matches_shared_spiral() {
         let g = shared::build_test_map(shared::TEST_MAP_SEED);
-        let spawns = active_fixed_spawns(&g, 20);
+        let spawns = active_spawns_for(crate::mapbench::MapKind::Fixed, &g, None);
         assert_eq!(spawns.len(), 20);
+        // Exactly the shared spiral, snapped onto the fixed grid.
+        assert_eq!(
+            spawns,
+            shared::voxel::spawn_points_on_grid(&g, shared::voxel::ActiveMapKind::Fixed, 20,)
+        );
         assert_eq!(spawns[0], Vec3::new(32.0, 1.0, 32.0));
         let issues = validate_map(&g, &spawns, &MapValidationConfig::default());
         assert_eq!(kinds(&issues), vec![MapIssueKind::BorderOpen], "{issues:?}");
+    }
+
+    #[test]
+    fn active_spawns_for_procedural_matches_mapgen_on_remapped_grid() {
+        // Pure kind-parameterized calls (no env mutation): the grid is
+        // the remapped procedural grid `build_map_for_kind` builds,
+        // whose solid set is identical to mapgen's (remap rewrites
+        // palette ids only), so the shared snap is the identity and
+        // tools spawns stay exactly the old mapgen spawn list.
+        let grid = shared::voxel::build_map_for_kind(shared::voxel::ActiveMapKind::Procedural);
+        let spawns = active_spawns_for(crate::mapbench::MapKind::Procedural, &grid, None);
+        assert_eq!(
+            spawns,
+            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, active_spawn_count(),)
+        );
+        // Spawn #0: deterministic mapgen plateau point (not the fixed
+        // centre), unchanged from the pre-delegation mapgen call.
+        assert_eq!(spawns[0], Vec3::new(33.875, 3.25, 26.875));
     }
 
     #[test]
