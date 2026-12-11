@@ -28,9 +28,11 @@ pub use protocol::{
 };
 pub use voxel::{
     ActiveMapKind, CHUNK_SIZE, MAX_GRID_CELLS, TEST_MAP_DIMS, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid,
-    WATER_PALETTE_ID, brmp_map_path, build_active_map, build_map_for_kind,
-    build_map_from_brmp_bytes, build_test_map, large_map_enabled, procedural_map_enabled,
-    remap_mapgen_grid, remap_mapgen_palette,
+    WATER_PALETTE_ID, active_spawn_points, brmp_map_path, build_active_map,
+    build_active_map_with_spawns, build_active_map_with_spawns_and_loot, build_map_for_kind,
+    build_map_from_brmp_bytes, build_map_with_spawns_and_loot_from_brmp_bytes, build_test_map,
+    fixed_spawn_points, large_map_enabled, procedural_map_enabled, remap_mapgen_grid,
+    remap_mapgen_palette, spawn_points_for_map, spawn_points_on_grid,
 };
 pub use world::{RayHit, WorldQuery};
 pub use zone::ZoneState;

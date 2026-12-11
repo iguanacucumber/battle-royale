@@ -495,7 +495,10 @@ mod tests {
     fn ground_probes_reject_nonfinite_xz_and_extreme_y() {
         let w = world();
         assert_eq!(w.ground_height(Vec3::new(f32::NAN, 0.0, 0.0), 5.0), None);
-        assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, f32::INFINITY), 5.0), None);
+        assert_eq!(
+            w.ground_height(Vec3::new(0.0, 0.0, f32::INFINITY), 5.0),
+            None
+        );
         assert_eq!(
             w.ground_height_within(Vec3::new(f32::NEG_INFINITY, 0.0, 0.0), 5.0, 4.0),
             None
@@ -512,7 +515,10 @@ mod tests {
             w.ground_height_within(Vec3::new(1e30, 0.0, 1e30), 5.0, f32::INFINITY),
             Some(0.0)
         );
-        assert_eq!(w.ground_height_within(Vec3::new(0.0, 0.0, 0.0), -1e30, 4.0), None);
+        assert_eq!(
+            w.ground_height_within(Vec3::new(0.0, 0.0, 0.0), -1e30, 4.0),
+            None
+        );
     }
 
     #[test]
