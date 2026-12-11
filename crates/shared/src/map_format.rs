@@ -409,13 +409,11 @@ pub fn decode_map(bytes: &[u8]) -> Result<MapData, MapFormatError> {
         usize::try_from(no_grapple_len).map_err(|_| MapFormatError::InvalidLength)?;
     let no_grapple = reader.take(no_grapple_len_usize)?.to_vec();
     // Padding bits past the last voxel must be zero (canonical form).
-    if expected_voxels % 8 != 0 {
-        if let Some(last) = no_grapple.last() {
-            let used_bits = (expected_voxels % 8) as u32;
-            if last >> used_bits != 0 {
-                return Err(MapFormatError::InvalidLength);
-            }
-        }
+    if expected_voxels % 8 != 0
+        && let Some(last) = no_grapple.last()
+        && last >> ((expected_voxels % 8) as u32) != 0
+    {
+        return Err(MapFormatError::InvalidLength);
     }
 
     let spawn_points = read_points(&mut reader)?;
@@ -486,7 +484,7 @@ fn voxel_count_for_dims(dims: IVec3) -> Result<u64, MapFormatError> {
 
 fn no_grapple_byte_len(voxel_count: u64) -> u64 {
     // Avoids the `+ 7` overflow edge.
-    voxel_count / 8 + u64::from(voxel_count % 8 != 0)
+    voxel_count / 8 + u64::from(!voxel_count.is_multiple_of(8))
 }
 
 fn pack_no_grapple(flags: &[bool], count: usize) -> Vec<u8> {
@@ -535,7 +533,7 @@ fn encode_rle(voxels: &[u8]) -> Vec<u8> {
 }
 
 fn decode_rle_runs(rle: &[u8], expected_voxels: u64) -> Result<Vec<(u32, u8)>, MapFormatError> {
-    if rle.len() % 5 != 0 {
+    if !rle.len().is_multiple_of(5) {
         return Err(MapFormatError::InvalidRle);
     }
     // One run per 5 input bytes: capacity is bounded by the input size,
@@ -543,7 +541,10 @@ fn decode_rle_runs(rle: &[u8], expected_voxels: u64) -> Result<Vec<(u32, u8)>, M
     let mut runs = Vec::with_capacity(rle.len() / 5);
     let mut sum: u64 = 0;
     let mut prev_value: Option<u8> = None;
-    for chunk in rle.chunks_exact(5) {
+    let mut i = 0usize;
+    while i < rle.len() {
+        let chunk = &rle[i..i + 5];
+        i += 5;
         let count = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let value = chunk[4];
         if count == 0 || prev_value == Some(value) {
