@@ -777,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)] // pinning the compile-time VFX_ENTITY_CAP bound is the test's intent
     fn pool_cap_is_hard() {
         assert_eq!(VFX_ENTITY_CAP, 192 + 4 + 3 + 32);
         assert!(VFX_ENTITY_CAP < 256);
