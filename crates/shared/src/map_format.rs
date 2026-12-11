@@ -26,7 +26,7 @@
 //! | 12 | no-grapple bits | `len` bytes | see below |
 //! | 13 | spawn count | `u32` LE | point count |
 //! | 14 | spawn points | `count * 12` bytes | 3 x `i32` LE per point, cm-quantized (below) |
-//! | 15 | loot count | `u32` LE | reserved in v1; writers may emit 0 |
+//! | 15 | loot count | `u32` LE | point count (0 via [`MapData::from_grid`], which leaves loot empty) |
 //! | 16 | loot points | `count * 12` bytes | same encoding as spawns |
 //!
 //! The file ends exactly after field 16. Trailing bytes are rejected
@@ -52,7 +52,9 @@
 //! One bit per voxel, same row-major order. Voxel `i` is byte `i / 8`,
 //! bit `i % 8` (LSB-first); bit set = no-grapple. Padding bits in the final
 //! byte beyond `voxel_count` must be zero (decoder rejects non-zero padding
-//! as [`MapFormatError::InvalidLength`]; the encoder always zeroes them).
+//! as [`MapFormatError::InvalidLength`]; canonical in-memory data — e.g.
+//! from [`MapData::from_grid`] or decoding — has them zero, and
+//! [`encode_map`] writes the packed bytes as stored).
 //!
 //! # Point quantization (fields 14, 16)
 //!
@@ -802,6 +804,127 @@ mod tests {
         data.loot_points = vec![[7.89, 0.01, -42.42]];
         let bytes = encode_map(&data);
         assert_eq!(decode_map(&bytes).unwrap(), data);
+    }
+
+    /// Golden byte-layout pin for a minimal fixture, hand-derived from
+    /// the module layout (not snapshotted from `encode_map` output):
+    /// name "tiny" (4 bytes), dims 2x2x1 = 4 voxels `[1, 1, 0, 0]`
+    /// (RLE runs `2x1`, `2x0`), a 2-entry palette, one spawn, one loot.
+    /// Total = 4 magic + 2 version + 4 name_len + 4 name + 12 dims +
+    /// 4 palette_len + 8 palette + 8 voxel_count + 4 rle_len +
+    /// 10 RLE (2 runs x 5) + 4 no_grapple_len + 1 no_grapple +
+    /// 4 spawn_count + 12 spawn + 4 loot_count + 12 loot = 97.
+    /// Any silent change to field order, width, endianness, RLE run
+    /// shape, or cm quantization breaks this test (and must bump the
+    /// format version rather than reinterpret v1 bytes).
+    #[test]
+    fn golden_layout_minimal_fixture() {
+        let grid = VoxelGrid {
+            dims: IVec3::new(2, 2, 1),
+            voxels: vec![1, 1, 0, 0],
+            // Voxels 0 and 3 flagged: packed byte bits 0 and 3.
+            no_grapple: vec![true, false, false, true],
+        };
+        let mut data = MapData::from_grid(
+            &grid,
+            "tiny",
+            vec![[0, 0, 0, 0], [255, 0, 0, 255]],
+            vec![[1.23, -4.56, 0.0]],
+        );
+        data.loot_points = vec![[7.89, 0.01, -42.42]];
+
+        let bytes = encode_map(&data);
+        assert_eq!(bytes.len(), 97);
+
+        // Magic, version (u16 LE 1), name length (u32 LE 4), name.
+        assert_eq!(&bytes[0..4], b"BRMP");
+        assert_eq!(&bytes[4..6], &[1u8, 0]);
+        assert_eq!(&bytes[6..10], &[4u8, 0, 0, 0]);
+        assert_eq!(&bytes[10..14], b"tiny");
+        // Dims: 3 x i32 LE (x=2, y=2, z=1).
+        assert_eq!(&bytes[14..18], &[2u8, 0, 0, 0]);
+        assert_eq!(&bytes[18..22], &[2u8, 0, 0, 0]);
+        assert_eq!(&bytes[22..26], &[1u8, 0, 0, 0]);
+        // Palette length (u32 LE 2) and RGBA entries in index order.
+        assert_eq!(&bytes[26..30], &[2u8, 0, 0, 0]);
+        assert_eq!(&bytes[30..38], &[0u8, 0, 0, 0, 255, 0, 0, 255]);
+        // Stored voxel count (u64 LE 4), RLE byte length (u32 LE 10).
+        assert_eq!(&bytes[38..46], &[4u8, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[46..50], &[10u8, 0, 0, 0]);
+        // RLE runs of (count u32 LE, value u8): 2x1 then 2x0.
+        assert_eq!(&bytes[50..55], &[2u8, 0, 0, 0, 1]);
+        assert_eq!(&bytes[55..60], &[2u8, 0, 0, 0, 0]);
+        // No-grapple length (u32 LE ceil(4/8)=1) and packed bits.
+        assert_eq!(&bytes[60..64], &[1u8, 0, 0, 0]);
+        assert_eq!(&bytes[64..65], &[0b0000_1001u8]);
+        // Spawn section: count 1, point cm [123, -456, 0].
+        assert_eq!(&bytes[65..69], &[1u8, 0, 0, 0]);
+        assert_eq!(&bytes[69..73], &[123u8, 0, 0, 0]);
+        assert_eq!(&bytes[73..77], &[56u8, 254, 255, 255]);
+        assert_eq!(&bytes[77..81], &[0u8, 0, 0, 0]);
+        // Loot section: count 1, point cm [789, 1, -4242].
+        assert_eq!(&bytes[81..85], &[1u8, 0, 0, 0]);
+        assert_eq!(&bytes[85..89], &[21u8, 3, 0, 0]);
+        assert_eq!(&bytes[89..93], &[1u8, 0, 0, 0]);
+        assert_eq!(&bytes[93..97], &[110u8, 239, 255, 255]);
+    }
+
+    /// Golden length/offset pin for [`sample_map`], hand-derived from
+    /// the fixture fills: name "test-map-λ" is 11 UTF-8 bytes (9 ASCII +
+    /// 2 for λ); dims 16x16x2 = 512 voxels; palette 4 entries;
+    /// voxel fills give RLE runs 300x1, 100x2, 100x0 (indices
+    /// 400..500 stay 0), 3x3, 9x0 (indices 503..512 stay 0) — 5 runs,
+    /// 25 bytes, summing to 512. Total = 4 magic + 2 version +
+    /// 4 name_len + 11 name + 12 dims + 4 palette_len + 16 palette +
+    /// 8 voxel_count + 4 rle_len + 25 RLE + 4 no_grapple_len +
+    /// 64 no_grapple (512/8) + 4 spawn_count + 36 spawns (3 x 12) +
+    /// 4 loot_count + 0 loot = 202.
+    #[test]
+    fn golden_layout_sample_fixture_length_and_offsets() {
+        let bytes = encode_map(&sample_map());
+        assert_eq!(bytes.len(), 202);
+
+        assert_eq!(&bytes[0..4], b"BRMP");
+        assert_eq!(&bytes[4..6], &[1u8, 0]);
+        assert_eq!(&bytes[6..10], &[11u8, 0, 0, 0]);
+        assert_eq!(&bytes[10..21], "test-map-λ".as_bytes());
+        // Dims at 21: x=16, y=16, z=2 (each i32 LE).
+        assert_eq!(&bytes[21..25], &[16u8, 0, 0, 0]);
+        assert_eq!(&bytes[25..29], &[16u8, 0, 0, 0]);
+        assert_eq!(&bytes[29..33], &[2u8, 0, 0, 0]);
+        // Palette length 4 at 33, then the 4 RGBA entries at 37..53.
+        assert_eq!(&bytes[33..37], &[4u8, 0, 0, 0]);
+        assert_eq!(
+            &bytes[37..53],
+            &[0u8, 0, 0, 0, 255, 0, 0, 255, 0, 255, 0, 128, 10, 20, 30, 40]
+        );
+        // Stored voxel count (u64 LE 512) at 53, RLE length 25 at 61.
+        assert_eq!(&bytes[53..61], &[0u8, 2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bytes[61..65], &[25u8, 0, 0, 0]);
+        // The five RLE runs at 65..90 (count u32 LE, value u8).
+        assert_eq!(&bytes[65..70], &[44u8, 1, 0, 0, 1]); // 300 of 1
+        assert_eq!(&bytes[70..75], &[100u8, 0, 0, 0, 2]);
+        assert_eq!(&bytes[75..80], &[100u8, 0, 0, 0, 0]);
+        assert_eq!(&bytes[80..85], &[3u8, 0, 0, 0, 3]);
+        assert_eq!(&bytes[85..90], &[9u8, 0, 0, 0, 0]);
+        // No-grapple byte length 64 at 90; payload at 94..158 holds
+        // the fixture flags (voxels 0..10, 255, 256, 257, 511 set).
+        assert_eq!(&bytes[90..94], &[64u8, 0, 0, 0]);
+        assert_eq!(bytes[94], 0xFF); // voxels 0..8 all set
+        assert_eq!(bytes[95], 0b11); // voxels 8, 9 set
+        assert_eq!(bytes[125], 0x80); // voxel 255 = byte 31, bit 7
+        assert_eq!(bytes[126], 0b11); // voxels 256, 257 = byte 32, bits 0-1
+        assert_eq!(bytes[157], 0x80); // voxel 511 = byte 63, bit 7
+        assert!(bytes[96..125].iter().all(|&b| b == 0));
+        assert!(bytes[127..157].iter().all(|&b| b == 0));
+        // Spawn count 3 at 158; first spawn cm [0, 25, -123] at 162.
+        assert_eq!(&bytes[158..162], &[3u8, 0, 0, 0]);
+        assert_eq!(&bytes[162..166], &[0u8, 0, 0, 0]);
+        assert_eq!(&bytes[166..170], &[25u8, 0, 0, 0]);
+        assert_eq!(&bytes[170..174], &[133u8, 255, 255, 255]);
+        // Loot count 0 closes the file at 198 (spawn section spans
+        // 162..198 = 3 points x 12 bytes, no trailing bytes).
+        assert_eq!(&bytes[198..202], &[0u8, 0, 0, 0]);
     }
 
     #[test]
