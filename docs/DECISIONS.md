@@ -85,6 +85,13 @@
   cleaned up on rename failure), so an interrupted write cannot
   truncate a previously saved map/dump. Validation runs before the
   temp file is touched in `save_map`.
+- **Streaming config follows the quality preset**: `ChunkStreamConfig`
+  derives from `QualitySettings::view_distance()` (150/250/400 m →
+  load radii 19/32/50 chunks, unload +2 hysteresis, LOD boundaries
+  [v/3, 2v/3, v]); invalid distances fall back to the Low defaults.
+  Runtime preset switches are picked up by polling the settings
+  resource (no change signal exists upstream). LOD bands currently
+  cull via `VisibilityRange` only; downsampled far meshes are in flight.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (current 1-chunk-1-mesh renderer).
   large400 spawns 2,759 chunks — over the <1500 budget — so chunk
