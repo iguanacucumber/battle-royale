@@ -56,7 +56,25 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   current renderer), BRMP encoded size, grid memory, generation time.
   `all` benches fixed+procedural (`large400` separately: seconds +
   ~250 MB grid). `--chunks` lists per-chunk stats for one kind instead
-  of the totals. Latest numbers + caveats in `docs/PERF.md`.
+  of the totals. `--stream-sim` (combinable with `--json`, not with
+  `--chunks` — that combination is a usage error, exit 2; `all` loops
+  fixed+procedural sequentially like the totals) runs a headless
+  positional simulation of the client chunk streamer instead: a
+  documented mirror of the pure formulas in
+  `crates/client/src/chunk_stream.rs` (tools cannot import the client
+  crate) driven along a centre-row camera path (chunk x across the
+  map at the world-centre y/z chunk, camera at the camera-chunk
+  centre), one path step per throttled 0.25 s pass. Per step it
+  reports managed/decimated counts plus spawned/despawned events
+  (load within radius 19, unload strictly beyond 21 at the Low
+  150 m defaults, LOD [50, 100, 150] m; decimated = Far+Beyond per
+  `uses_decimated_mesh`, while `visible` excludes Beyond, which the
+  client culls with an empty visibility range). Managed counts are
+  positional upper bounds — every Y layer of a desired column counts,
+  whereas the client spawns only mesh-nonempty chunks — so compare
+  against the reported nonempty-chunk ground truth. Full↔decimated
+  category respawns are counted separately (`category_changes`), not
+  folded into churn. Latest numbers + caveats in `docs/PERF.md`.
 - `replay [--json] --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
