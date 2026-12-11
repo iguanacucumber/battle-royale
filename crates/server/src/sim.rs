@@ -237,25 +237,44 @@ pub fn validate_startup_map(grid: &VoxelGrid, spawns: &[Vec3]) -> Vec<tools::map
 }
 
 /// Run [`validate_startup_map`] and log the outcome. Warn-only by
-/// design: dev maps intentionally fail `BorderOpen` (jumpable lip,
-/// zone containment), so issues must never abort startup. Returns the
-/// issues for callers/tests that want them.
+/// default: dev maps intentionally fail `BorderOpen` (jumpable lip,
+/// zone containment), so issues must not abort startup. Opt-in strict
+/// mode for shipped maps: `BR_MAP_STRICT` (truthy `1`/`true`/`yes`/`on`
+/// case-insensitively; see `tools::mapcheck::strict_enabled_for`) is
+/// read here — inside this log fn, the single seam, so
+/// [`validate_startup_map`] itself stays pure/non-panicking. In strict
+/// mode every issue is still logged, then an error-severity verdict
+/// panics `'[server] strict map validation failed: {summary}'`
+/// (fail-fast at boot). Non-strict logging is unchanged. Returns the
+/// issues for callers/tests that want them (never reached when the
+/// strict panic fires).
 pub fn log_startup_map_validation(
     grid: &VoxelGrid,
     spawns: &[Vec3],
 ) -> Vec<tools::mapcheck::MapIssue> {
     let issues = validate_startup_map(grid, spawns);
     let summary = tools::mapcheck::summarize_map_issues(&issues);
+    let strict = tools::mapcheck::strict_validation_enabled();
+    let fail = tools::mapcheck::strict_should_fail(&issues, strict);
     if issues.is_empty() {
         eprintln!("[server] map validation: {summary}");
     } else {
-        eprintln!("[server] map validation: {summary} (continuing; see docs/MAP.md)");
+        if fail {
+            eprintln!(
+                "[server] map validation: {summary} (BR_MAP_STRICT=1 strict mode; see docs/MAP.md)"
+            );
+        } else {
+            eprintln!("[server] map validation: {summary} (continuing; see docs/MAP.md)");
+        }
         for issue in &issues {
             eprintln!(
                 "[server] mapcheck {:?} voxel {:?}: {}",
                 issue.kind, issue.voxel, issue.message
             );
         }
+    }
+    if fail {
+        panic!("[server] strict map validation failed: {summary}");
     }
     issues
 }
@@ -769,8 +788,10 @@ impl ServerSim {
         cfg.zone_start_radius = if is_large_grid(&world) { 160.0 } else { 40.0 };
         let zone = ZoneState::new(&cfg, zone_centre_for(&world));
         let loot = build_loot_on_grid(&weapons, &world);
-        // Warn-only startup validation (docs/MAP.md): log mapcheck
-        // issues for the snapped join spawns; never abort startup.
+        // Startup validation (docs/MAP.md): warn-only by default
+        // logging mapcheck issues for the snapped join spawns; under
+        // opt-in BR_MAP_STRICT the log fn panics on errors (shipped
+        // maps fail fast at boot — see log_startup_map_validation).
         // In BRMP mode with embedded spawns the validated set is that
         // same embedded set (snapped), not `max_players` spiral
         // points; every other mode validates the `max_players`

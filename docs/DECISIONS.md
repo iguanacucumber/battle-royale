@@ -60,14 +60,21 @@
   (`get()==0` on every side), deliberately unlike `WorldQuery::is_solid`'s
   implicit solid floor at `y < 0` — geometry vs. physics. Malformed
   storage (length != dims product) counts 0 faces, never panics.
-- **Validation is warn-only at startup (server and client)**:
-  `Sim::build` logs `mapcheck` issues for the active map +
-  `cfg.max_players` snapped spawns, and client install logs the same
-  check for the local spawn, both via the shared
-  `summarize_map_issues` helper — but neither ever aborts, because the
-  fixed dev map intentionally fails `BorderOpen` (jumpable lip; zone
-  containment). Hard gating belongs in CI via `mapcheck` exit codes /
-  `--json` / `--active`, not boot.
+- **Validation is warn-only at startup by default, with opt-in strict
+  gating (server and client)**: `Sim::build` logs `mapcheck` issues
+  for the active map + `cfg.max_players` snapped spawns, and client
+  install logs the same check for the local spawn, both via the shared
+  `summarize_map_issues` helper — but by default neither aborts,
+  because the fixed dev map intentionally fails `BorderOpen`
+  (jumpable lip; zone containment). Shipped maps opt into fail-fast
+  boot with `BR_MAP_STRICT` truthy (`1`/`true`/`yes`/`on`,
+  case-insensitive; everything else incl. unset/empty is false — pure
+  helpers in `tools::mapcheck`): both log fns (the single env-read
+  seam; `validate_startup_map` stays non-panicking) log every issue,
+  then panic `[server]/[client] strict map validation failed:
+  {summary}` on any error-severity issue (warnings alone never
+  fail). CI hard gating remains `mapcheck` exit codes / `--json` /
+  `--active`.
 - **Grapple coverage is a straight-line count**: exposed grappleable
   solids within the 25 m grapple range per spawn (default min 100)
   that a DDA raycast from eye height (feet + 1.62 m) reaches first;

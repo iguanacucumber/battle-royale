@@ -545,6 +545,46 @@ pub fn validate_map_data(
     Ok(validate_map(&grid, &map_data_spawns(data), cfg))
 }
 
+/// Environment variable opting shipped-map startups into strict
+/// validation (see [`strict_enabled_for`]). Read by the server and
+/// client startup log helpers via [`strict_validation_enabled`];
+/// unset by default, so both startups stay warn-only.
+pub const STRICT_VALIDATION_ENV: &str = "BR_MAP_STRICT";
+
+/// Pure predicate for [`STRICT_VALIDATION_ENV`] values: `Some(v)` is
+/// truthy iff `v` equals (ASCII case-insensitively) exactly one of
+/// `"1"`, `"true"`, `"yes"`, `"on"`. Everything else is false:
+/// `None` (unset / non-UTF-8), `""` (empty), `"0"`, `"false"`, `"no"`,
+/// `"off"`, any other garbage, and any value with surrounding
+/// whitespace (no trimming is performed — the set above is pinned).
+/// Tests use this helper directly so they never mutate the process
+/// environment.
+pub fn strict_enabled_for(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => {
+            v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+                || v.eq_ignore_ascii_case("on")
+        }
+        None => false,
+    }
+}
+
+/// True when strict shipped-map validation is opted into via
+/// `BR_MAP_STRICT` (see [`strict_enabled_for`] for the exact truthy
+/// set). A non-UTF-8 value reads as unset (false).
+pub fn strict_validation_enabled() -> bool {
+    strict_enabled_for(std::env::var(STRICT_VALIDATION_ENV).ok().as_deref())
+}
+
+/// True iff strict mode is on AND `issues` contains at least one
+/// [`Severity::Error`] issue. Warnings alone never fail, and in
+/// non-strict mode nothing fails (warn-only startup, as before).
+pub fn strict_should_fail(issues: &[MapIssue], strict: bool) -> bool {
+    strict && issues.iter().any(|i| i.severity == Severity::Error)
+}
+
 /// One-line summary of a validation result, shared by the server and
 /// client warn-only startup logs: `"PASS (0 issues)"` when clean, else
 /// `"{errors} error(s), {warnings} warning(s)"`.
@@ -1613,6 +1653,54 @@ mod tests {
             summarize_map_issues(&issues[..1]),
             "1 error(s), 0 warning(s)"
         );
+    }
+
+    #[test]
+    fn strict_enabled_for_truthy_table() {
+        // Pinned truthy set: "1", "true", "yes", "on" case-insensitive.
+        for v in [
+            "1", "true", "TRUE", "True", "tRuE", "yes", "YES", "yEs", "on", "ON", "oN",
+        ] {
+            assert!(strict_enabled_for(Some(v)), "{v:?} must be truthy");
+        }
+    }
+
+    #[test]
+    fn strict_enabled_for_falsy_table() {
+        // Unset, empty, explicit negatives, garbage, and whitespace-
+        // padded values (no trimming) are all false.
+        assert!(!strict_enabled_for(None), "unset must be false");
+        for v in [
+            "", "0", "false", "FALSE", "False", "no", "NO", "off", "OFF", "2", "-1", "garbage",
+            "enable", "y", "t", " true", "true ", " 1 ", "\ton",
+        ] {
+            assert!(!strict_enabled_for(Some(v)), "{v:?} must be false");
+        }
+    }
+
+    #[test]
+    fn strict_should_fail_table() {
+        let err = MapIssue {
+            severity: Severity::Error,
+            kind: MapIssueKind::BorderOpen,
+            voxel: None,
+            message: "border".to_string(),
+        };
+        let warn = MapIssue {
+            severity: Severity::Warning,
+            kind: MapIssueKind::FloatingVoxel,
+            voxel: Some(IVec3::new(1, 2, 3)),
+            message: "floating".to_string(),
+        };
+        // Strict + error -> fail; strict + warnings-only / empty -> pass.
+        assert!(strict_should_fail(&[err.clone()], true));
+        assert!(strict_should_fail(&[warn.clone(), err.clone()], true));
+        assert!(!strict_should_fail(&[warn.clone()], true));
+        assert!(!strict_should_fail(&[], true));
+        // Non-strict never fails, even with errors.
+        assert!(!strict_should_fail(&[err], false));
+        assert!(!strict_should_fail(&[warn], false));
+        assert!(!strict_should_fail(&[], false));
     }
 
     #[test]
