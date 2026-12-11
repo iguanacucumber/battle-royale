@@ -6,6 +6,11 @@ use glam::{IVec2, IVec3, Vec3};
 
 pub const VOXEL_SIZE: f32 = 0.25;
 pub const CHUNK_SIZE: i32 = 32;
+/// Allocation cap for [`VoxelGrid::empty`]: grids declaring more cells
+/// than this get empty storage (dims retained). 256M cells ~ 512 MB of
+/// payload — comfortably above the largest legit map (large400,
+/// 122.88M cells) while keeping absurd dims from aborting allocation.
+pub const MAX_GRID_CELLS: usize = 256_000_000;
 /// Gameplay-namespace water palette id (mapgen `PAL_WATER` after remap).
 /// Water is renderable+queryable but NOT solid: bodies pass through it
 /// and swim (see movement `step`), rays/grapples pass through too.
@@ -72,7 +77,19 @@ impl Iterator for ChunkVoxelIter<'_> {
 
 impl VoxelGrid {
     pub fn empty(dims: IVec3) -> Self {
-        let n = (dims.x.max(0) * dims.y.max(0) * dims.z.max(0)) as usize;
+        // Checked u64 product with an allocation cap: absurd dims
+        // (i32 product would overflow; valid-but-huge products would
+        // attempt impossible allocations) yield empty storage instead
+        // of panicking/aborting; accessors are length-safe on such
+        // malformed grids. The cap covers every legit map here
+        // (large400 = 122.88M cells). Callers accepting untrusted dims
+        // (e.g. parse_vox, BRMP decode) validate/cap beforehand too.
+        let n = (dims.x.max(0) as u64)
+            .checked_mul(dims.y.max(0) as u64)
+            .and_then(|xy| xy.checked_mul(dims.z.max(0) as u64))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n <= MAX_GRID_CELLS)
+            .unwrap_or(0);
         Self {
             dims,
             voxels: vec![0; n],
@@ -89,7 +106,13 @@ impl VoxelGrid {
         {
             return None;
         }
-        Some((v.x + v.y * self.dims.x + v.z * self.dims.x * self.dims.y) as usize)
+        // Checked u64 math: i32 products overflow for very large dims.
+        let i = (v.x as u64)
+            .checked_add((v.y as u64).checked_mul(self.dims.x as u64)?)?
+            .checked_add(
+                (v.z as u64).checked_mul((self.dims.x as u64).checked_mul(self.dims.y as u64)?)?,
+            )?;
+        usize::try_from(i).ok()
     }
     pub fn get(&self, v: IVec3) -> u8 {
         // Length-safe: malformed storage (shorter than dims) reads as
@@ -1035,6 +1058,16 @@ mod tests {
         // Clearing the voxel (id 0) drops it from the count.
         g.set(IVec3::new(0, 0, 0), 0);
         assert_eq!(g.no_grapple_solid_count(), 1);
+    }
+
+    #[test]
+    fn empty_huge_dims_no_overflow() {
+        // i32 dims product would overflow (and idx arithmetic too):
+        // construction and access must degrade to empty, never panic.
+        let g = VoxelGrid::empty(IVec3::new(100_000, 100_000, 100_000));
+        assert!(g.voxels.is_empty() && g.no_grapple.is_empty());
+        assert_eq!(g.get(IVec3::new(99_999, 99_999, 99_999)), 0);
+        assert_eq!(g.exposed_face_count(), 0);
     }
 
     #[test]
