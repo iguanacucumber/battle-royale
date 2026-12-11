@@ -2917,6 +2917,37 @@ mod tests {
     }
 
     #[test]
+    fn submerged_airborne_jump_swims_up_without_dry_jump() {
+        // Airborne submerged with jump held: the dry jump block is
+        // skipped (not grounded), leaving only swim-up accel minus
+        // buoyant gravity this tick — vel.y = (16 - 0.22*gravity)*dt.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        let want_y = (16.0 - cfg.gravity * 0.22) * dt;
+        assert!(
+            (out.vel.y - want_y).abs() < 1e-4,
+            "vel.y {} want {want_y}",
+            out.vel.y
+        );
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert_eq!(out.slide_timer, 0.0);
+        assert!(out.pos.y > 1.6, "rising pos.y={}", out.pos.y);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn lakebed_jump_cancels_grapple_before_swimup_clamp() {
         // Ordering: the attached-block jump term cancels the
         // grapple (full cooldown) before the grounded jump sets
