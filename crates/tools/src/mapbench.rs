@@ -61,7 +61,7 @@ use shared::{
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [active|fixed|procedural]
+usage: tools mapbench [--json] [active|fixed|procedural]
   active      shared::build_active_map() (default; honors BR_MAP: \
 `procedural` selects the procedural map, anything else the fixed test map)
   fixed       shared::build_test_map(TEST_MAP_SEED)
@@ -462,6 +462,88 @@ pub fn render_report(
     )
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render the stats as one JSON object (see `--json` in [`USAGE`]).
+/// Pure (no I/O), mirroring [`render_report`]'s fields in snake_case.
+pub fn render_json(
+    kind: MapKind,
+    source: &str,
+    stats: &MapBenchStats,
+    generation: Duration,
+) -> String {
+    let d = stats.dims;
+    let metres = |v: i32| (v as f32) * shared::VOXEL_SIZE;
+    let palette = stats
+        .palette_ids_used
+        .iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\n\
+         \x20 \"map\": \"{}\",\n\
+         \x20 \"source\": \"{}\",\n\
+         \x20 \"dims\": [{}, {}, {}],\n\
+         \x20 \"dims_m\": [{:.2}, {:.2}, {:.2}],\n\
+         \x20 \"total_voxels\": {},\n\
+         \x20 \"nonempty_voxels\": {},\n\
+         \x20 \"no_grapple_voxels\": {},\n\
+         \x20 \"palette_ids_used\": [{}],\n\
+         \x20 \"total_chunks\": {},\n\
+         \x20 \"chunks_dims\": [{}, {}, {}],\n\
+         \x20 \"nonempty_chunks\": {},\n\
+         \x20 \"exposed_faces\": {},\n\
+         \x20 \"naive_tris\": {},\n\
+         \x20 \"est_draw_calls\": {},\n\
+         \x20 \"brmp_bytes\": {},\n\
+         \x20 \"grid_memory_bytes\": {},\n\
+         \x20 \"voxel_bytes\": {},\n\
+         \x20 \"no_grapple_bytes\": {},\n\
+         \x20 \"generation_ms\": {}\n\
+         }}",
+        kind.label(),
+        json_escape(source),
+        d.x,
+        d.y,
+        d.z,
+        metres(d.x),
+        metres(d.y),
+        metres(d.z),
+        stats.total_voxels,
+        stats.nonempty_voxels,
+        stats.no_grapple_voxels,
+        palette,
+        stats.total_chunks,
+        stats.chunks_dims.x,
+        stats.chunks_dims.y,
+        stats.chunks_dims.z,
+        stats.nonempty_chunks,
+        stats.exposed_faces,
+        stats.naive_tris,
+        stats.est_draw_calls,
+        stats.brmp_bytes,
+        stats.grid_memory_bytes,
+        stats.voxel_bytes,
+        stats.no_grapple_bytes,
+        duration_ms(generation),
+    )
+}
+
 fn duration_ms(d: Duration) -> String {
     // One decimal place is plenty for a bench printout and keeps the
     // table stable-looking across runs.
@@ -471,6 +553,9 @@ fn duration_ms(d: Duration) -> String {
 /// `mapbench` subcommand entry point. `args` excludes the `mapbench`
 /// word. Returns the process exit code (0 ok, 2 usage).
 pub fn run_cli(args: &[String]) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let args: &[String] = &filtered;
     match args.first().map(|s| s.as_str()) {
         Some("-h") | Some("--help") | Some("help") => {
             println!("{USAGE}");
@@ -492,10 +577,17 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
     let built = build_map(kind);
     let stats = compute_stats(&built.grid);
-    println!(
-        "{}",
-        render_report(kind, &built.source, &stats, built.generation)
-    );
+    if json {
+        println!(
+            "{}",
+            render_json(kind, &built.source, &stats, built.generation)
+        );
+    } else {
+        println!(
+            "{}",
+            render_report(kind, &built.source, &stats, built.generation)
+        );
+    }
     0
 }
 
@@ -676,5 +768,26 @@ mod tests {
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
         assert!(report.contains("generate_test_map"), "{report}");
         assert!(report.contains("remap_mapgen_grid"), "{report}");
+    }
+
+    #[test]
+    fn render_json_shape_and_escaping() {
+        let g = grid_with(IVec3::new(4, 4, 4), &[IVec3::new(1, 1, 1)]);
+        let stats = compute_stats(&g);
+        let json = render_json(
+            MapKind::Fixed,
+            "src \"quoted\"",
+            &stats,
+            Duration::from_millis(12),
+        );
+        assert!(json.contains("\"map\": \"fixed\""), "{json}");
+        assert!(json.contains("\"source\": \"src \\\"quoted\\\"\""), "{json}");
+        assert!(json.contains("\"dims\": [4, 4, 4]"), "{json}");
+        assert!(json.contains("\"dims_m\": [1.00, 1.00, 1.00]"), "{json}");
+        assert!(json.contains("\"nonempty_voxels\": 1"), "{json}");
+        assert!(json.contains("\"palette_ids_used\": [1]"), "{json}");
+        assert!(json.contains("\"exposed_faces\": 6"), "{json}");
+        assert!(json.contains(&format!("\"est_draw_calls\": {}", stats.est_draw_calls)), "{json}");
+        assert!(json.contains("\"generation_ms\": 12.0"), "{json}");
     }
 }
