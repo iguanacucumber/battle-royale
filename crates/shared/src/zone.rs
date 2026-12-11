@@ -613,6 +613,37 @@ mod tests {
     }
 
     #[test]
+    fn stage15_mid_shrink_is_pinned_at_floor() {
+        // Stage-15 midpoint (t = 1350 + 22.5 s): stage 15 starts
+        // at 1350 s (15 * 90 s interval), target is
+        // max(200 * 0.75^15, 5) = max(2.6727, 5) = 5.0 exactly,
+        // and prev_radius is likewise floored:
+        // max(200 * 0.75^14, 5) = max(3.5636, 5) = 5.0, because
+        // `prev_radius` applies the same `.max(cfg.zone_end_radius)`
+        // floor as the target. After stage 14 settles at 5.0,
+        // current == target == 5.0, so the
+        // `current_radius > target_radius` guard in `update` is
+        // false: shrink_progress stays at the 0.0 reset when the
+        // stage advanced, and current stays pinned at the floor
+        // halfway through stage 15's nominal shrink window
+        // (interval * 0.5 = 45 s). That contrasts the geometric
+        // midpoints, where current > target initially and progress
+        // accumulates to ~0.5 halfway through the window. `run`
+        // ticks `(secs / dt) as u64` times (1372.5 s is 82350
+        // ticks), but the exact asserts need no tolerance because
+        // the guard stops f32 accumulation entirely, as in the
+        // stage-14 floor tests.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1372.5);
+        assert_eq!(z.stage, 15);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert_eq!(z.shrink_progress, 0.0);
+        assert_eq!(z.current_radius, cfg.zone_end_radius);
+        assert_eq!(z.damage_per_second(&cfg), 80.0); // 5 * (1 + 15)
+    }
+
+    #[test]
     fn stage15_shrink_settles_to_target_then_holds() {
         // Stage-15 settled plateau at the floor (cf. stage-13
         // settle/hold and stage-14 pinned-at-floor midpoint):
