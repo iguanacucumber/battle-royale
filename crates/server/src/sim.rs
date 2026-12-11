@@ -162,6 +162,47 @@ pub fn build_loot_on_grid(weapons: &[WeaponDef], grid: &VoxelGrid) -> Vec<LootEn
     build_loot_at(weapons, loot_points_on_grid(grid))
 }
 
+/// Snap an (embedded) loot point onto `grid`: keep xz, replace y
+/// with the column's surface top + 0.5 m, or 1.0 m when the column
+/// has no solid. Mirrors the Y handling of the snapped branches in
+/// [`loot_points_on_grid`] (procedural/large derived loot, which
+/// likewise probes from the grid top and lifts 0.5 m off the
+/// surface; 1.0 m is its no-surface fallback) — deliberately not
+/// [`snap_spawn_to_grid`], whose spawn-feet semantics have no lift
+/// and keep the authored y when no surface is found.
+pub fn snap_loot_to_grid(grid: &VoxelGrid, pos: Vec3) -> Vec3 {
+    let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+    let xz = Vec3::new(pos.x, 0.0, pos.z);
+    let y = grid
+        .ground_height_within(xz, top_m, top_m)
+        .map(|y| y + 0.5)
+        .unwrap_or(1.0);
+    Vec3::new(pos.x, y, pos.z)
+}
+
+/// [`build_loot_on_grid`] with BRMP-embedded loot points: a
+/// non-empty `embedded_loot` (live only in `BR_MAP_FILE` mode)
+/// places one loot entity per embedded point, snapped via
+/// [`snap_loot_to_grid`], weapons assigned by the identical
+/// deterministic cycle [`build_loot_at`] applies to derived loot
+/// (catalog minus starter, full magazine, sequential ids). An
+/// empty set — generated modes, or a file embedding none — is
+/// exactly [`build_loot_on_grid`].
+pub fn build_loot_on_grid_with_embedded(
+    weapons: &[WeaponDef],
+    grid: &VoxelGrid,
+    embedded_loot: &[Vec3],
+) -> Vec<LootEntity> {
+    if embedded_loot.is_empty() {
+        return build_loot_on_grid(weapons, grid);
+    }
+    let points: Vec<Vec3> = embedded_loot
+        .iter()
+        .map(|p| snap_loot_to_grid(grid, *p))
+        .collect();
+    build_loot_at(weapons, points)
+}
+
 fn build_loot_at(weapons: &[WeaponDef], points: Vec<Vec3>) -> Vec<LootEntity> {
     if weapons.is_empty() {
         return Vec::new();
@@ -216,14 +257,28 @@ pub fn build_server_world() -> VoxelGrid {
 /// `Option` is `Some` exactly in `BR_MAP_FILE` mode (empty when the
 /// file embeds no spawns) and `None` in generated modes, where joins
 /// keep deriving from the generated-kind spirals.
+#[allow(dead_code)] // spawns-only seam kept; `build` uses the triple below
 pub fn build_server_world_with_spawns() -> (VoxelGrid, Option<Vec<Vec3>>) {
-    let (grid, embedded) = shared::voxel::build_active_map_with_spawns();
-    let embedded = if shared::voxel::brmp_map_path().is_some() {
-        Some(embedded)
+    let (grid, spawns, _loot) = build_server_world_with_spawns_and_loot();
+    (grid, spawns)
+}
+
+/// [`build_server_world_with_spawns`] plus the BRMP embedded loot
+/// set, from the same single shared construction
+/// ([`shared::voxel::build_active_map_with_spawns_and_loot`]). The
+/// `Option`s follow the spawn convention: `Some` exactly in
+/// `BR_MAP_FILE` mode (empty when the file embeds no loot points),
+/// `None` in generated modes, where loot keeps deriving from the
+/// grid.
+pub fn build_server_world_with_spawns_and_loot() -> (VoxelGrid, Option<Vec<Vec3>>, Option<Vec<Vec3>>)
+{
+    let (grid, spawns, loot) = shared::voxel::build_active_map_with_spawns_and_loot();
+    let (spawns, loot) = if shared::voxel::brmp_map_path().is_some() {
+        (Some(spawns), Some(loot))
     } else {
-        None
+        (None, None)
     };
-    (grid, embedded)
+    (grid, spawns, loot)
 }
 
 /// Startup map validation with the default `tools::mapcheck` config.
@@ -689,6 +744,13 @@ pub struct ServerSim {
     /// the join-order spawn source (index modulo len, see
     /// `spawn_pos_yaw_impl`); startup validation checks the same set.
     pub brmp_spawn_points: Option<Vec<Vec3>>,
+    /// BRMP embedded loot points as authored (unsnapped): `Some`
+    /// exactly in `BR_MAP_FILE` mode (empty when the file embeds
+    /// none), `None` in generated modes. A non-empty set is the
+    /// floor-loot placement source (snapped at build/reset, see
+    /// [`build_loot_on_grid_with_embedded`]); empty/`None` keeps
+    /// the derived grid loot.
+    pub brmp_loot_points: Option<Vec<Vec3>>,
     pub zone: ZoneState,
     /// BTreeMap: deterministic iteration order (bots reproducibility).
     pub players: BTreeMap<u16, PlayerEntry>,
@@ -782,12 +844,19 @@ impl ServerSim {
         store: SqliteStore,
         match_state: u8,
     ) -> Self {
-        let (world, brmp_spawn_points) = build_server_world_with_spawns();
+        let (world, brmp_spawn_points, brmp_loot_points) =
+            build_server_world_with_spawns_and_loot();
         // Zone scale follows the map: 40 m start on the 64 m test maps;
         // 160 m on large400 (plan config's 200 m suits the final map).
         cfg.zone_start_radius = if is_large_grid(&world) { 160.0 } else { 40.0 };
         let zone = ZoneState::new(&cfg, zone_centre_for(&world));
-        let loot = build_loot_on_grid(&weapons, &world);
+        // Embedded BRMP loot (non-empty, BR_MAP_FILE mode only) wins
+        // over the derived grid table; empty keeps derived exactly.
+        let loot = build_loot_on_grid_with_embedded(
+            &weapons,
+            &world,
+            brmp_loot_points.as_deref().unwrap_or(&[]),
+        );
         // Startup validation (docs/MAP.md): warn-only by default
         // logging mapcheck issues for the snapped join spawns; under
         // opt-in BR_MAP_STRICT the log fn panics on errors (shipped
@@ -815,6 +884,7 @@ impl ServerSim {
             cfg,
             world,
             brmp_spawn_points,
+            brmp_loot_points,
             zone,
             players: BTreeMap::new(),
             tick_count: 0,
@@ -994,7 +1064,14 @@ impl ServerSim {
             entry.last_pickup_tick = None;
             entry.input_queue.clear();
         }
-        self.loot = build_loot_on_grid(&weapons, &self.world);
+        // Same placement rule as construction: embedded BRMP loot
+        // when the file provided any, derived grid loot otherwise.
+        let embedded_loot = self.brmp_loot_points.clone();
+        self.loot = build_loot_on_grid_with_embedded(
+            &weapons,
+            &self.world,
+            embedded_loot.as_deref().unwrap_or(&[]),
+        );
     }
 
     /// Countdown -> Live: fresh zone, players reset to spawns, ready
@@ -3973,6 +4050,95 @@ mod tests {
         assert!(sim.loot.iter().all(|l| !l.taken), "loot respawns");
         assert_eq!(sim.loot.len(), loot_points().len());
         assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+    }
+
+    #[test]
+    fn embedded_loot_build_snaps_and_cycles_weapons() {
+        // Pure embedded path (no env mutation): a grid with a floor
+        // (surface y=0.25) and a raised platform block (voxels
+        // x 160..192, z 80..112, y 0..8; surface y=2.0). Authored
+        // loot y values are deliberately wrong — the snap replaces
+        // them with surface + 0.5, mirroring derived snapped loot.
+        let mut grid = VoxelGrid::empty(glam::IVec3::new(256, 40, 256));
+        grid.fill_box(glam::IVec3::new(0, 0, 0), glam::IVec3::new(255, 0, 255), 1);
+        grid.fill_box(
+            glam::IVec3::new(160, 1, 80),
+            glam::IVec3::new(191, 7, 111),
+            1,
+        );
+        let weapons = default_weapons();
+        let embedded = [
+            Vec3::new(8.0, 99.0, 8.0),   // floor column
+            Vec3::new(44.0, 9.9, 24.0),  // platform column
+            Vec3::new(20.0, -3.0, 52.0), // floor column
+            Vec3::new(12.5, 0.0, 30.25), // floor column
+        ];
+        let loot = build_loot_on_grid_with_embedded(&weapons, &grid, &embedded);
+        assert_eq!(loot.len(), embedded.len(), "one entity per embedded point");
+        // xz preserved as authored; y = column surface + 0.5.
+        let want_y = [0.75, 2.5, 0.75, 0.75];
+        for (i, (entity, authored)) in loot.iter().zip(&embedded).enumerate() {
+            assert_eq!(entity.loot_id, (i + 1) as u32, "entity {i}");
+            assert_eq!(entity.pos.x, authored.x, "entity {i} xz preserved");
+            assert_eq!(entity.pos.z, authored.z, "entity {i} xz preserved");
+            assert_eq!(entity.pos.y, want_y[i], "entity {i} snapped y");
+            assert_eq!(
+                entity.pos,
+                snap_loot_to_grid(&grid, *authored),
+                "entity {i} matches snap_loot_to_grid"
+            );
+            assert!(!entity.taken, "entity {i}");
+        }
+        // Weapon assignment is the derived cycle verbatim: catalog
+        // minus starter (index 0), cycling, full magazine.
+        let cycle = &weapons[1..];
+        for (i, entity) in loot.iter().enumerate() {
+            let want = &cycle[i % cycle.len()];
+            assert_eq!(entity.weapon_id, want.id, "entity {i} weapon cycle");
+            assert_eq!(entity.ammo_left, want.mag_size, "entity {i} full mag");
+        }
+        // Same cycle prefix as derived loot for the same catalog:
+        // derived point i and embedded point i carry the same weapon.
+        let derived = build_loot_on_grid(&weapons, &grid);
+        for (i, entity) in loot.iter().enumerate() {
+            assert_eq!(entity.weapon_id, derived[i].weapon_id, "entity {i}");
+            assert_eq!(entity.ammo_left, derived[i].ammo_left, "entity {i}");
+            assert_eq!(entity.loot_id, derived[i].loot_id, "entity {i}");
+        }
+        // No weapons -> no loot entities, embedded or not.
+        assert!(build_loot_on_grid_with_embedded(&[], &grid, &embedded).is_empty());
+    }
+
+    #[test]
+    fn embedded_loot_empty_falls_back_to_derived() {
+        // Empty embedded set (generated modes / file embedding
+        // none) is exactly the derived build, entity for entity.
+        let grid = shared::voxel::build_test_map(shared::TEST_MAP_SEED);
+        let weapons = default_weapons();
+        assert_eq!(
+            build_loot_on_grid_with_embedded(&weapons, &grid, &[]),
+            build_loot_on_grid(&weapons, &grid)
+        );
+    }
+
+    #[test]
+    fn reset_rebuilds_loot_from_stored_embedded_points() {
+        // Match-reset path (reset_players_to_spawns): a stored
+        // embedded set drives the rebuilt loot, snapped onto the
+        // sim world (spawn-plateau surface y=1.0 -> loot y=1.5).
+        let (mut sim, _ids) = sim_with(1);
+        sim.brmp_loot_points = Some(vec![
+            Vec3::new(28.0, 42.0, 28.0),
+            Vec3::new(36.0, -1.0, 36.0),
+        ]);
+        sim.reset_players_to_spawns();
+        assert_eq!(sim.loot.len(), 2);
+        assert_eq!(sim.loot[0].pos, Vec3::new(28.0, 1.5, 28.0));
+        assert_eq!(sim.loot[1].pos, Vec3::new(36.0, 1.5, 36.0));
+        // Clearing the stored set restores derived loot on reset.
+        sim.brmp_loot_points = None;
+        sim.reset_players_to_spawns();
+        assert_eq!(sim.loot.len(), loot_points().len());
     }
 
     #[test]

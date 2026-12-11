@@ -198,7 +198,16 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    snapped grid-centre spiral; server: historic fixed-centre spiral;
    tools `--active`:
    structure-only) — embed spawns in shipped maps so all consumers
-   agree.
+   agree. Embedded loot points are likewise the live `BR_MAP_FILE`
+   loot source: when the file embeds any, the server places one
+   loot entity per point (via
+   `shared::voxel::build_active_map_with_spawns_and_loot`, snapped to
+   the column surface + 0.5 m like derived snapped loot, weapons
+   cycled catalog-minus-starter exactly as derived loot); a file
+   embedding none, and all generated modes, keep the derived grid
+   loot unchanged. Loot points are not spawn-validated by
+   `mapcheck` (only the format's finite-coordinate check covers
+   them).
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.
