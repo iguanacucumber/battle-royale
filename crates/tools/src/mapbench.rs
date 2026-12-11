@@ -61,12 +61,15 @@ use shared::{
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [--json] [active|fixed|procedural]
+usage: tools mapbench [--json] [active|fixed|procedural|large400]
   active      shared::build_active_map() (default; honors BR_MAP: \
 `procedural` selects the procedural map, anything else the fixed test map)
   fixed       shared::build_test_map(TEST_MAP_SEED)
   procedural  shared::mapgen::generate_test_map(TEST_MAP_SEED as u64) \
-+ shared::remap_mapgen_grid (same construction as BR_MAP=procedural)";
++ shared::remap_mapgen_grid (same construction as BR_MAP=procedural)
+  large400    shared::mapgen::generate_large_map(TEST_MAP_SEED as u64) \
++ shared::remap_mapgen_grid (1600x48x1600 voxels = 400x400 m; same \
+construction as BR_MAP=large400)";
 
 /// Which grid to benchmark. `active` is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +81,9 @@ pub enum MapKind {
     /// `generate_test_map` + `remap_mapgen_grid`;
     /// [`MapKind::Active`] under `BR_MAP=procedural`.
     Procedural,
+    /// `generate_large_map` + `remap_mapgen_grid` (400×400 m);
+    /// [`MapKind::Active`] under `BR_MAP=large400`.
+    Large400,
 }
 
 impl MapKind {
@@ -87,6 +93,7 @@ impl MapKind {
             MapKind::Active => "active",
             MapKind::Fixed => "fixed",
             MapKind::Procedural => "procedural",
+            MapKind::Large400 => "large400",
         }
     }
 
@@ -97,6 +104,7 @@ impl MapKind {
             "active" => Some(MapKind::Active),
             "fixed" => Some(MapKind::Fixed),
             "procedural" => Some(MapKind::Procedural),
+            "large400" => Some(MapKind::Large400),
             _ => None,
         }
     }
@@ -131,13 +139,26 @@ pub fn build_map(kind: MapKind) -> BuiltMap {
                     .to_string(),
             )
         }
+        MapKind::Large400 => {
+            let mut g = shared::mapgen::generate_large_map(TEST_MAP_SEED as u64);
+            remap_mapgen_grid(&mut g);
+            (
+                g,
+                "shared::mapgen::generate_large_map(TEST_MAP_SEED as u64) \
+                 + shared::remap_mapgen_grid \
+                 (same construction build_active_map uses under BR_MAP=large400)"
+                    .to_string(),
+            )
+        }
         MapKind::Active => {
             let g = build_active_map();
-            let source = if procedural_map_enabled() {
+            let source = if shared::large_map_enabled() {
+                "shared::build_active_map() -> large400 (BR_MAP=large400)"
+            } else if procedural_map_enabled() {
                 "shared::build_active_map() -> procedural (BR_MAP=procedural)"
             } else {
                 "shared::build_active_map() -> fixed test map \
-                 (BR_MAP unset or not 'procedural')"
+                 (BR_MAP unset or not 'procedural'/'large400')"
             }
             .to_string();
             (g, source)
@@ -768,6 +789,13 @@ mod tests {
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
         assert!(report.contains("generate_test_map"), "{report}");
         assert!(report.contains("remap_mapgen_grid"), "{report}");
+    }
+
+    #[test]
+    fn map_kind_parses_large400() {
+        assert_eq!(MapKind::parse("large400"), Some(MapKind::Large400));
+        assert_eq!(MapKind::Large400.label(), "large400");
+        assert_eq!(MapKind::parse("large"), None);
     }
 
     #[test]

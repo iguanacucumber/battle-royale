@@ -126,13 +126,16 @@ BRMP encoded size. Reproduced by the integrator on the dev machine
 |---|---|---|---|---|
 | fixed (`build_test_map`) | 256×40×256 (64×10×64 m) | 64 | 153,708 | 364,749 |
 | procedural (`BR_MAP=procedural`) | 256×48×256 (64×12×64 m) | 97 | 239,018 | 695,545 |
+| large400 (`BR_MAP=large400`) | 1600×48×1600 (400×12×400 m) | 2,759 | 5,921,770 | 17,248,489 |
 
 Caveats: greedy meshing emits far fewer triangles than the naive
 face count (client `mesh_chunk` is the truth); draw calls here are
 spawned-chunk counts before any culling/streaming, so per-frame
-counts at spawn view will be lower. Both maps are 64 m wide — these
-numbers say nothing yet about the 400×400 m / <1500-draw-call budget
-below, which needs a full-size map plus chunk streaming/LOD.
+counts at spawn view will be lower. The large400 row is the actual
+400 m budget map: spawn-everything would need 2,759 draw calls,
+over the <1500 budget below — chunk streaming/LOD/culling (in flight
+in the client) is what brings per-frame calls down, and that remains
+to be measured on target hardware.
 
 ## Budget table — status UNKNOWN until measured
 
