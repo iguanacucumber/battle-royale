@@ -64,7 +64,8 @@ gap (below) using upstream's import, not Agent 5's code.
 ### Validation rules
 
 Defaults: `spawn_headroom_voxels = 8`, `max_no_grapple_ratio = 0.5`,
-`check_border = true`. A spawn `Vec3` is a **feet position** in metres
+`border_wall_voxels = 8` (`BORDER_WALL_VOXELS`), `check_border = true`.
+A spawn `Vec3` is a **feet position** in metres
 (matching `PlayerState::pos`); its cell is `VoxelGrid::world_to_voxel`.
 
 | Kind | Severity | Rule |
@@ -74,7 +75,7 @@ Defaults: `spawn_headroom_voxels = 8`, `max_no_grapple_ratio = 0.5`,
 | `SpawnInsideSolid` | Error | Feet cell is solid (ground/headroom skipped for that spawn) |
 | `SpawnNoGround` | Error | No in-grid solid within 4 voxels (1 m) below the feet cell; the implicit `y < 0` world floor does not count, so maps validate standalone |
 | `SpawnLowHeadroom` | Error | Solid within the first 8 voxels (2 m; capsule is 1.8 m) from the feet cell upward; cells above the grid top are open sky |
-| `BorderOpen` | Error | Every perimeter column solid for all `y in [0, min(8, dims.y))` — continuous 2 m wall stack from `y=0`; one summarised issue |
+| `BorderOpen` | Error | Every perimeter column solid for all `y in [0, min(border_wall_voxels, dims.y))` — continuous wall stack from `y=0` (default 8 voxels = 2 m, configurable per-map via `MapValidationConfig::border_wall_voxels`; 0 or negative clamps to 0 and effectively disables the height requirement, `check_border: false` is the explicit off switch); one summarised issue |
 | `ExcessNoGrapple` | Warning | No-grapple solids / all solids > 0.5 (global ratio only) |
 | `SparseGrappleAnchors` | Warning | Per spawn: exposed grappleable solids within `grapple_range_m` (default 25 m) of the feet cell that are raycast-reachable from eye height (feet + 1.62 m; first DDA hit must be the anchor) < `min_grapple_anchors_per_spawn` (default 100, counting stops there). Grapple arcs/mantle not modelled; skipped for non-positive/non-finite range, a zero minimum, or grids above 64M cells (shared guard with reachability) |
 | `UnreachableVoid` | Warning | Non-solid cells reached by neither the 6-neighbourhood BFS from the first spawn nor a BFS from boundary cells (fully enclosed air); one summarised issue. Skipped with a warning above 64M cells |
@@ -94,8 +95,11 @@ is a 3-voxel lip (`y=4..6`) on the `y=0..3` floor, so `y=7` is open on
 every perimeter column. That is correct for a match map (the lip is
 jumpable; containment there comes from the zone and the implicit floor),
 and a unit test pins it: default config → exactly `[BorderOpen]`;
-`check_border: false` → clean, including spawn #0 ground/headroom. Dev
-maps should either accept that one error or disable the border check
+`check_border: false` → clean, including spawn #0 ground/headroom.
+Retuning `border_wall_voxels: 4` also passes (the `y=0..=3` floor makes
+`[0, 4)` solid), as do `0` and negative values (clamped to 0, which
+effectively disables the height requirement). Dev maps should either
+accept that one error, retune the height, or disable the border check
 consciously; battle-royale maps must close the border.
 
 The 400 m map (`generate_large_map`, `BR_MAP=large400`) validates
@@ -186,9 +190,13 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.
-4. **Border rule vs. test-map-style maps**: retune `BORDER_WALL_VOXELS`
-   or disable per-map if a future map intentionally relies on zone-only
-   containment.
+4. **Border rule vs. test-map-style maps**: retuning is now possible
+   per-map via `MapValidationConfig::border_wall_voxels` (default 8,
+   the `BORDER_WALL_VOXELS` const; clamped to `[0, dims.y]`, so 0 or
+   negative effectively disables the height requirement and
+   `check_border: false` remains the explicit off switch) for any map
+   that intentionally relies on zone-only containment. Still open:
+   deciding the shipped-map defaults (8, a lower retune, or off).
 5. **0B acceptance** (400×400 m, 60 FPS Low on target iGPU, <1500 draw
    calls, no LOD cracks/light leaks) still needs a real map + target
    hardware measurement (`docs/PERF.md`); this PR only supplies the
