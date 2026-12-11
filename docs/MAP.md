@@ -180,11 +180,23 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    map centre, Y snapped at join/reset as before) and the warn-only
    startup validation checks that same embedded set; the client's
    local spawn is embedded #0 snapped onto its grid, and the client
-   also runs its warn-only startup validation over just that local
-   spawn (integrator checklist item 1). Generated
-   modes are unchanged. A BRMP file embedding no spawns keeps the
-   pre-existing fallbacks (client/shared core: snapped grid-centre
-   spiral; server: historic fixed-centre spiral; tools `--active`:
+   startup validation now checks that same full set the server
+   validates (`validation_spawns_on_grid` in `game.rs`, from the
+   already-built grid + embedded spawns via the shared pure cores —
+   no second active-map build): generated modes validate the
+   `cfg.max_players` derived spawns (fixed golden spiral / procedural
+   mapgen points / large wide spiral, snapped), BRMP mode validates
+   the embedded set snapped onto the grid (exactly
+   `embedded.len()` points, not cycled to `max_players`), and a
+   BRMP file embedding none validates the shared centre-spiral
+   fallback (`cfg.max_players` points). The client's spawn #0 per
+   mode is unchanged (the validated set's #0 in every mode). Under
+   `BR_MAP_STRICT` a bad remote join spawn now also fails strict
+   client install, not just spawn #0 (integrator checklist item 1).
+   Generated modes' derivations are unchanged. A BRMP file embedding
+   no spawns keeps the pre-existing fallbacks (client/shared core:
+   snapped grid-centre spiral; server: historic fixed-centre spiral;
+   tools `--active`:
    structure-only) — embed spawns in shipped maps so all consumers
    agree.
 3. **Grapple coverage is straight-line reachability only**: the
@@ -208,8 +220,14 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    validation over the active map + snapped spawns (the BRMP embedded
    set in `BR_MAP_FILE` mode, else `cfg.max_players` derived spawns);
    client startup does the same check at install
-   (`crates/client/src/game.rs`: active grid + just the client's own
-   snapped local spawn, default config), logging the shared
+   (`crates/client/src/game.rs`: active grid + the same full spawn
+   set the server validates — `validation_spawns_on_grid` over the
+   already-built grid and embedded spawns via the shared pure cores,
+   no second build; count from the client install's `cfg`
+   (`Config::default()` there today, `max_players` 20 matching
+   `data/config.ron`, which the server loads live) in generated and
+   BRMP-empty modes, the snapped embedded set itself in BRMP mode —
+   default config), logging the shared
    `tools::mapcheck::summarize_map_issues` one-liner plus per-issue
    lines mirroring the server format, and `mapcheck --active` covers
    the same check from tools. **Warn-only by default**: both sides
@@ -227,7 +245,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    if any error-severity issue is present (warnings alone never
    fail; non-strict logging is unchanged). That gates server boot
    and client install-time loading on errors for shipped maps when
-   opted in (the default dev map's `BorderOpen` panics under strict
+   opted in — on the client the verdict now covers the full
+   validated spawn set, so an invalid remote join spawn fails strict
+   client boot too (the default dev map's `BorderOpen` panics under strict
    by design — do not enable strict against dev maps). Still open:
    mesher-side gating beyond startup (refusing to mesh/stream chunks
    of an invalid map after load).

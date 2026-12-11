@@ -105,6 +105,58 @@ pub fn local_spawn_on_grid(grid: &VoxelGrid, embedded_spawns: &[Vec3]) -> Vec3 {
         .next()
         .unwrap_or(LOCAL_SPAWN)
 }
+
+/// The full spawn set client startup validation checks: the SAME set
+/// the server validates at boot (`ServerSim::build` in server `sim.rs`,
+/// PR #38/#94), derived from the already-built `grid` + embedded set
+/// via the shared pure cores — never a second active-map build (the
+/// large400 avoidance from PR #94; these cores are pure formulas over
+/// `grid`, `mapgen::spawn_points` for procedural, no grid construction):
+///
+/// - `kind = Some(k)` (generated map): exactly `count` points from
+///   `shared::voxel::spawn_points_on_grid(grid, k, count)`, snapped
+///   onto `grid` by the shared core (the server snaps its
+///   `spawn_pos_yaw_impl` derivation the same way; the snap is
+///   idempotent on the shared branch). `embedded_spawns` is ignored,
+///   as in the shared core. Install passes `count = cfg.max_players`
+///   from its own `cfg` (`Config::default()` today, `game.rs` install
+///   — the same default the server falls back to when
+///   `data/config.ron` is unreadable; both are 20 today).
+/// - `kind = None` + non-empty `embedded_spawns` (BRMP-file map):
+///   exactly the embedded set, snapped onto `grid` — the server
+///   validates `embedded.len()` points in this mode, NOT a
+///   `max_players`-length cycle, so `count` does not apply here (the
+///   shared core with `count = embedded.len()` cycles nowhere). Yaw
+///   is irrelevant: feet positions only, matching the server's
+///   `snap_spawn_to_grid` over each embedded point.
+/// - `kind = None` + empty `embedded_spawns` (BRMP file embedding
+///   none): the shared centre-spiral fallback,
+///   `spawn_points_for_map(grid, None, &[], count)` snapped onto
+///   `grid` — `count` honored. Spawn #0 is the snapped grid centre,
+///   equal to the client's `local_spawn_on_grid` result in this mode
+///   (pre-existing divergence from the server's historic
+///   fixed-centre spiral / large-grid wide spiral in this corner is
+///   documented in `shared::voxel::active_spawn_points` and
+///   `docs/MAP.md`; unchanged here).
+///
+/// In every mode spawn #0 equals [`local_spawn_on_grid`]'s result for
+/// the same grid + embedded set, so the validated set still contains
+/// the client's own spawn — plus every remote join spawn the server
+/// would check.
+pub fn validation_spawns_on_grid(
+    grid: &VoxelGrid,
+    kind: Option<shared::voxel::ActiveMapKind>,
+    embedded_spawns: &[Vec3],
+    count: usize,
+) -> Vec<Vec3> {
+    match kind {
+        Some(kind) => shared::voxel::spawn_points_on_grid(grid, kind, count),
+        None if !embedded_spawns.is_empty() => {
+            shared::voxel::spawn_points_for_map(grid, None, embedded_spawns, embedded_spawns.len())
+        }
+        None => shared::voxel::spawn_points_for_map(grid, None, embedded_spawns, count),
+    }
+}
 const MOUSE_SENS: f32 = 0.0022;
 const TRACER_POOL: usize = 32;
 const TRACER_LIFE_S: f32 = 0.12;
@@ -531,8 +583,10 @@ fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
 
 /// Startup map validation, mirroring the server's
 /// `log_startup_map_validation` (server `sim.rs`, PR #38): validate the
-/// active grid with just the client's own snapped local spawn under the
-/// default `tools::mapcheck` config and log via the shared
+/// active grid with the full server-parity spawn set (see
+/// [`validation_spawns_on_grid`]: `cfg.max_players` derived spawns in
+/// generated modes, the snapped BRMP embedded set in file mode) under
+/// the default `tools::mapcheck` config and log via the shared
 /// `summarize_map_issues` summarizer plus per-issue lines in the server
 /// format. Warn-only by default — never aborts startup: dev maps
 /// intentionally fail `BorderOpen` (jumpable lip, zone containment), so
@@ -543,12 +597,13 @@ fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
 /// log helper, the single seam, mirroring the server. In strict mode
 /// every issue is still logged, then an error-severity verdict panics
 /// `'[client] strict map validation failed: {summary}'` so a shipped
-/// client refuses to load an invalid map instead of meshing it.
-/// Non-strict logging is unchanged.
-fn log_startup_map_validation(grid: &VoxelGrid, local_spawn: Vec3) {
+/// client refuses to load an invalid map instead of meshing it. Strict
+/// now covers the full spawn set: a bad remote join spawn fails strict
+/// client boot too, not just spawn #0. Non-strict logging is unchanged.
+fn log_startup_map_validation(grid: &VoxelGrid, spawns: &[Vec3]) {
     let issues = tools::mapcheck::validate_map(
         grid,
-        &[local_spawn],
+        spawns,
         &tools::mapcheck::MapValidationConfig::default(),
     );
     let summary = tools::mapcheck::summarize_map_issues(&issues);
@@ -618,10 +673,25 @@ pub fn install(app: &mut App) {
     // centre, as before. Same derivation as the server's, so a lone
     // client's first Ack reconciles with ~zero error.
     let spawn_pos = local_spawn_on_grid(&grid, &embedded_spawns);
-    // Once-per-startup map validation (mirrors the server): warn-only
-    // by default; under opt-in BR_MAP_STRICT the helper panics on
-    // errors so a shipped client refuses an invalid map at load.
-    log_startup_map_validation(&grid, spawn_pos);
+    // Once-per-startup map validation over the SAME full spawn set the
+    // server validates (see `validation_spawns_on_grid`), derived from
+    // the grid + embedded spawns above — no second active-map build.
+    // Count source: this install's `cfg` (`Config::default()` at the
+    // top of `install`; `cfg.max_players` = 20 today, matching
+    // `data/config.ron`, which the server loads live). In BRMP mode
+    // with embedded spawns the validated set is that embedded set
+    // (snapped) and the count does not apply, exactly as server-side.
+    // Warn-only by default; under opt-in BR_MAP_STRICT the helper
+    // panics on errors so a shipped client refuses an invalid map at
+    // load — now over every join spawn, not just the local one.
+    let validation_kind = if shared::voxel::brmp_map_path().is_some() {
+        None
+    } else {
+        Some(shared::voxel::active_map_kind())
+    };
+    let validation_spawns =
+        validation_spawns_on_grid(&grid, validation_kind, &embedded_spawns, cfg.max_players);
+    log_startup_map_validation(&grid, &validation_spawns);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -2338,6 +2408,120 @@ mod tests {
             shared::voxel::spawn_points_for_map(&grid, None, &embedded, 1)[0]
         );
         assert_ne!(local_spawn_on_grid(&grid, &embedded), LOCAL_SPAWN);
+    }
+
+    /// Feet voxel inside the grid, open at the feet, solid directly
+    /// below — the spawn sanity the validator's ground/headroom rules
+    /// check, asserted directly on the full validation set.
+    fn assert_spawn_feet_on_grid(grid: &VoxelGrid, p: Vec3) {
+        let v = VoxelGrid::world_to_voxel(p);
+        assert!(
+            v.x >= 0
+                && v.x < grid.dims.x
+                && v.y >= 0
+                && v.y < grid.dims.y
+                && v.z >= 0
+                && v.z < grid.dims.z,
+            "spawn {p:?} voxel {v:?} out of bounds {:?}",
+            grid.dims
+        );
+        assert!(!grid.is_solid(v), "spawn {p:?} feet inside solid {v:?}");
+        assert!(
+            grid.is_solid(IVec3::new(v.x, v.y - 1, v.z)),
+            "spawn {p:?} no ground below {v:?}"
+        );
+    }
+
+    #[test]
+    fn validation_spawns_fixed_grid_full_set_matches_local_spawn() {
+        use shared::voxel::ActiveMapKind;
+
+        // Fixed grid: the full server-parity set is `cfg.max_players`
+        // derived spawns (install cfg = Config::default(), 20 today),
+        // spawn #0 pinned to the shared snap result `(32, 1, 32)` —
+        // exactly the client's local spawn derivation result.
+        let grid = shared::voxel::build_map_for_kind(ActiveMapKind::Fixed);
+        let count = Config::default().max_players;
+        assert_eq!(count, 20);
+        let spawns = validation_spawns_on_grid(&grid, Some(ActiveMapKind::Fixed), &[], count);
+        assert_eq!(spawns.len(), count);
+        assert_eq!(spawns[0], Vec3::new(32.0, 1.0, 32.0));
+        assert_eq!(spawns[0], LOCAL_SPAWN);
+        assert_eq!(spawns[0], local_spawn_on_grid(&grid, &[]));
+        assert_eq!(
+            spawns,
+            shared::voxel::spawn_points_on_grid(&grid, ActiveMapKind::Fixed, count)
+        );
+        // All 20 in-bounds on the plateau: surface feet y = 1.0, within
+        // the 8 m-capped golden spiral around the (32, 32) centre.
+        for &p in &spawns {
+            assert_eq!(p.y, 1.0, "spawn {p:?} y");
+            let r2 = (p.x - 32.0).powi(2) + (p.z - 32.0).powi(2);
+            assert!(r2 <= 64.0 + 1e-3, "spawn {p:?} off plateau r2={r2}");
+            assert_spawn_feet_on_grid(&grid, p);
+        }
+        // Count honored and prefix-stable; zero count validates none.
+        let five = validation_spawns_on_grid(&grid, Some(ActiveMapKind::Fixed), &[], 5);
+        assert_eq!(five.len(), 5);
+        assert_eq!(&five[..], &spawns[..5]);
+        assert!(validation_spawns_on_grid(&grid, Some(ActiveMapKind::Fixed), &[], 0).is_empty());
+    }
+
+    #[test]
+    fn validation_spawns_brmp_embedded_set_snapped_exactly_not_cycled() {
+        // BRMP synthetic: small flat grid (floor surface 0.25 m) +
+        // embedded points authored OFF the surface. Validation spawns
+        // are exactly the embedded set snapped onto the grid — the
+        // server's BRMP-mode set — regardless of the max_players count
+        // passed in (no cycling to 20, no truncation to a smaller
+        // count). Snap keeps xz, replaces y with the column surface.
+        let mut grid = VoxelGrid::empty(IVec3::new(256, 40, 256));
+        grid.fill_box(IVec3::new(0, 0, 0), IVec3::new(255, 0, 255), 1);
+        let embedded = [Vec3::new(8.0, 3.0, 8.0), Vec3::new(40.0, 2.0, 20.0)];
+        let expected = vec![Vec3::new(8.0, 0.25, 8.0), Vec3::new(40.0, 0.25, 20.0)];
+
+        let spawns =
+            validation_spawns_on_grid(&grid, None, &embedded, Config::default().max_players);
+        assert_eq!(spawns, expected);
+        assert_eq!(
+            spawns,
+            shared::voxel::spawn_points_for_map(&grid, None, &embedded, embedded.len())
+        );
+        // A smaller count must not truncate/cycle the embedded set.
+        assert_eq!(
+            validation_spawns_on_grid(&grid, None, &embedded, 1),
+            expected
+        );
+        // Spawn #0 == client local spawn derivation (embedded #0 snapped).
+        assert_eq!(spawns[0], local_spawn_on_grid(&grid, &embedded));
+        for &p in &spawns {
+            assert_spawn_feet_on_grid(&grid, p);
+        }
+    }
+
+    #[test]
+    fn validation_spawns_brmp_empty_embedded_centre_spiral_count_honored() {
+        // Empty embedded set in BRMP mode: shared centre-spiral
+        // fallback over the grid centre, snapped, count honored.
+        // 64x8x64 voxels = 16 m square, floor surface at 0.25 m, so
+        // spawn #0 is the snapped centre (8, 0.25, 8).
+        let mut grid = VoxelGrid::empty(IVec3::new(64, 8, 64));
+        grid.fill_box(IVec3::new(0, 0, 0), IVec3::new(63, 0, 63), 1);
+
+        let spawns = validation_spawns_on_grid(&grid, None, &[], 20);
+        assert_eq!(spawns.len(), 20);
+        assert_eq!(spawns[0], Vec3::new(8.0, 0.25, 8.0));
+        assert_eq!(
+            spawns,
+            shared::voxel::spawn_points_for_map(&grid, None, &[], 20)
+        );
+        let five = validation_spawns_on_grid(&grid, None, &[], 5);
+        assert_eq!(five.len(), 5);
+        assert_eq!(&five[..], &spawns[..5]);
+        assert!(validation_spawns_on_grid(&grid, None, &[], 0).is_empty());
+        for &p in &spawns {
+            assert_spawn_feet_on_grid(&grid, p);
+        }
     }
 
     #[test]
