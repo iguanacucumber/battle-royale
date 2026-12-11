@@ -1298,6 +1298,16 @@ mod tests {
     }
 
     #[test]
+    fn resync_zeroed_exact_bytes() {
+        // Reliable(Resync): server tag + Reliable variant (4) +
+        // Resync variant (3) + three zero varint pos_cm = [2,4,3,0,0,0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::Resync { pos_cm: [0, 0, 0] });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 3, 0, 0, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
