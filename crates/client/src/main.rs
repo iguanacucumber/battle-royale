@@ -18,6 +18,7 @@ mod game;
 mod hud;
 mod menu;
 mod render;
+mod sky;
 #[derive(Resource, Default)]
 struct PerfOverlay {
     frames: u32,
