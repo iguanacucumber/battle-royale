@@ -320,7 +320,13 @@ pub enum QualityPreset {
 pub struct PresetTable {
     pub render_scale: f32,
     pub shadow_map_size: u32,
+    pub shadow_cascades: u32,
     pub shadow_distance_m: f32,
+    /// Linear-fog endpoints (metres): no fog before `fog_start_m`, fully
+    /// fogged at `fog_end_m` (always < `view_distance_m`, so the horizon
+    /// blends to fog colour before the far plane instead of clipping).
+    pub fog_start_m: f32,
+    pub fog_end_m: f32,
     pub max_texture_size: u32,
     pub view_distance_m: f32,
     pub dynamic_lights: u32,
@@ -330,10 +336,16 @@ pub struct PresetTable {
 
 pub fn quality_preset(p: QualityPreset) -> PresetTable {
     match p {
+        // Shadow rows follow the plan table exactly (Low 1x1024/40m,
+        // Medium 2x1024/80m, High 3x2048/150m); fog spans ~0.34-0.86 of
+        // view distance on every preset.
         QualityPreset::Low => PresetTable {
             render_scale: 0.70,
             shadow_map_size: 1024,
+            shadow_cascades: 1,
             shadow_distance_m: 40.0,
+            fog_start_m: 50.0,
+            fog_end_m: 130.0,
             max_texture_size: 512,
             view_distance_m: 150.0,
             dynamic_lights: 2,
@@ -343,7 +355,10 @@ pub fn quality_preset(p: QualityPreset) -> PresetTable {
         QualityPreset::Medium => PresetTable {
             render_scale: 0.85,
             shadow_map_size: 1024,
+            shadow_cascades: 2,
             shadow_distance_m: 80.0,
+            fog_start_m: 85.0,
+            fog_end_m: 215.0,
             max_texture_size: 1024,
             view_distance_m: 250.0,
             dynamic_lights: 4,
@@ -353,7 +368,10 @@ pub fn quality_preset(p: QualityPreset) -> PresetTable {
         QualityPreset::High => PresetTable {
             render_scale: 1.0,
             shadow_map_size: 2048,
+            shadow_cascades: 3,
             shadow_distance_m: 150.0,
+            fog_start_m: 140.0,
+            fog_end_m: 340.0,
             max_texture_size: 2048,
             view_distance_m: 400.0,
             dynamic_lights: 8,
@@ -372,6 +390,44 @@ mod tests {
         let s = ron::to_string(&c).unwrap();
         let back: Config = ron::from_str(&s).unwrap();
         assert_eq!(c, back);
+    }
+    #[test]
+    fn preset_shadows_and_fog_match_plan() {
+        // plan PERFORMANCE TARGET table: shadows + view distance.
+        let (low, med, high) = (
+            quality_preset(QualityPreset::Low),
+            quality_preset(QualityPreset::Medium),
+            quality_preset(QualityPreset::High),
+        );
+        assert_eq!(
+            (
+                low.shadow_cascades,
+                low.shadow_map_size,
+                low.shadow_distance_m
+            ),
+            (1, 1024, 40.0)
+        );
+        assert_eq!(
+            (
+                med.shadow_cascades,
+                med.shadow_map_size,
+                med.shadow_distance_m
+            ),
+            (2, 1024, 80.0)
+        );
+        assert_eq!(
+            (
+                high.shadow_cascades,
+                high.shadow_map_size,
+                high.shadow_distance_m
+            ),
+            (3, 2048, 150.0)
+        );
+        for t in [low, med, high] {
+            assert!(t.fog_start_m > 0.0 && t.fog_start_m < t.fog_end_m);
+            assert!(t.fog_end_m < t.view_distance_m);
+            assert!(t.shadow_distance_m < t.view_distance_m);
+        }
     }
     #[test]
     fn jump_speed_matches_height() {
