@@ -1047,6 +1047,56 @@ mod tests {
     }
 
     #[test]
+    fn stage8_shrink_settles_to_target_then_holds() {
+        // Stage-8 settled plateau (cf. stage-7/9/13 settle/hold):
+        // stage 8 starts at 720 s (8 * 90 s interval), target is
+        // max(200 * 0.75^8, 5) = 20.0225830078125 (above the 5.0
+        // floor), prev_radius is 200 * 0.75^(8-1) = 26.69677734375,
+        // and the shrink window is interval * 0.5 = 45 s (2700
+        // ticks at dt = 1/60, each adding dt/45 to progress,
+        // clamped by `.min(1.0)`), so at 720 + 45 = 765 s progress
+        // has clamped at 1.0 and current = 26.69677734375
+        // + (20.0225830078125 - 26.69677734375) * 1.0
+        // = 20.0225830078125. `run` ticks `(secs / dt) as u64`
+        // times: 765 s is 45900 ticks, and a further 30 s (1800
+        // ticks) reaches t=795, before stage 9 at 810 s. The
+        // > 0.99 / 0.05 m bounds only cover f32 accumulation over
+        // those 45900 ticks (one tick short of the clamp would be
+        // 2699/2700 ~= 0.9996 progress, ~(26.69677734375
+        // - 20.0225830078125) / 2700 ~= 0.002 m off target),
+        // mirroring the stage-7/9/13 tolerance rationale.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 765.0);
+        assert_eq!(z.stage, 8);
+        assert!(
+            (z.target_radius - 20.0226).abs() < 0.01,
+            "target {} want ~20.0226",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 20.0226).abs() < 0.05,
+            "current {} want ~20.0226",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=795, before stage 9 at 810 s
+        assert_eq!(z.stage, 8);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 45.0); // 5 * (1 + 8)
+    }
+
+    #[test]
     fn stage6_shrink_settles_to_target_then_holds() {
         // Stage-6 settled plateau (cf. stage-2/3/4/5 settle/hold):
         // stage 6 starts at 540 s (6 * 90 s interval), target is
