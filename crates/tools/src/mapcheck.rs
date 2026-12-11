@@ -533,9 +533,11 @@ fn is_brmp_input(path: &str, data: &[u8]) -> bool {
 // ===========================================================================
 
 const USAGE: &str = "\
-usage: tools mapcheck <dumpfile|.brmp> [spawnfile]
+usage: tools mapcheck [--json] <dumpfile|.brmp> [spawnfile]
 
-Validate a voxel map. Prints issues grouped by severity.
+Validate a voxel map. Prints issues grouped by severity, or one JSON
+object with `--json` (exit codes unchanged; usage/IO/format errors
+still go to stderr as text).
 Exit code: 0 = no errors (warnings allowed), 1 = at least one error,
 2 = usage / IO / format error.
 
@@ -657,6 +659,79 @@ pub fn parse_spawns_text(text: &str) -> Result<Vec<Vec3>, String> {
     Ok(spawns)
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render a validation report as a single JSON object (see `--json` in
+/// [`USAGE`]). Field order fixed; `issues` preserves validator order.
+pub fn issues_to_json(
+    issues: &[MapIssue],
+    source: &str,
+    brmp_name: Option<&str>,
+    dims: IVec3,
+    spawn_count: usize,
+    structure_only: bool,
+) -> String {
+    let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
+    let warnings = issues.iter().filter(|i| i.severity == Severity::Warning).count();
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&format!("  \"source\": \"{}\",\n", json_escape(source)));
+    match brmp_name {
+        Some(name) => out.push_str(&format!("  \"brmp_name\": \"{}\",\n", json_escape(name))),
+        None => out.push_str("  \"brmp_name\": null,\n"),
+    }
+    out.push_str(&format!(
+        "  \"dims\": [{}, {}, {}],\n",
+        dims.x, dims.y, dims.z
+    ));
+    out.push_str(&format!("  \"spawns\": {spawn_count},\n"));
+    out.push_str(&format!("  \"structure_only\": {structure_only},\n"));
+    out.push_str(&format!("  \"pass\": {},\n", errors == 0));
+    out.push_str(&format!("  \"errors\": {errors},\n"));
+    out.push_str(&format!("  \"warnings\": {warnings},\n"));
+    if issues.is_empty() {
+        out.push_str("  \"issues\": []\n");
+    } else {
+        out.push_str("  \"issues\": [\n");
+        for (i, issue) in issues.iter().enumerate() {
+            let severity = match issue.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+            };
+            let voxel = match issue.voxel {
+                Some(v) => format!("[{}, {}, {}]", v.x, v.y, v.z),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "    {{\"severity\": \"{severity}\", \"kind\": \"{:?}\", \"voxel\": {voxel}, \"message\": \"{}\"}}",
+                issue.kind,
+                json_escape(&issue.message)
+            ));
+            if i + 1 < issues.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n");
+    }
+    out.push('}');
+    out
+}
+
 fn format_voxel(v: Option<IVec3>) -> String {
     match v {
         Some(v) => format!("({},{},{})", v.x, v.y, v.z),
@@ -667,6 +742,9 @@ fn format_voxel(v: Option<IVec3>) -> String {
 /// `mapcheck` subcommand entry point. `args` excludes the `mapcheck` word.
 /// Returns the process exit code (0 pass, 1 errors found, 2 usage/IO/format).
 pub fn run_cli(args: &[String]) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let args: &[String] = &filtered;
     match args.first().map(|s| s.as_str()) {
         Some("-h") | Some("--help") | Some("help") => {
             println!("{USAGE}");
@@ -768,6 +846,21 @@ pub fn run_cli(args: &[String]) -> i32 {
         .iter()
         .filter(|i| i.severity == Severity::Warning)
         .collect();
+
+    if json {
+        println!(
+            "{}",
+            issues_to_json(
+                &issues,
+                dump_path,
+                brmp_data.as_ref().map(|md| md.name.as_str()),
+                grid.dims,
+                spawns.len(),
+                structure_only
+            )
+        );
+        return if errors.is_empty() { 0 } else { 1 };
+    }
 
     if let Some(md) = &brmp_data {
         println!(
@@ -1080,6 +1173,46 @@ mod tests {
             .expect("expected FloatingVoxel");
         assert_eq!(f.severity, Severity::Warning);
         assert_eq!(f.voxel, Some(IVec3::new(8, 5, 8)));
+    }
+
+    #[test]
+    fn issues_to_json_shape_and_escaping() {
+        let issues = vec![
+            MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::BorderOpen,
+                voxel: Some(IVec3::new(1, 2, 3)),
+                message: "wall \"gap\" here\nsecond line".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::ExcessNoGrapple,
+                voxel: None,
+                message: "ratio".to_string(),
+            },
+        ];
+        let json = issues_to_json(
+            &issues,
+            "some\"path.dump",
+            None,
+            IVec3::new(16, 16, 16),
+            1,
+            false,
+        );
+        assert!(json.contains("\"source\": \"some\\\"path.dump\""), "{json}");
+        assert!(json.contains("\"brmp_name\": null"), "{json}");
+        assert!(json.contains("\"dims\": [16, 16, 16]"), "{json}");
+        assert!(json.contains("\"pass\": false"), "{json}");
+        assert!(json.contains("\"errors\": 1"), "{json}");
+        assert!(json.contains("\"warnings\": 1"), "{json}");
+        assert!(json.contains("\"kind\": \"BorderOpen\""), "{json}");
+        assert!(json.contains("\"voxel\": [1, 2, 3]"), "{json}");
+        assert!(json.contains("wall \\\"gap\\\" here\\nsecond line"), "{json}");
+        assert!(json.contains("\"voxel\": null"), "{json}");
+        let empty = issues_to_json(&[], "x.dump", Some("arena"), IVec3::new(1, 1, 1), 0, true);
+        assert!(empty.contains("\"pass\": true"), "{empty}");
+        assert!(empty.contains("\"issues\": []"), "{empty}");
+        assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
     }
 
     #[test]
