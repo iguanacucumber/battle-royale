@@ -21,9 +21,8 @@ shared/server/client, PR #76 landed camera chunk streaming/LOD, and
 PRs #27–#81 added the mapbench/mapcheck/vox JSON, atomic-write and
 shared-counter series. BRMP embedded spawns are the live
 `BR_MAP_FILE` spawn source behind the shared seam (this change; see
-Remaining gaps). Still in flight: streaming config following the
-quality preset (see item 4 below). Nothing below claims that has
-landed — check the PR list.
+Remaining gaps). Streaming config following the quality preset
+landed in PR #95 (checklist item 4 below).
 
 ## What already exists on main (not changed here, except where noted)
 
