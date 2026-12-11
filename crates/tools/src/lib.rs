@@ -12,6 +12,10 @@ use std::fmt;
 use glam::{IVec3, Vec3};
 use shared::{Config, PlayerInput, PlayerState, VoxelGrid};
 
+/// Headless map benchmark (`mapbench` CLI): dims / exposed faces /
+/// draw-call estimate / BRMP size for the fixed, procedural and active
+/// maps, via shared pub APIs only.
+pub mod mapbench;
 /// Map validation (`validate_map`, dump reader/writer, `mapcheck` CLI).
 /// See `docs/MAP.md`.
 pub mod mapcheck;
