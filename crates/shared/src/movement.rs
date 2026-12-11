@@ -1752,6 +1752,44 @@ mod tests {
     }
 
     #[test]
+    fn dead_step_clears_motion_and_slide_state() {
+        // Early return on death: velocity zeroed, slide cleared,
+        // grounded/airborne state forced to Dead, position untouched,
+        // and an Attached grapple converts to Cooldown at the full
+        // configured cooldown. A pre-existing Cooldown timer is NOT
+        // reset (the early return precedes the cooldown tick-down).
+        let cfg = Config::default();
+        let w = flat_world();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.alive = false;
+        s.vel = Vec3::new(1.0, 2.0, 3.0);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 5.0, 10.0);
+        s.grapple.pull_timer = 0.7;
+        s.slide_timer = 0.4;
+        s.slide_boost_speed = 9.0;
+        s.grounded = true;
+        let out = step(&s, &PlayerInput::neutral(0), cfg.tick_dt(), &w, &cfg);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert_eq!(out.pos, s.pos);
+        assert_eq!(out.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(out.grapple.cooldown_timer, cfg.grapple_cooldown);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Dead);
+
+        let mut s2 = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s2.alive = false;
+        s2.grapple.phase = GrapplePhase::Cooldown;
+        s2.grapple.cooldown_timer = 2.0;
+        let out2 = step(&s2, &PlayerInput::neutral(0), cfg.tick_dt(), &w, &cfg);
+        assert_eq!(out2.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(out2.grapple.cooldown_timer, 2.0);
+    }
+
+    #[test]
     fn grapple_no_grapple_surface_rejected() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
