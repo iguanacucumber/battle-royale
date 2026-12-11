@@ -493,6 +493,15 @@ mod tests {
         // Absurd finite from_y must not overflow/panic in the scan loop.
         assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, 0.0), -1e30), None);
         assert_eq!(w.ground_height(Vec3::new(0.0, 0.0, 0.0), 1e30), None);
+        // Huge-but-finite xz saturates the cell cast out of grid: the
+        // probes scan the (empty) saturated column and miss fast.
+        assert_eq!(w.ground_height(Vec3::new(1e30, 0.0, -1e30), 5.0), None);
+        // With an unbounded range the out-of-grid column still finds
+        // the implicit y<0 floor (WorldQuery::is_solid semantics).
+        assert_eq!(
+            w.ground_height_within(Vec3::new(1e30, 0.0, 1e30), 5.0, f32::INFINITY),
+            Some(0.0)
+        );
         assert_eq!(w.ground_height_within(Vec3::new(0.0, 0.0, 0.0), -1e30, 4.0), None);
     }
 
