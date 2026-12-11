@@ -556,7 +556,9 @@ usage: tools mapcheck [--json] [--active [fixed|procedural|large400|active]] <du
   --active    validate the live generated map in-process instead of a
               file (kind defaults to `active`, i.e. BR_MAP selection);
               spawns come from the shared spawn API
-              (`shared::voxel::spawn_points_on_grid`)
+              (`shared::voxel::spawn_points_on_grid`; under
+              BR_MAP_FILE, `active` uses the file's embedded spawns
+              via `shared::voxel::build_active_map_with_spawns`)
 
 Validate a voxel map. Prints issues grouped by severity, or one JSON
 object with `--json` (exit codes unchanged; usage/IO/format errors
@@ -790,16 +792,20 @@ pub fn active_spawn_count() -> usize {
 /// mapgen's and each mapgen spawn already sits on its surface), i.e.
 /// the same points the old unsnapped mapgen call returned.
 ///
-/// `Active` with BRMP data (BR_MAP_FILE selected) uses the file's
-/// embedded spawns, mirroring `build_active_map` precedence; without
-/// BRMP data it resolves by the current BR_MAP env flags
-/// (`shared::voxel::active_map_kind`) through the same shared call.
-/// `grid` must be the map built for `kind`, as
+/// `Active` with a BRMP embedded set (`Some`, BR_MAP_FILE selected)
+/// uses that set as authored, mirroring `build_active_map`
+/// precedence — pass the set from the shared single-load
+/// construction ([`shared::voxel::build_active_map_with_spawns`], see
+/// [`active_map_and_spawns`]); without it (`None`) it resolves by the
+/// current BR_MAP env flags (`shared::voxel::active_map_kind`)
+/// through the same shared call. `Some(&[])` (a BRMP file embedding
+/// no spawns) yields no spawns: structure-only validation, exactly
+/// as before. `grid` must be the map built for `kind`, as
 /// [`shared::voxel::spawn_points_on_grid`] requires.
 pub fn active_spawns_for(
     kind: crate::mapbench::MapKind,
     grid: &VoxelGrid,
-    brmp_data: Option<&MapData>,
+    brmp_embedded: Option<&[Vec3]>,
 ) -> Vec<Vec3> {
     use shared::voxel::{ActiveMapKind, spawn_points_on_grid};
     let count = active_spawn_count();
@@ -812,8 +818,8 @@ pub fn active_spawns_for(
             spawn_points_on_grid(grid, ActiveMapKind::Large, count)
         }
         crate::mapbench::MapKind::Active => {
-            if let Some(md) = brmp_data {
-                map_data_spawns(md)
+            if let Some(embedded) = brmp_embedded {
+                embedded.to_vec()
             } else {
                 spawn_points_on_grid(grid, shared::voxel::active_map_kind(), count)
             }
@@ -833,26 +839,46 @@ pub fn active_json_source(
     }
 }
 
-/// Build the grid + spawn list for `--active <kind>` via
-/// [`crate::mapbench::build_map`] (same construction as the live game
-/// maps). Returns (grid, spawns, structure_only, source label).
-/// Generated-kind spawns come from the shared spawn API (see
-/// [`active_spawns_for`]); reachability still skips above 64M cells.
-/// Under `BR_MAP_FILE`, Active spawns come from the BRMP's embedded
-/// spawn points (reloaded here; an invalid file already panics inside
-/// `build_active_map` before this point, matching the seam).
+/// Build the grid + spawn list for `--active <kind>` (same
+/// construction as the live game maps). Returns (grid, spawns,
+/// structure_only, source label). Generated-kind spawns come from
+/// the shared spawn API (see [`active_spawns_for`]); reachability
+/// still skips above 64M cells.
+///
+/// `Active` goes through the shared single-load construction
+/// ([`shared::voxel::build_active_map_with_spawns`]): under
+/// `BR_MAP_FILE` the grid and its embedded spawn set come from that
+/// one load — the same authored set server joins and startup
+/// validation use — with no second file reload here (an invalid
+/// file panics inside the shared seam, matching `build_active_map`).
+/// Other kinds keep the [`crate::mapbench::build_map`] construction.
 pub fn active_map_and_spawns(
     kind: crate::mapbench::MapKind,
 ) -> (VoxelGrid, Vec<Vec3>, bool, String) {
-    let built = crate::mapbench::build_map(kind);
-    let brmp_data = match kind {
-        crate::mapbench::MapKind::Active => shared::brmp_map_path()
-            .and_then(|p| shared::map_format::load_map(&p).ok()),
-        _ => None,
-    };
-    let spawns = active_spawns_for(kind, &built.grid, brmp_data.as_ref());
-    let structure_only = spawns.is_empty();
-    (built.grid, spawns, structure_only, built.source)
+    match kind {
+        crate::mapbench::MapKind::Active => {
+            let (grid, embedded) = shared::voxel::build_active_map_with_spawns();
+            let source = crate::mapbench::active_source_label(
+                shared::brmp_map_path().as_deref(),
+                shared::large_map_enabled(),
+                shared::procedural_map_enabled(),
+            );
+            let brmp_embedded = if shared::brmp_map_path().is_some() {
+                Some(&embedded[..])
+            } else {
+                None
+            };
+            let spawns = active_spawns_for(kind, &grid, brmp_embedded);
+            let structure_only = spawns.is_empty();
+            (grid, spawns, structure_only, source)
+        }
+        _ => {
+            let built = crate::mapbench::build_map(kind);
+            let spawns = active_spawns_for(kind, &built.grid, None);
+            let structure_only = spawns.is_empty();
+            (built.grid, spawns, structure_only, built.source)
+        }
+    }
 }
 
 /// Print the grouped text report and return the exit code
@@ -1473,27 +1499,55 @@ mod tests {
     #[test]
     fn active_spawns_for_prefers_brmp_embedded_for_active() {
         let grid = shared::build_test_map(shared::TEST_MAP_SEED);
+        let embedded = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)];
+        // Active + BRMP embedded set: embedded spawns win over env
+        // selection, returned as authored (unsnapped, full set).
+        let spawns = active_spawns_for(
+            crate::mapbench::MapKind::Active,
+            &grid,
+            Some(&embedded),
+        );
+        assert_eq!(spawns, vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)]);
+        // Fixed ignores the embedded set (spiral spawns, 20 of them).
+        let fixed = active_spawns_for(
+            crate::mapbench::MapKind::Fixed,
+            &grid,
+            Some(&embedded),
+        );
+        assert_eq!(fixed.len(), 20);
+        assert_eq!(fixed[0], Vec3::new(32.0, 1.0, 32.0));
+    }
+
+    #[test]
+    fn active_brmp_tools_spawns_match_shared_embedded_set() {
+        // Equivalence: the `--active` Active+BRMP spawn list is the
+        // shared construction's authored embedded set — the same
+        // `[f32; 3]` -> `Vec3` conversion `build_active_map_with_spawns`
+        // applies to `MapData::spawn_points`, and the same list the
+        // BRMP-file CLI path (`validate_map_data`) validates.
+        let grid = shared::build_test_map(shared::TEST_MAP_SEED);
         let md = shared::map_format::MapData::from_grid(
             &grid,
             "brmp-spawns",
             vec![[0, 0, 0, 0]],
-            vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
+            vec![[32.0, 1.0, 32.0], [33.0, 1.0, 31.0], [31.0, 1.0, 33.0]],
         );
-        // Active + BRMP data: embedded spawns win over env selection.
+        let shared_embedded: Vec<Vec3> = md
+            .spawn_points
+            .iter()
+            .map(|p| Vec3::new(p[0], p[1], p[2]))
+            .collect();
         let spawns = active_spawns_for(
             crate::mapbench::MapKind::Active,
             &grid,
-            Some(&md),
+            Some(&shared_embedded),
         );
-        assert_eq!(spawns, vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)]);
-        // Fixed ignores BRMP data (spiral spawns, 20 of them).
-        let fixed = active_spawns_for(
-            crate::mapbench::MapKind::Fixed,
-            &grid,
-            Some(&md),
+        assert_eq!(spawns, shared_embedded);
+        assert_eq!(spawns, map_data_spawns(&md));
+        // Empty embedded set stays empty (structure-only), as before.
+        assert!(
+            active_spawns_for(crate::mapbench::MapKind::Active, &grid, Some(&[])).is_empty()
         );
-        assert_eq!(fixed.len(), 20);
-        assert_eq!(fixed[0], Vec3::new(32.0, 1.0, 32.0));
     }
 
     #[test]
