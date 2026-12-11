@@ -50,6 +50,7 @@ pub enum MapIssueKind {
     SpawnInsideSolid,
     BorderOpen,
     ExcessNoGrapple,
+    SparseGrappleAnchors,
     UnreachableVoid,
     FloatingVoxel,
 }
@@ -73,6 +74,15 @@ pub struct MapValidationConfig {
     pub spawn_headroom_voxels: i32,
     /// Warn when `no_grapple solids / solid voxels` exceeds this ratio.
     pub max_no_grapple_ratio: f32,
+    /// Grapple range for the per-spawn anchor coverage check, in metres.
+    /// Default 25.0 (plan grapple range). No line-of-sight modelling.
+    pub grapple_range_m: f32,
+    /// Warn per spawn when fewer than this many exposed, grappleable
+    /// solid voxels lie within `grapple_range_m` of the spawn feet cell.
+    /// Default 100 — far below what open terrain provides (thousands),
+    /// so this only fires in genuine anchor deserts (e.g. a spawn sealed
+    /// in no-grapple material). 0 disables the check.
+    pub min_grapple_anchors_per_spawn: usize,
     pub check_border: bool,
 }
 
@@ -81,6 +91,8 @@ impl Default for MapValidationConfig {
         Self {
             spawn_headroom_voxels: 8,
             max_no_grapple_ratio: 0.5,
+            grapple_range_m: 25.0,
+            min_grapple_anchors_per_spawn: 100,
             check_border: true,
         }
     }
@@ -307,6 +319,76 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
                 cfg.max_no_grapple_ratio
             ),
         });
+    }
+
+    // -- grapple anchor coverage -------------------------------------------
+    // Per spawn: count exposed solids that are grappleable (not tagged
+    // no-grapple) within grapple range. "Exposed" = at least one of the 6
+    // neighbours is non-solid or outside the grid (outside counts as open,
+    // matching the headroom/border rules; the implicit y<0 floor is not
+    // modelled). Heuristic only: no raycast/LOS reachability, so anchors
+    // behind walls count too.
+    if !spawns.is_empty()
+        && cfg.min_grapple_anchors_per_spawn > 0
+        && cfg.grapple_range_m.is_finite()
+        && cfg.grapple_range_m > 0.0
+    {
+        let range_vox = (cfg.grapple_range_m / shared::voxel::VOXEL_SIZE).ceil() as i32;
+        let range2 = range_vox as i64 * range_vox as i64;
+        let mut anchors: Vec<IVec3> = Vec::new();
+        for z in 0..dims.z {
+            for y in 0..dims.y {
+                for x in 0..dims.x {
+                    let v = IVec3::new(x, y, z);
+                    if !is_solid(grid, v) || grid.no_grapple[idx(dims, x, y, z)] {
+                        continue;
+                    }
+                    let exposed = [
+                        IVec3::new(x - 1, y, z),
+                        IVec3::new(x + 1, y, z),
+                        IVec3::new(x, y - 1, z),
+                        IVec3::new(x, y + 1, z),
+                        IVec3::new(x, y, z - 1),
+                        IVec3::new(x, y, z + 1),
+                    ]
+                    .iter()
+                    .any(|&n| !in_bounds(grid, n) || !is_solid(grid, n));
+                    if exposed {
+                        anchors.push(v);
+                    }
+                }
+            }
+        }
+        for (i, spawn) in spawns.iter().enumerate() {
+            let cell = VoxelGrid::world_to_voxel(*spawn);
+            if !in_bounds(grid, cell) {
+                continue; // already reported as SpawnOutOfBounds
+            }
+            let count = anchors
+                .iter()
+                .filter(|a| {
+                    let d = **a - cell;
+                    d.x.abs() <= range_vox
+                        && d.y.abs() <= range_vox
+                        && d.z.abs() <= range_vox
+                        && (d.x as i64 * d.x as i64 + d.y as i64 * d.y as i64 + d.z as i64 * d.z as i64)
+                            <= range2
+                })
+                .count();
+            if count < cfg.min_grapple_anchors_per_spawn {
+                issues.push(MapIssue {
+                    severity: Severity::Warning,
+                    kind: MapIssueKind::SparseGrappleAnchors,
+                    voxel: Some(cell),
+                    message: format!(
+                        "spawn {i} at {spawn:?} (cell {cell:?}) has only {count} exposed grappleable \
+                         solids within {:.0} m (min {}); grapple anchors need reachable \
+                         non-NoGrapple surfaces",
+                        cfg.grapple_range_m, cfg.min_grapple_anchors_per_spawn
+                    ),
+                });
+            }
+        }
     }
 
     // -- floating voxels ---------------------------------------------------
@@ -891,6 +973,56 @@ mod tests {
             .find(|i| i.kind == MapIssueKind::ExcessNoGrapple)
             .expect("expected ExcessNoGrapple");
         assert_eq!(ng.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn spawn_without_grapple_anchors_warns_sparse() {
+        // Every solid tagged no-grapple: anchors within range = 0.
+        let mut g = arena();
+        for z in 0..g.dims.z {
+            for y in 0..g.dims.y {
+                for x in 0..g.dims.x {
+                    let v = IVec3::new(x, y, z);
+                    if g.get(v) != 0 {
+                        g.set_no_grapple(v, true);
+                    }
+                }
+            }
+        }
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        let sparse = issues
+            .iter()
+            .find(|i| i.kind == MapIssueKind::SparseGrappleAnchors)
+            .expect("expected SparseGrappleAnchors");
+        assert_eq!(sparse.severity, Severity::Warning);
+        assert_eq!(sparse.voxel, Some(IVec3::new(8, 1, 8)));
+    }
+
+    #[test]
+    fn sparse_anchor_threshold_is_configurable() {
+        let g = arena();
+        let strict = MapValidationConfig {
+            min_grapple_anchors_per_spawn: 100_000,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &[spawn_at(IVec3::new(8, 1, 8))], &strict);
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SparseGrappleAnchors),
+            "{issues:?}"
+        );
+        let off = MapValidationConfig {
+            min_grapple_anchors_per_spawn: 0,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &[spawn_at(IVec3::new(8, 1, 8))], &off);
+        assert!(
+            !kinds(&issues).contains(&MapIssueKind::SparseGrappleAnchors),
+            "{issues:?}"
+        );
     }
 
     #[test]
