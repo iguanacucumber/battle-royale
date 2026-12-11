@@ -1314,6 +1314,15 @@ mod tests {
         assert_eq!(counts.iter().sum::<u32>(), 64);
         assert_eq!(g.count_palette(7), counts[7] as usize);
         assert_eq!(g.count_palette(0), counts[0] as usize);
+        // Truncated storage: counts cover only the stored prefix
+        // (idx 0,1 = id 7; idx 2 = id 255), no panic.
+        g.voxels.truncate(3);
+        let counts = g.palette_counts();
+        assert_eq!(counts[7], 2);
+        assert_eq!(counts[255], 1);
+        assert_eq!(counts[0], 0);
+        assert_eq!(counts.iter().sum::<u32>(), 3);
+        assert_eq!(g.count_palette(7), 2);
     }
 
     #[test]
