@@ -94,10 +94,12 @@
   load radii 19/32/50 chunks, unload +2 hysteresis, LOD boundaries
   [v/3, 2v/3, v]); invalid distances fall back to the Low defaults.
   Runtime preset switches are picked up by polling the settings
-  resource (no change signal exists upstream). LOD bands currently
-  cull via `VisibilityRange` only; downsampled far meshes are in flight.
+  resource (no change signal exists upstream). The Far band renders
+  2x-decimated meshes (PR #108; visual only — collision always uses
+  the full grid, no skirts yet); Beyond is culled via the empty
+  `VisibilityRange`.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
-  est. draw calls = nonempty chunks (current 1-chunk-1-mesh renderer).
+  est. draw calls = nonempty chunks (one mesh per spawned chunk).
   large400 spawns 2,759 chunks — over the <1500 budget — so chunk
   streaming/LOD/culling is required; per-frame counts remain
   UNKNOWN until measured on target hardware (see `docs/PERF.md`).
