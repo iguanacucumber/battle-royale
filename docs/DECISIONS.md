@@ -62,6 +62,8 @@
   `map_format.rs` module docs). `encode_map` is infallible, `save_map`/
   `validate` gate invariants — including finite spawn/loot points
   (in-memory NaN/inf rejected; decoded file points are quantized ints).
+  Exact byte layout is pinned by golden tests (#221), so format
+  changes break tests before they break saved maps.
 - **Exposedness semantics**: `VoxelGrid::is_exposed` /
   `exposed_face_count` treat out-of-grid neighbours as empty
   (`get()==0` on every side), deliberately unlike `WorldQuery::is_solid`'s
