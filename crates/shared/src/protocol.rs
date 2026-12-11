@@ -502,6 +502,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_snapshot_encodes_to_seven_bytes_and_roundtrips() {
+        // Zero-player boundary: channel tag (1 B) + variant index
+        // (1 B) + server_time f32 (4 B) + vec length varint (1 B).
+        let snap = ServerMsg::Snapshot {
+            server_time: 0.0,
+            players: Vec::new(),
+        };
+        let bytes = encode_server(&snap);
+        assert_eq!(bytes.len(), 7);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 2); // Snapshot variant index
+        assert_eq!(&bytes[2..6], &0.0f32.to_le_bytes());
+        assert_eq!(bytes[6], 0); // zero players
+        assert_eq!(decode_server(&bytes).unwrap(), snap);
+    }
+
+    #[test]
     fn snapshot_worst_case_at_max_players_within_budget() {
         // Worst-case single-snapshot size at the entity cap. The server
         // admits at most `Config::max_players` concurrent players
