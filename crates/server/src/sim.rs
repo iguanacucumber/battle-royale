@@ -613,6 +613,10 @@ pub struct ServerSim {
     /// broadcasts from `add_player`/`remove_player`); drained at the head
     /// of `handle_client_msg`/`tick` returns.
     pending_out: Vec<Outgoing>,
+    /// Live in-match bots (UDP server only; empty in tests/harness).
+    /// Driven inside [`Self::tick`] via the same BotClient brain the
+    /// headless harness uses, so bots are ordinary server players.
+    pub bots: Vec<BotClient>,
 }
 
 impl ServerSim {
@@ -697,6 +701,7 @@ impl ServerSim {
             next_id: 1,
             snapshot_round: 0,
             pending_out: Vec::new(),
+            bots: Vec::new(),
         }
     }
 
@@ -1708,6 +1713,9 @@ impl ServerSim {
         let dt = self.cfg.tick_dt();
         let tick = self.tick_count;
         let mut out: Vec<Outgoing> = std::mem::take(&mut self.pending_out);
+        // Live bots act first (inputs/fire through the normal validated
+        // handlers); their outputs join this tick's outgoings.
+        out.extend(self.drive_bots());
 
         // Reload completions (all states): refill + notify the owner.
         {
@@ -1939,6 +1947,105 @@ impl ServerSim {
             }
         }
 
+        // Feed bot-addressed msgs (acks/snapshots/verdicts) to bot brains
+        // so their targeting/known-positions stay current.
+        self.feed_bots(&out);
+
+        out
+    }
+
+    /// Register a live bot player (UDP server path): joins the lobby
+    /// ready-flagged, driven by [`Self::drive_bots`] each tick. Returns
+    /// its player id, or None when the match is full.
+    pub fn add_bot(&mut self, name: String, seed: u64) -> Option<u16> {
+        let id = self.add_player(name.clone(), None)?;
+        let initial = self.players.get(&id).map(|e| e.state)?;
+        if let Some(e) = self.players.get_mut(&id) {
+            e.ready = true;
+        }
+        self.bots.push(BotClient::new(id, name, initial, seed));
+        Some(id)
+    }
+
+    /// Feed every outgoing addressed to a bot into that bot's brain
+    /// (`on_server_msg`: known positions, hit/death/grapple verdicts).
+    fn feed_bots(&mut self, outs: &[Outgoing]) {
+        if self.bots.is_empty() {
+            return;
+        }
+        for o in outs {
+            if let Some(b) = self.bots.iter_mut().find(|b| b.id == o.to) {
+                b.on_server_msg(&o.msg);
+            }
+        }
+    }
+
+    /// Advance every live bot one tick: resync its prediction to the
+    /// authoritative state on divergence (spawn/reset/death), keep it
+    /// ready outside Live, and in Live generate input/fire/reload
+    /// through the normal validated client-message handlers. Returns
+    /// all resulting outgoings (bot-addressed ones are also fed back
+    /// into the brains; the UDP layer drops addrs it doesn't know).
+    fn drive_bots(&mut self) -> Vec<Outgoing> {
+        if self.bots.is_empty() {
+            return Vec::new();
+        }
+        let mut bots = std::mem::take(&mut self.bots);
+        let mut out: Vec<Outgoing> = Vec::new();
+        let tick = self.tick_count;
+        let dt = self.cfg.tick_dt();
+        let live = self.match_state == MATCH_STATE_LIVE;
+        for bot in &mut bots {
+            if let Some(entry) = self.players.get(&bot.id) {
+                let st = entry.state;
+                if !st.alive
+                    || bot.predicted.alive != st.alive
+                    || bot.predicted.pos.distance(st.pos) > 2.0
+                {
+                    bot.predicted = st;
+                }
+            }
+            if !live {
+                if let Some(e) = self.players.get_mut(&bot.id) {
+                    e.ready = true;
+                }
+                continue;
+            }
+            // Reload when the authoritative magazine is dry.
+            let needs_reload = self.players.get(&bot.id).is_some_and(|e| {
+                e.state.alive
+                    && e.ammo
+                        .get(&e.current_weapon)
+                        .is_some_and(|a| a.ammo_left == 0 && a.reloading_until_tick.is_none())
+            });
+            if needs_reload {
+                out.extend(
+                    self.handle_client_msg(
+                        bot.id,
+                        &ClientMsg::Reliable(ReliableClientEvent::Reload),
+                    ),
+                );
+            }
+            let inp = bot.generate_input(&self.world, &self.cfg, tick);
+            out.extend(
+                self.handle_client_msg(bot.id, &ClientMsg::InputBatch { inputs: vec![inp] }),
+            );
+            if let Some(mut fire) = bot.generate_fire(tick, dt) {
+                // Fire with the actually-equipped weapon (generate_fire
+                // hardcodes the starter for the harness path).
+                let equipped = self.players.get(&bot.id).map(|e| e.current_weapon.clone());
+                if let (Some(wid), ClientMsg::Fire { weapon_id, .. }) = (equipped, &mut fire) {
+                    *weapon_id = wid;
+                }
+                out.extend(self.handle_client_msg(bot.id, &fire));
+            }
+        }
+        for o in &out {
+            if let Some(b) = bots.iter_mut().find(|b| b.id == o.to) {
+                b.on_server_msg(&o.msg);
+            }
+        }
+        self.bots = bots;
         out
     }
 
@@ -3466,6 +3573,59 @@ mod tests {
         assert!(sim.loot.iter().all(|l| !l.taken), "loot respawns");
         assert_eq!(sim.loot.len(), loot_points().len());
         assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+    }
+
+    #[test]
+    fn live_bots_move_and_lobby_ready_starts_countdown() {
+        // Live-state sim: bots registered via add_bot are driven inside
+        // tick() — they leave spawn and traverse real distance.
+        let (mut sim, _ids) = sim_with(0);
+        let b1 = sim.add_bot("bot-1".into(), 42).expect("bot joins");
+        let b2 = sim.add_bot("bot-2".into(), 42).expect("bot joins");
+        assert_eq!(sim.bots.len(), 2);
+        let start1 = sim.player(b1).unwrap().state.pos;
+        let start2 = sim.player(b2).unwrap().state.pos;
+        assert_ne!(start1, start2);
+        let mut travelled = 0.0f32;
+        let mut prev = sim.player(b1).unwrap().state.pos;
+        for _ in 0..600 {
+            sim.tick();
+            let p = sim.player(b1).unwrap().state.pos;
+            travelled += prev.distance(p);
+            prev = p;
+        }
+        assert!(
+            travelled > 10.0,
+            "bot-1 travelled only {travelled:.1}m in 10s"
+        );
+        // Bots are ordinary players: snapshots are produced for them.
+        let mut saw_snapshot = false;
+        for _ in 0..120 {
+            for o in sim.tick() {
+                if o.to == b2 && matches!(o.msg, ServerMsg::Snapshot { .. }) {
+                    saw_snapshot = true;
+                }
+            }
+        }
+        assert!(saw_snapshot, "bot never received a snapshot in 2s");
+    }
+
+    #[test]
+    fn live_bots_in_lobby_are_ready_and_match_starts() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let mut sim =
+            ServerSim::with_lobby_store(load_config(), default_weapons(), default_skins(), store);
+        sim.add_bot("bot-0".into(), 7).expect("bot joins");
+        // Single ready bot: first tick flips Lobby -> Countdown.
+        for _ in 0..5 {
+            sim.tick();
+        }
+        assert_eq!(sim.match_state, MATCH_STATE_COUNTDOWN);
+        // Countdown runs out into Live with the bot driven thereafter.
+        for _ in 0..300 {
+            sim.tick();
+        }
+        assert_eq!(sim.match_state, MATCH_STATE_LIVE);
     }
 
     #[test]

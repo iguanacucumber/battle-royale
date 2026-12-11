@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 261 tests across the workspace
+cargo test                       # 263 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -35,6 +35,13 @@ cargo run -p client              # windowed, connects to 127.0.0.1:7777
 Click the window to capture the mouse. The client spawns you at the same
 plateau the server assigns spawn #0, so in the normal case there is nothing
 to reconcile at join.
+
+The UDP server starts with 5 live bots in the lobby by default
+(`BR_BOTS=0` disables, up to 19; `BOT_SEED` seeds their AI). They ready
+up immediately, so Play starts a countdown into a populated match —
+bots move, grapple, shoot and reload like anyone else, and render as
+the usual remote characters. For the pretty world, add
+`BR_MAP=procedural` to both processes (lakes, river, trees, clouds).
 
 Headless bots are the fastest way to sanity-check the sim. They run the
 real server code with 75 ms of simulated latency each way, fire at each

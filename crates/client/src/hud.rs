@@ -294,6 +294,11 @@ struct KillFeedText;
 /// Fill bars + vignette pieces (single &mut Node/BackgroundColor query).
 #[derive(Component)]
 struct UiFill;
+
+/// Marker on the bottom-left/right HUD panel containers (bars + their
+/// numeric texts). Hidden while a menu screen is open.
+#[derive(Component)]
+struct HudPanel;
 #[derive(Component)]
 struct HpFill;
 #[derive(Component)]
@@ -351,6 +356,9 @@ fn text_node(
                 ..default()
             },
             TextColor(color),
+            // Explicit component so update_hud's row query always finds
+            // a Visibility to drive (menu gate + per-row show logic).
+            Visibility::Visible,
             Name::new(label.to_string()),
         ))
         .id()
@@ -476,6 +484,8 @@ fn spawn_hud(mut commands: Commands) {
                 row_gap: Val::Px(6.0),
                 ..default()
             },
+            Visibility::Inherited,
+            HudPanel,
             Name::new("HudBottomLeft"),
         ))
         .id();
@@ -517,6 +527,8 @@ fn spawn_hud(mut commands: Commands) {
                 row_gap: Val::Px(4.0),
                 ..default()
             },
+            Visibility::Inherited,
+            HudPanel,
             Name::new("HudBottomRight"),
         ))
         .id();
@@ -664,7 +676,9 @@ fn update_hud(
     net: Res<NetClient>,
     remotes: Res<RemotePlayers>,
     mut hud: ResMut<HudState>,
-    mut texts: Query<HudTextRow>,
+    menu: Option<Res<crate::menu::MenuState>>,
+    // Panels + text rows both fetch Visibility mutably -> ParamSet.
+    mut panels_texts: ParamSet<'_, '_, (Query<&mut Visibility, With<HudPanel>>, Query<HudTextRow>)>,
     mut fills: Query<
         (
             &mut Node,
@@ -680,6 +694,18 @@ fn update_hud(
 ) {
     let dt = time.delta_secs();
     let t = time.elapsed_secs();
+    // Menu gate: HUD panels + sibling texts hide while any menu screen
+    // is open (in-game HUD must not render over the main/settings UI).
+    let menu_open = menu
+        .as_deref()
+        .is_some_and(|m| m.screen != crate::menu::MenuScreen::Hidden);
+    for mut v in &mut panels_texts.p0() {
+        *v = if menu_open {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+    }
     if keys.just_pressed(bindings.debug) {
         hud.debug_visible = !hud.debug_visible;
     }
@@ -762,7 +788,11 @@ fn update_hud(
     } else {
         frac(local.ammo as f32, local.weapon.mag_size as f32)
     };
-    let vig = vignette_alpha(hp_frac, hud.flash, t);
+    let vig = if menu_open {
+        0.0
+    } else {
+        vignette_alpha(hp_frac, hud.flash, t)
+    };
     let low_ammo = local.weapon.mag_size > 0 && local.ammo <= (local.weapon.mag_size / 4).max(1);
     let hp_color = if hud.flash > 0.05 || hp_frac < LOW_HP_FRAC {
         Color::srgb(0.92, 0.28, 0.20)
@@ -919,7 +949,7 @@ fn update_hud(
     });
 
     // Apply to rows in one pass. Text writes only on change.
-    for row in texts.iter_mut() {
+    for row in panels_texts.p1().iter_mut() {
         let HudTextRowItem {
             text: mut text,
             color,
@@ -939,6 +969,7 @@ fn update_hud(
             feed: feed_m,
             vis,
         } = row;
+        let mut show = !menu_open;
         if health.is_some() {
             if let Some(s) = &health_line {
                 if **text != *s {
@@ -973,13 +1004,7 @@ fn update_hud(
                 }
             }
         } else if hit.is_some() {
-            if let Some(mut v) = vis {
-                *v = if show_hit {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
+            show = show && show_hit;
             if let Some(mut c) = color {
                 c.0 = if local.last_hit_killed {
                     Color::srgb(1.0, 0.25, 0.18)
@@ -988,32 +1013,20 @@ fn update_hud(
                 };
             }
         } else if hit_sub_m.is_some() {
-            if let Some(mut v) = vis {
-                *v = if show_hit {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
+            show = show && show_hit;
             if let Some(s) = &hit_sub {
                 if **text != *s {
                     **text = s.clone();
                 }
             }
         } else if countdown_m.is_some() {
-            let show = countdown.is_some();
-            if let Some(mut v) = vis {
-                *v = if show {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
-            if show && hud.countdown_shown != countdown.unwrap_or(0) {
+            let cd_show = countdown.is_some();
+            show = show && cd_show;
+            if cd_show && hud.countdown_shown != countdown.unwrap_or(0) {
                 hud.countdown_shown = countdown.unwrap_or(0);
                 **text = countdown.unwrap().to_string();
             }
-            if !show {
+            if !cd_show {
                 hud.countdown_shown = u32::MAX;
             }
         } else if token.is_some() {
@@ -1035,13 +1048,7 @@ fn update_hud(
                 }
             }
         } else if feed_m.is_some() {
-            if let Some(mut v) = vis {
-                *v = if hud.feed.is_empty() {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Visible
-                };
-            }
+            show = show && !hud.feed.is_empty();
             if let Some(s) = &feed_line {
                 if **text != *s {
                     **text = s.clone();
@@ -1053,39 +1060,28 @@ fn update_hud(
                     **text = s.clone();
                 }
             }
-            if let Some(mut v) = vis {
-                *v = if hud.debug_visible {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
+            show = show && hud.debug_visible;
         } else if death.is_some() {
             if let Some(s) = &death_line {
                 if **text != *s {
                     **text = s.clone();
                 }
             }
-            if let Some(mut v) = vis {
-                *v = if death_line.is_some() {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
+            show = show && death_line.is_some();
         } else if help.is_some() {
             if let Some(s) = &help_line {
                 if **text != *s {
                     **text = s.clone();
                 }
             }
-            if let Some(mut v) = vis {
-                *v = if hud.help_visible {
-                    Visibility::Visible
-                } else {
-                    Visibility::Hidden
-                };
-            }
+            show = show && hud.help_visible;
+        }
+        if let Some(mut v) = vis {
+            *v = if show {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
         }
     }
 }

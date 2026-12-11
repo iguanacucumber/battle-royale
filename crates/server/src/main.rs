@@ -326,11 +326,26 @@ fn main() {
         sim::default_db_path()
     );
 
+    // Live bots fill the match in UDP mode (BR_BOTS, default 5, 0=off,
+    // max 19 so a human seat always remains). They join ready-flagged.
+    let mut sim = ServerSim::new_with_lobby();
+    let n_live_bots = env_u32("BR_BOTS").unwrap_or(5).min(19) as usize;
+    if n_live_bots > 0 {
+        let bot_seed: u64 = std::env::var("BOT_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0xC0FFEE);
+        for i in 0..n_live_bots {
+            sim.add_bot(format!("bot-{i}"), bot_seed);
+        }
+        eprintln!("[bots] {n_live_bots} live bot(s) joined the lobby");
+    }
+
     App::new()
         .add_plugins(MinimalPlugins)
         .insert_resource(ServerApp {
             // Lobby sim + file SQLite store (BR_DB, default battle.db).
-            sim: ServerSim::new_with_lobby(),
+            sim,
             socket,
             started: Instant::now(),
             addr_to_id: HashMap::new(),

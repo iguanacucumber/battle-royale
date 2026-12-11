@@ -1516,6 +1516,13 @@ fn net_recv(
 /// `ready_sent`); send exactly one reliable Ready per Play press. The
 /// server's LobbyUpdate reply (integrator patch) fills in the counts.
 fn menu_ready_tick(mut menu: ResMut<MenuState>, mut net: ResMut<NetClient>) {
+    // BR_AUTO_READY=1 (smoke tests): behave as if Play was clicked, so a
+    // headless client joins the lobby ready queue without UI input.
+    static AUTO_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let auto = *AUTO_READY.get_or_init(|| std::env::var("BR_AUTO_READY").is_ok());
+    if auto {
+        menu.play_pressed = true;
+    }
     if menu.play_pressed && !menu.ready_sent {
         net.send(&ClientMsg::Reliable(ReliableClientEvent::Ready));
         menu.ready_sent = true;
