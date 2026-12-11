@@ -91,6 +91,12 @@
   small local escapers (one per module by design); no serde_json
   dependency added. Exit codes unchanged; usage/IO errors stay text
   on stderr.
+- **Clippy is zero workspace-wide**: `cargo clippy -p client` reports
+  no warnings (PRs #147/#150/#165: mechanical fixes, type aliases for
+  complex Bevy signatures, manual loops where `array_chunks` is
+  unavailable in this toolchain); shared/tools/server were cleared
+  earlier (PRs #73–#75, #135). New warnings in these crates should be
+  fixed in the introducing PR, not suppressed wholesale.
 - **Allocation caps on untrusted dims**: `VoxelGrid::empty` caps at
   `MAX_GRID_CELLS` (256M cells; above → empty storage, and the
   length-safe accessors read empty), BRMP decode rejects dims above
