@@ -1254,4 +1254,305 @@ mod tests {
             "throttle interval must survive preset switches"
         );
     }
+
+    // --- Runtime streaming tests (headless Bevy App, real `install`) -----
+    //
+    // Scaffolding decisions (verified against the code above and the
+    // Bevy 0.20.1 sources, not guessed):
+    // - `install` only inserts `ChunkStreamConfig` and registers
+    //   `(sync_config_from_preset, stream_chunks).chain()` in Update; it
+    //   needs no plugin. These tests therefore call the REAL `install`,
+    //   not a hand-rolled subset. The hard system requirements inside
+    //   `stream_chunks` are `Res<Time>` and `ResMut<Assets<Mesh>>`;
+    //   `WorldGrid` / `ChunkMaterial` / `RenderStats` are `Option<...>`
+    //   parameters and are inserted exactly as `render::install` /
+    //   `render::create_chunk_material` insert them.
+    // - No DefaultPlugins / AssetPlugin / RenderPlugin / window / GPU:
+    //   a bare `App::new()` plus `Time::default()` advanced by 300 ms
+    //   (past the 0.25 s throttle; the first pass is overdue by design)
+    //   before every `app.update()`, so throttling is deterministic.
+    //   `Assets::<Mesh>::default()` is self-contained (`add` allocates
+    //   from its own handle provider), and the `ChunkMaterial` handle
+    //   comes from a standalone `Assets<StandardMaterial>` using the same
+    //   material literal `create_chunk_material` uses — CPU data only.
+    // - Camera: `stream_chunks` queries `&GlobalTransform` with
+    //   `crate::game::WorldCamera` (falling back to `Camera3d`). These
+    //   tests spawn `WorldCamera` + `Transform` + an explicit
+    //   `GlobalTransform` (a bare App has no transform propagation) and
+    //   teleport by setting BOTH transforms.
+    // - Grid: preset configs are large (Low load 19 / unload 21 chunks,
+    //   High 50 / 52), so a 128^3 grid (4 chunks/axis) cannot express
+    //   "beyond the unload radius". The grid is a long X strip,
+    //   2048x32x128 voxels = 64x1x4 chunks, with a y=0..=3 floor slab in
+    //   every chunk column (every chunk meshes non-empty) and air above.
+    //   One Y chunk layer keeps mesh counts small.
+
+    fn streaming_test_grid() -> VoxelGrid {
+        let mut grid = VoxelGrid::empty(IVec3::new(2048, 32, 128));
+        grid.fill_box(IVec3::ZERO, IVec3::new(2047, 3, 127), 1);
+        grid
+    }
+
+    fn streaming_app(preset: shared::config::QualityPreset, camera_pos: Vec3) -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default());
+        app.insert_resource(Assets::<Mesh>::default());
+        let mut materials = Assets::<StandardMaterial>::default();
+        let material = materials.add(StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 1.0,
+            metallic: 0.0,
+            ..default()
+        });
+        app.insert_resource(materials);
+        app.insert_resource(ChunkMaterial(material));
+        app.insert_resource(WorldGrid(std::sync::Arc::new(streaming_test_grid())));
+        app.insert_resource(quality_with_preset(preset));
+        app.insert_resource(RenderStats::default());
+        let camera = app
+            .world_mut()
+            .spawn((
+                crate::game::WorldCamera,
+                Transform::from_translation(camera_pos),
+                GlobalTransform::from(Transform::from_translation(camera_pos)),
+            ))
+            .id();
+        install(&mut app);
+        (app, camera)
+    }
+
+    fn run_streaming_frames(app: &mut App, frames: usize) {
+        for _ in 0..frames {
+            {
+                let mut time = app.world_mut().resource_mut::<Time>();
+                time.advance_by(std::time::Duration::from_millis(300));
+            }
+            app.update();
+        }
+    }
+
+    fn teleport_camera(app: &mut App, camera: Entity, pos: Vec3) {
+        let world = app.world_mut();
+        {
+            let mut transform = world
+                .get_mut::<Transform>(camera)
+                .expect("camera Transform");
+            transform.translation = pos;
+        }
+        let mut global = world
+            .get_mut::<GlobalTransform>(camera)
+            .expect("camera GlobalTransform");
+        *global = GlobalTransform::from(Transform::from_translation(pos));
+    }
+
+    struct ManagedChunkSnapshot {
+        coord: IVec3,
+        lod: LodBand,
+        scale: Vec3,
+        name: String,
+        mesh: Handle<Mesh>,
+    }
+
+    fn managed_chunk_snapshots(app: &mut App) -> Vec<ManagedChunkSnapshot> {
+        let mut query = app
+            .world_mut()
+            .query::<(&ChunkCoord, &Transform, &Name, &Mesh3d)>();
+        query
+            .iter(app.world())
+            .map(|(cc, transform, name, mesh)| ManagedChunkSnapshot {
+                coord: cc.coord,
+                lod: cc.lod,
+                scale: transform.scale,
+                name: name.as_str().to_owned(),
+                mesh: mesh.0.clone(),
+            })
+            .collect()
+    }
+
+    fn snapshot_at<'a>(
+        rows: &'a [ManagedChunkSnapshot],
+        coord: IVec3,
+    ) -> Option<&'a ManagedChunkSnapshot> {
+        rows.iter().find(|row| row.coord == coord)
+    }
+
+    fn assert_chunk_present<'a>(
+        rows: &'a [ManagedChunkSnapshot],
+        coord: IVec3,
+    ) -> &'a ManagedChunkSnapshot {
+        snapshot_at(rows, coord)
+            .unwrap_or_else(|| panic!("managed chunk {coord:?} must be spawned"))
+    }
+
+    fn assert_chunk_absent(rows: &[ManagedChunkSnapshot], coord: IVec3) {
+        assert!(
+            snapshot_at(rows, coord).is_none(),
+            "managed chunk {coord:?} must not be spawned"
+        );
+    }
+
+    fn assert_no_duplicate_coords(rows: &[ManagedChunkSnapshot]) {
+        let mut seen = HashSet::new();
+        for row in rows {
+            assert!(
+                seen.insert(row.coord),
+                "duplicate managed chunk for {:?}",
+                row.coord
+            );
+        }
+    }
+
+    fn mesh_max_position_coord(app: &mut App, handle: &Handle<Mesh>) -> f32 {
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        let mesh = meshes
+            .get(handle.id())
+            .expect("streamed chunk mesh asset must exist in Assets<Mesh>");
+        let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            panic!("streamed chunk mesh must have a position attribute");
+        };
+        let bevy::mesh::VertexAttributeValues::Float32x3(p) = positions else {
+            panic!("position attribute must be Float32x3");
+        };
+        p.iter()
+            .flatten()
+            .fold(f32::NEG_INFINITY, |acc, c| acc.max(*c))
+    }
+
+    #[test]
+    fn streaming_spawns_near_camera_and_despawns_after_teleport() {
+        use shared::config::QualityPreset;
+
+        let cam_start = IVec3::new(2, 0, 1);
+        let (mut app, camera) = streaming_app(QualityPreset::Low, chunk_center_world(cam_start));
+        run_streaming_frames(&mut app, 2);
+
+        let rows = managed_chunk_snapshots(&mut app);
+        assert!(
+            !rows.is_empty(),
+            "streamer must spawn managed chunks on the first passes"
+        );
+        assert_no_duplicate_coords(&rows);
+        let cam_chunk = assert_chunk_present(&rows, IVec3::new(2, 0, 1));
+        assert_eq!(cam_chunk.name, "chunk_2,0,1");
+        assert_chunk_present(&rows, IVec3::new(3, 0, 1));
+        // dx=18 is inside the Low load radius (19).
+        assert_chunk_present(&rows, IVec3::new(20, 0, 1));
+        // dx=25 is beyond the Low unload radius (21): the floor there is
+        // solid, so absence proves distance culling, not an empty chunk.
+        assert_chunk_absent(&rows, IVec3::new(27, 0, 1));
+        for row in &rows {
+            assert!(
+                chunk_distance_xz(row.coord, cam_start)
+                    <= current_config(&mut app).load_radius_chunks as f32,
+                "freshly spawned chunk {:?} beyond load radius of {cam_start:?}",
+                row.coord
+            );
+        }
+
+        // Teleport 28 chunks along +X (past the 21-chunk unload radius).
+        let cam_far = IVec3::new(30, 0, 1);
+        teleport_camera(&mut app, camera, chunk_center_world(cam_far));
+        run_streaming_frames(&mut app, 2);
+
+        let rows = managed_chunk_snapshots(&mut app);
+        assert_no_duplicate_coords(&rows);
+        // Old area beyond unload radius (28 and 22 chunks away) is gone.
+        assert_chunk_absent(&rows, IVec3::new(2, 0, 1));
+        assert_chunk_absent(&rows, IVec3::new(8, 0, 1));
+        // Exactly at unload radius (21): hysteresis survivor, still managed
+        // (respawned in its new Beyond/decimated category in the same pass).
+        assert_chunk_present(&rows, IVec3::new(9, 0, 1));
+        // New area spawned, including the dx=19 edge of the load disc.
+        let new_cam = assert_chunk_present(&rows, IVec3::new(30, 0, 1));
+        assert_eq!(new_cam.name, "chunk_30,0,1");
+        assert_chunk_present(&rows, IVec3::new(49, 0, 1));
+        assert_chunk_absent(&rows, IVec3::new(52, 0, 1));
+        for row in &rows {
+            assert!(
+                chunk_distance_xz(row.coord, cam_far)
+                    <= current_config(&mut app).unload_radius_chunks as f32,
+                "managed chunk {:?} beyond unload radius of {cam_far:?} after teleport",
+                row.coord
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_preset_shrink_despawns_beyond_new_unload_radius() {
+        use shared::config::QualityPreset;
+
+        let cam_chunk = IVec3::new(2, 0, 1);
+        let (mut app, _camera) = streaming_app(QualityPreset::High, chunk_center_world(cam_chunk));
+        run_streaming_frames(&mut app, 2);
+
+        let high = current_config(&mut app);
+        assert_eq!(high, config_for_view_distance(400.0));
+        let rows = managed_chunk_snapshots(&mut app);
+        assert_no_duplicate_coords(&rows);
+        assert_chunk_present(&rows, cam_chunk);
+        // dx=30 and dx=48 are inside High's load radius (50)...
+        assert_chunk_present(&rows, IVec3::new(32, 0, 1));
+        assert_chunk_present(&rows, IVec3::new(50, 0, 1));
+        // ...dx=53 is beyond High's unload radius (52).
+        assert_chunk_absent(&rows, IVec3::new(55, 0, 1));
+
+        // Shrink the preset exactly as F2/the menu do: mutate the public
+        // `QualitySettings::preset` field, then let sync + stream run.
+        set_preset(&mut app, QualityPreset::Low);
+        run_streaming_frames(&mut app, 2);
+
+        assert_eq!(current_config(&mut app), config_for_view_distance(150.0));
+        let rows = managed_chunk_snapshots(&mut app);
+        assert_no_duplicate_coords(&rows);
+        assert_chunk_present(&rows, cam_chunk);
+        // Beyond Low's unload radius (21): despawned by the shrink.
+        assert_chunk_absent(&rows, IVec3::new(32, 0, 1));
+        assert_chunk_absent(&rows, IVec3::new(50, 0, 1));
+        assert_chunk_absent(&rows, IVec3::new(25, 0, 1));
+        // dx=21 sits exactly on the new unload radius: hysteresis keeps it.
+        assert_chunk_present(&rows, IVec3::new(23, 0, 1));
+        for row in &rows {
+            assert!(
+                chunk_distance_xz(row.coord, cam_chunk)
+                    <= current_config(&mut app).unload_radius_chunks as f32,
+                "managed chunk {:?} beyond Low unload radius after shrink",
+                row.coord
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_far_chunk_uses_decimated_scaled_mesh() {
+        use shared::config::QualityPreset;
+
+        let cam_chunk = IVec3::new(2, 0, 1);
+        let (mut app, _camera) = streaming_app(QualityPreset::Low, chunk_center_world(cam_chunk));
+        run_streaming_frames(&mut app, 2);
+
+        let rows = managed_chunk_snapshots(&mut app);
+        let near = assert_chunk_present(&rows, IVec3::new(2, 0, 1));
+        assert_eq!(near.lod, LodBand::Near);
+        assert_eq!(near.scale, Vec3::ONE);
+        let near_max = mesh_max_position_coord(&mut app, &near.mesh);
+        assert!(
+            (7.9..=8.0 + 1e-4).contains(&near_max),
+            "full-res chunk mesh must span the 8 m chunk, max coord {near_max}"
+        );
+
+        // Chunk centre 120 m from the camera: Far band under Low
+        // ([100, 150) m), inside the load radius (15 chunks).
+        let far = assert_chunk_present(&rows, IVec3::new(17, 0, 1));
+        assert_eq!(far.lod, LodBand::Far);
+        assert_eq!(far.scale, Vec3::splat(FAR_LOD_SCALE));
+        assert_ne!(
+            far.mesh, near.mesh,
+            "Far chunk must not share the full mesh asset"
+        );
+        let far_max = mesh_max_position_coord(&mut app, &far.mesh);
+        assert!(
+            far_max <= 4.0 + 1e-4 && far_max >= 3.9,
+            "decimated mesh must span the half-chunk local bounds (0..4 m) \
+             that FAR_LOD_SCALE stretches over 8 m, max coord {far_max}"
+        );
+    }
 }
