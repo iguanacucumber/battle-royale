@@ -1219,6 +1219,22 @@ mod tests {
     }
 
     #[test]
+    fn grapple_reject_exact_byte_length_and_roundtrip() {
+        // Smallest ReliableServerEvent: GrappleReject is the only unit
+        // variant (no payload). Encoding via encode_server is server
+        // tag (1 B) + ServerMsg::Reliable variant index (1 B) +
+        // ReliableServerEvent::GrappleReject variant index (1 B) +
+        // 0 payload bytes = 3 bytes total.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::GrappleReject);
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes.len(), 1 + 1 + 1);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 4); // ServerMsg::Reliable variant index
+        assert_eq!(bytes[2], 1); // GrappleReject variant index
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
