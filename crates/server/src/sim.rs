@@ -281,6 +281,7 @@ pub fn build_server_world_with_spawns_and_loot() -> (VoxelGrid, Option<Vec<Vec3>
 /// See `docs/MAP.md` for the rules and the dev-map `BorderOpen` pin.
 /// Loot-less form: exactly [`validate_startup_map_with_loot`] with an
 /// empty loot slice (which is exactly `tools::mapcheck::validate_map`).
+#[allow(dead_code)] // loot-less seam kept for tests; production uses `validate_startup_map_with_loot`
 pub fn validate_startup_map(grid: &VoxelGrid, spawns: &[Vec3]) -> Vec<tools::mapcheck::MapIssue> {
     validate_startup_map_with_loot(grid, spawns, &[])
 }
@@ -327,6 +328,7 @@ pub fn validate_startup_map_with_loot(
 /// (fail-fast at boot). Non-strict logging is unchanged. Returns the
 /// issues for callers/tests that want them (never reached when the
 /// strict panic fires).
+#[allow(dead_code)] // loot-less seam kept for tests; production uses `log_startup_map_validation_with_loot`
 pub fn log_startup_map_validation(
     grid: &VoxelGrid,
     spawns: &[Vec3],
