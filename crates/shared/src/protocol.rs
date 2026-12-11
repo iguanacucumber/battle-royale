@@ -1245,6 +1245,16 @@ mod tests {
     }
 
     #[test]
+    fn match_end_exact_bytes() {
+        // Reliable(MatchEnd): server tag + Reliable variant (4) +
+        // MatchEnd variant (7) + winner_id varint = [2, 4, 7, 1].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::MatchEnd { winner_id: 1 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 7, 1]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
