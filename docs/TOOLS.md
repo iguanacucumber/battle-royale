@@ -1,7 +1,8 @@
 # Tools usage
 
-Owned by the tools/assets/docs subagent (`crates/tools/**`, `tools/`,
-`assets/**`). **No asset in this repo was downloaded by these tools in
+Covers the Rust tools binary (`crates/tools/**`), the Python/shell
+asset scripts (`tools/`), and downloaded-asset provenance
+(`assets/**`). **No asset in this repo was downloaded by these tools in
 CI or by an agent**: scripts only fetch URLs an owner has verified and
 written into `assets/MANIFEST.csv`. There are no hardcoded asset URLs
 and no fabricated licences anywhere in `tools/`.
