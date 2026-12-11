@@ -1381,6 +1381,36 @@ mod tests {
     }
 
     #[test]
+    fn grapple_detach_distance_boundary() {
+        // Detach-proximity cancel uses <= grapple_detach_dist (1.5 m
+        // from pos + (0,1,0)): an anchor exactly 1.5 m away cancels
+        // into full Cooldown, one 1.6 m away stays Attached.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mk = |anchor_z: f32| {
+            let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 15.0), 0.0, &cfg);
+            s.grapple.phase = GrapplePhase::Attached;
+            s.grapple.anchor = Vec3::new(15.0, 2.0, anchor_z);
+            s
+        };
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+
+        let at_boundary = step(&mk(13.5), &inp, dt, &w, &cfg);
+        assert_eq!(at_boundary.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(
+            at_boundary.grapple.cooldown_timer,
+            cfg.grapple_cooldown
+        );
+        assert_eq!(at_boundary.grapple.pull_timer, 0.0);
+
+        let beyond = step(&mk(13.4), &inp, dt, &w, &cfg);
+        assert_eq!(beyond.grapple.phase, GrapplePhase::Attached);
+        assert!((beyond.grapple.pull_timer - dt).abs() < 1e-6);
+    }
+
+    #[test]
     fn sprint_reaches_sprint_speed_and_walk_is_slower() {
         let cfg = Config::default();
         let w = long_flat_world();
