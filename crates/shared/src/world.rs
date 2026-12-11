@@ -519,6 +519,9 @@ mod tests {
         assert!(w.raycast(origin, Vec3::X, -1.0).is_none());
         assert!(w.raycast(origin, Vec3::X, f32::NAN).is_none());
         assert!(w.raycast(origin, Vec3::NAN, 10.0).is_none());
+        // Absurd range terminates via the 1M step budget instead of
+        // scanning forever (empty +X lane in this world).
+        assert!(w.raycast(origin, Vec3::X, 1e9).is_none());
     }
 
     #[test]
