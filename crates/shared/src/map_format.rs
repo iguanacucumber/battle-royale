@@ -436,9 +436,16 @@ pub fn decode_map(bytes: &[u8]) -> Result<MapData, MapFormatError> {
     })
 }
 
+fn io_with_path(path: &Path, e: std::io::Error) -> MapFormatError {
+    MapFormatError::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {e}", path.display()),
+    ))
+}
+
 /// Load and decode a BRMP map file from `path`.
 pub fn load_map(path: impl AsRef<Path>) -> Result<MapData, MapFormatError> {
-    let bytes = std::fs::read(path.as_ref())?;
+    let bytes = std::fs::read(path.as_ref()).map_err(|e| io_with_path(path.as_ref(), e))?;
     decode_map(&bytes)
 }
 
@@ -453,10 +460,10 @@ pub fn save_map(path: impl AsRef<Path>, data: &MapData) -> Result<(), MapFormatE
     let bytes = encode_map(data);
     let dest = path.as_ref();
     let tmp = dest.with_extension("tmp");
-    std::fs::write(&tmp, &bytes)?;
+    std::fs::write(&tmp, &bytes).map_err(|e| io_with_path(dest, e))?;
     if let Err(e) = std::fs::rename(&tmp, dest) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(MapFormatError::Io(e));
+        return Err(io_with_path(dest, e));
     }
     Ok(())
 }
@@ -996,5 +1003,11 @@ mod tests {
             std::process::id()
         ));
         assert!(matches!(load_map(&missing), Err(MapFormatError::Io(_))));
+        // The I/O error names the file that could not be read.
+        let err = load_map(&missing).unwrap_err();
+        assert!(
+            err.to_string().contains("brmp-map-format-missing"),
+            "{err}"
+        );
     }
 }
