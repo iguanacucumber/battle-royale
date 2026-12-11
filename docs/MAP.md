@@ -128,8 +128,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   generated map in-process (no file): fixed uses the server golden-spiral
   spawns replicated in tools (pending the shared spawn unification),
   procedural uses `mapgen::spawn_points`, large400 uses the replicated
-  server large-map spiral spawns. Combinable with `--json`; exit codes
-  unchanged.
+  server large-map spiral spawns; under `BR_MAP_FILE`, `active` uses
+  the BRMP's embedded spawn points. Combinable with `--json`; exit
+  codes unchanged.
 - Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
   non-`#` line. In-process callers should prefer passing the server's
