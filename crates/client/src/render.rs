@@ -148,7 +148,7 @@ pub const PALETTE_RGB: [[u8; 3]; 32] = [
     [242, 205, 52],  // yellow
     [62, 168, 80],   // green
     [64, 196, 216],  // cyan
-    [52, 96, 205],   // blue
+    [70, 130, 215],  // blue: procedural-map water (only id-28 user)
     [140, 84, 200],  // purple
     [238, 140, 190], // pink
     [122, 84, 58],   // brown

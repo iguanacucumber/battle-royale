@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 258 tests across the workspace
+cargo test                       # 261 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -159,6 +159,12 @@ Not there yet, honestly:
   prediction all select it together, with spawns/loot snapped to its
   terrain. Default stays the fixed test map. Footstep surfaces key off
   the rendered material id, so they read correctly on both maps.
+- Procedural terrain detail: two carved lakes + a meandering south river
+  (water fill to y=8 voxels, sand banks/beds), snow caps on high spots,
+  ground-texture patches, taller layered-canopy trees in the cover
+  scatter, plus rocks/flowers/shrubs on dry grass. Render-side voxel
+  clouds (merged mesh, slow drift, +1 draw call) hang over both maps.
+  Water is solid voxels in v1 — you wade the bed, no swimming/drowning.
 
 ## How it's put together
 

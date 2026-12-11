@@ -812,7 +812,7 @@ fn surface_at(grid: &VoxelGrid, pos: Vec3) -> Surface {
     let v = VoxelGrid::world_to_voxel(Vec3::new(pos.x, pos.y - 0.3, pos.z));
     match grid.palette_at(v) {
         1 | 10 => Surface::Grass,
-        2 | 6 => Surface::Dirt,
+        2 | 6 | 28 => Surface::Dirt, // 28 = water (wading through bed)
         7 | 8 | 9 => Surface::Wood,
         18 => Surface::Metal,
         _ => Surface::Stone,

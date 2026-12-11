@@ -76,11 +76,36 @@ pub const PAL_BRICK: u8 = 9;
 pub const PAL_ROOF: u8 = 10;
 /// Concrete (boundary walls, some cover).
 pub const PAL_CONCRETE: u8 = 11;
+/// Sand (lakeshore/river banks and shallow lakebeds).
+pub const PAL_SAND: u8 = 12;
+/// Water surface/fill voxels (lakes + river, `surface_y < WATER_TOP_Y`).
+pub const PAL_WATER: u8 = 13;
+/// Flower detail voxels scattered on dry grass.
+pub const PAL_FLOWER_RED: u8 = 14;
+/// Flower detail voxels scattered on dry grass.
+pub const PAL_FLOWER_YELLOW: u8 = 15;
+/// Snow caps on the highest terrain.
+pub const PAL_SNOW: u8 = 16;
 
 /// Palette names indexed by id (`PALETTE_NAMES[id]`). Id 0 = `"empty"`.
 pub const PALETTE_NAMES: &[&str] = &[
-    "empty", "ground", "dirt", "stone", "wood", "plank", "leaf", "glass", "metal", "brick", "roof",
+    "empty",
+    "ground",
+    "dirt",
+    "stone",
+    "wood",
+    "plank",
+    "leaf",
+    "glass",
+    "metal",
+    "brick",
+    "roof",
     "concrete",
+    "sand",
+    "water",
+    "flower_red",
+    "flower_yellow",
+    "snow",
 ];
 
 /// Name of a palette id, or `"unknown"` for ids outside the table.
@@ -159,6 +184,52 @@ fn value_noise(seed: u64, salt: u64, x: i32, z: i32, cell: i32) -> f32 {
 const TERRAIN_BASE_Y: i32 = 6;
 const TERRAIN_AMPLITUDE: i32 = 14; // noise surface ranges over ~6..=19
 
+/// Top water voxel: columns with `surface_y < WATER_TOP_Y` are flooded up
+/// to this y (2.0 m). Terrain noise dips to 6, so natural low spots pond.
+pub const WATER_TOP_Y: i32 = 8;
+/// Carved lake/river bed target surface.
+pub const WATER_BED_Y: i32 = 5;
+/// Lakes as `(centre_x, centre_z, inner_radius)` in voxels. Placed away
+/// from the plateau (r44@128,128 + blend 64) and every structure pad.
+const LAKES: [(i32, i32, i32); 2] = [(44, 196, 20), (204, 36, 16)];
+/// River centreline z for a given x (south meander, z ~216..232).
+fn river_centre_z(x: i32) -> i32 {
+    224 + (8.0 * (x as f32 * 0.02).sin()).round() as i32
+}
+/// Smoothly depress `h` toward the lake/river bed near water features.
+/// Only ever lowers; structure pads/plateau are outside feature reach.
+fn carve_water(x: i32, z: i32, mut h: i32) -> i32 {
+    let depress = |h: i32, d: f32, inner: f32, outer: f32| -> i32 {
+        if d >= outer {
+            return h;
+        }
+        let t = if d <= inner {
+            1.0
+        } else {
+            let u = (outer - d) / (outer - inner);
+            u * u * (3.0 - 2.0 * u)
+        };
+        h.min(h + ((WATER_BED_Y - h) as f32 * t).round() as i32)
+    };
+    for &(cx, cz, r) in &LAKES {
+        let d = ((x - cx) as f32).hypot((z - cz) as f32);
+        h = depress(h, d, r as f32 - 6.0, r as f32 + 6.0);
+    }
+    // River stretches avoid the house-3 pad (88,192) and house-2 pad
+    // (188,176) blend rings; z ~216+ stays south of both. Ends fade out
+    // over 8 voxels so columns never cliff at the segment boundary.
+    for &(x0, x1) in &[(8, 64), (168, 248)] {
+        if (x0..x1).contains(&x) {
+            let d = (z - river_centre_z(x)).abs() as f32;
+            let fade_u = ((x - x0).min(x1 - 1 - x) as f32 / 8.0).clamp(0.0, 1.0);
+            let fade = fade_u * fade_u * (3.0 - 2.0 * fade_u);
+            let carved = depress(h, d, 4.0, 10.0);
+            h = h.min(h + ((carved - h) as f32 * fade).round() as i32);
+        }
+    }
+    h
+}
+
 struct FlattenZone {
     cx: i32,
     cz: i32,
@@ -234,7 +305,29 @@ pub fn surface_y(seed: u64, voxel_x: i32, voxel_z: i32) -> i32 {
             h = zone.y + ((h - zone.y) as f32 * s).round() as i32;
         }
     }
-    h.clamp(2, MAP_HEIGHT - 3)
+    carve_water(voxel_x, voxel_z, h).clamp(2, MAP_HEIGHT - 3)
+}
+
+/// Top-voxel material: sand at/below the shoreline band, snow on high
+/// peaks, hash patches of leaf-green/dirt in grass for ground texture.
+fn terrain_top_palette(seed: u64, x: i32, z: i32, surface: i32) -> u8 {
+    if surface <= WATER_TOP_Y + 1 {
+        return PAL_SAND;
+    }
+    if surface >= 18 {
+        return PAL_SNOW;
+    }
+    // Spawn plateau stays clean, uniform ground.
+    let pdx = x - PLATEAU_CENTER_X;
+    let pdz = z - PLATEAU_CENTER_Z;
+    if pdx * pdx + pdz * pdz < 44 * 44 {
+        return PAL_GROUND;
+    }
+    match hash2(seed, 0x7EA5, x, z) % 11 {
+        0 => PAL_LEAF,
+        5 => PAL_DIRT,
+        _ => PAL_GROUND,
+    }
 }
 
 fn terrain_palette(y: i32, surface: i32) -> u8 {
@@ -548,6 +641,55 @@ fn cell_excluded(cx: i32, cz: i32) -> bool {
     false
 }
 
+/// Small ground-detail voxel (rock / flower / shrub) at `dy` above the
+/// surface, rolled per column. Sparse by design; excluded near the spawn
+/// plateau and structure pads so gameplay areas stay readable. Caller
+/// guarantees dry land (`surface >= WATER_TOP_Y`).
+fn detail_voxel(seed: u64, x: i32, z: i32, dy: i32, surface: i32) -> Option<(u8, bool)> {
+    if dy > 2 || surface <= WATER_TOP_Y + 1 {
+        return None; // beach/shore stays clean sand
+    }
+    let pdx = x - PLATEAU_CENTER_X;
+    let pdz = z - PLATEAU_CENTER_Z;
+    if pdx * pdx + pdz * pdz < 52 * 52 {
+        return None;
+    }
+    for zone in flatten_zones() {
+        let dx = x - zone.cx;
+        let dz = z - zone.cz;
+        let r = zone.blend_radius + 2;
+        if dx * dx + dz * dz < r * r {
+            return None;
+        }
+    }
+    let roll = hash2(seed, 0xDE7A11, x, z) % 1000;
+    if roll < 6 {
+        // Single-voxel rock.
+        if dy == 1 {
+            Some((PAL_STONE, false))
+        } else {
+            None
+        }
+    } else if roll < 14 {
+        // Flower (colour by hash bit).
+        if dy == 1 {
+            let pal = if hash2(seed, 0xF10A, x, z) & 1 == 0 {
+                PAL_FLOWER_RED
+            } else {
+                PAL_FLOWER_YELLOW
+            };
+            Some((pal, false))
+        } else {
+            None
+        }
+    } else if roll < 24 {
+        // Shrub: two stacked leaf voxels.
+        Some((PAL_LEAF, false))
+    } else {
+        None
+    }
+}
+
 /// Cover/tree voxel at column `(x, z)`, `dy` voxels above the terrain
 /// surface. Returns `None` for an empty cell/column. All randomness is
 /// drawn from a cell-seeded stream in a fixed order, independent of which
@@ -565,20 +707,22 @@ fn cover_voxel(seed: u64, x: i32, z: i32, dy: i32) -> Option<(u8, bool)> {
         return None; // ~40% of cells carry something
     }
     let variant = rng.next_below(100) as i32;
-    if variant >= 88 {
-        // Tree: trunk + boxy canopy, offset within the cell.
-        let tx = 2 + rng.next_below(12) as i32;
-        let tz = 2 + rng.next_below(12) as i32;
-        let trunk_h = 10 + rng.next_below(4) as i32;
+    if variant >= 84 {
+        // Tree: taller trunk + layered boxy canopy, offset within the
+        // cell (canopy is clipped at cell borders by the per-cell query,
+        // as before — reads as stylised flat-sided voxel trees).
+        let tx = 3 + rng.next_below(10) as i32;
+        let tz = 3 + rng.next_below(10) as i32;
+        let trunk_h = 14 + rng.next_below(6) as i32;
         if lx == tx && lz == tz && (1..=trunk_h).contains(&dy) {
             return Some((PAL_WOOD, false));
         }
         let layer = dy - trunk_h;
-        if (1..=4).contains(&layer) {
-            let radius = if layer <= 2 { 3 } else { 2 };
+        if (1..=5).contains(&layer) {
+            let radius = [4, 4, 3, 3, 2][(layer - 1) as usize];
             let adx = (lx - tx).abs();
             let adz = (lz - tz).abs();
-            let corner_cut = adx == 3 && adz == 3;
+            let corner_cut = adx == radius && adz == radius;
             if adx <= radius && adz <= radius && !corner_cut {
                 return Some((PAL_LEAF, false));
             }
@@ -651,7 +795,16 @@ pub fn voxel_at(seed: u64, x: i32, y: i32, z: i32) -> (u8, bool) {
     }
     let surface = surface_y(seed, x, z);
     if y <= surface {
+        if y == surface {
+            return (terrain_top_palette(seed, x, z, surface), false);
+        }
         return (terrain_palette(y, surface), false);
+    }
+    // Flooded columns: water fill from the lakebed up to WATER_TOP_Y.
+    // (Solid for collision purposes via palette != 0; wading depth here
+    // is at most ~7 voxels = 1.75 m in carved beds.)
+    if surface < WATER_TOP_Y && y <= WATER_TOP_Y {
+        return (PAL_WATER, false);
     }
     let dy = y - surface;
     if in_boundary_wall(x, z) {
@@ -676,8 +829,13 @@ pub fn voxel_at(seed: u64, x: i32, y: i32, z: i32) -> (u8, bool) {
     if let Some(v) = glass_wall_voxel(x, dy, z) {
         return v;
     }
-    if dy <= 20 {
+    // Cover/detail only on dry land (never sprouting through water).
+    // dy<=26 leaves room for full tree canopies (trunk<=19 + 5 layers).
+    if surface >= WATER_TOP_Y && dy <= 26 {
         if let Some(v) = cover_voxel(seed, x, z, dy) {
+            return v;
+        }
+        if let Some(v) = detail_voxel(seed, x, z, dy, surface) {
             return v;
         }
     }
@@ -909,6 +1067,11 @@ mod tests {
             PAL_BRICK,
             PAL_ROOF,
             PAL_CONCRETE,
+            PAL_SAND,
+            PAL_WATER,
+            PAL_FLOWER_RED,
+            PAL_FLOWER_YELLOW,
+            PAL_SNOW,
         ];
         for (i, &id) in ids.iter().enumerate() {
             assert!(id != 0, "palette id must be non-zero (0 is empty)");
@@ -917,7 +1080,7 @@ mod tests {
         assert_eq!(PALETTE_NAMES[0], "empty");
         assert_eq!(palette_name(PAL_GLASS), "glass");
         assert_eq!(palette_name(200), "unknown");
-        assert_eq!(PALETTE_NAMES.len(), usize::from(PAL_CONCRETE) + 1);
+        assert_eq!(PALETTE_NAMES.len(), usize::from(PAL_SNOW) + 1);
     }
 
     #[test]
@@ -1015,6 +1178,62 @@ mod tests {
         fill_chunk(&mut dirty, 1000, -5, SEED_A);
         fill_chunk(&mut dirty, -1, 0, SEED_A);
         assert_eq!(grid_hash(&dirty), before);
+    }
+
+    #[test]
+    fn lakes_river_water_sand_present() {
+        // Lake centres are carved to the bed and flooded to WATER_TOP_Y.
+        for &(cx, cz, _r) in &LAKES {
+            assert!(
+                surface_y(SEED_A, cx, cz) <= WATER_BED_Y + 1,
+                "lake bed at {cx},{cz}"
+            );
+            assert_eq!(
+                voxel_at(SEED_A, cx, WATER_TOP_Y, cz).0,
+                PAL_WATER,
+                "water fill at lake centre"
+            );
+            assert_eq!(
+                voxel_at(SEED_A, cx, surface_y(SEED_A, cx, cz), cz).0,
+                PAL_SAND,
+                "sandy lakebed"
+            );
+        }
+        // River stretch (x=32) is carved below the water line.
+        assert!(surface_y(SEED_A, 32, river_centre_z(32)) < WATER_TOP_Y);
+        // Whole-map counts: water and sand are substantial, not sprinkles.
+        let grid = generate_test_map(SEED_A);
+        let water = grid.voxels.iter().filter(|&&v| v == PAL_WATER).count();
+        let sand = grid.voxels.iter().filter(|&&v| v == PAL_SAND).count();
+        assert!(water > 5000, "water voxels {water}");
+        assert!(sand > 1000, "sand voxels {sand}");
+        // No water inside the spawn plateau flat zone.
+        assert_eq!(
+            surface_y(SEED_A, PLATEAU_CENTER_X, PLATEAU_CENTER_Z),
+            PLATEAU_Y
+        );
+    }
+
+    #[test]
+    fn trees_and_ground_detail_present() {
+        let grid = generate_test_map(SEED_A);
+        let count = |pal: u8| grid.voxels.iter().filter(|&&v| v == pal).count();
+        // Enlarged tree canopies + shrubs.
+        assert!(count(PAL_LEAF) > 3000, "leaf voxels {}", count(PAL_LEAF));
+        // Rocks reuse stone above ground; flowers are the sparse tell.
+        assert!(
+            count(PAL_FLOWER_RED) > 50,
+            "red flowers {}",
+            count(PAL_FLOWER_RED)
+        );
+        assert!(
+            count(PAL_FLOWER_YELLOW) > 50,
+            "yellow flowers {}",
+            count(PAL_FLOWER_YELLOW)
+        );
+        // Sand/water ids got palette names.
+        assert_eq!(palette_name(PAL_WATER), "water");
+        assert_eq!(palette_name(PAL_SAND), "sand");
     }
 
     #[test]

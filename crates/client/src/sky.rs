@@ -241,6 +241,23 @@ fn spawn_sky_when_fog_ready(
         NoFrustumCulling,
         Name::new("SkyDome"),
     ));
+    // Voxel clouds alongside the dome (one merged mesh, render-only).
+    let cloud_material = materials.add(StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        fog_enabled: false,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(build_cloud_mesh())),
+        MeshMaterial3d(cloud_material),
+        Transform::from_translation(Vec3::new(centre.x, 2.0, centre.z)),
+        NotShadowCaster,
+        NotShadowReceiver,
+        NoFrustumCulling,
+        CloudLayer,
+        Name::new("VoxelClouds"),
+    ));
     *spawned = true;
     info!(
         "sky dome spawned: radius={:.0}m horizon=fog({:.2},{:.2},{:.2} lin) sun_dir=({:.2},{:.2},{:.2})",
@@ -248,8 +265,146 @@ fn spawn_sky_when_fog_ready(
     );
 }
 
+/// Marker for the drifting cloud layer mesh.
+#[derive(Component)]
+pub struct CloudLayer;
+
+/// Deterministic tiny PRNG for cloud placement (fixed seed: same sky
+/// every launch, zero asset/crate cost).
+struct Lcg(u64);
+impl Lcg {
+    fn next_f32(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 40) as f32) / (1u64 << 24) as f32
+    }
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+fn push_box(
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+    centre: Vec3,
+    half: Vec3,
+    top: [f32; 4],
+    side: [f32; 4],
+    bottom: [f32; 4],
+) {
+    // 6 faces, outward normals/winding.
+    let faces: [(Vec3, [f32; 4]); 6] = [
+        (Vec3::Y, top),
+        (Vec3::NEG_Y, bottom),
+        (Vec3::X, side),
+        (Vec3::NEG_X, side),
+        (Vec3::Z, side),
+        (Vec3::NEG_Z, side),
+    ];
+    for (n, col) in faces {
+        let base = positions.len() as u32;
+        let axis = if n.x.abs() > 0.5 {
+            0
+        } else if n.y.abs() > 0.5 {
+            1
+        } else {
+            2
+        };
+        let (u, v) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
+        };
+        let sign = n[axis];
+        let mut corner = |su: f32, sv: f32| {
+            let mut p = centre;
+            p[axis] += sign * half[axis];
+            p[u] += su * half[u];
+            p[v] += sv * half[v];
+            positions.push(p.to_array());
+            normals.push(n.to_array());
+            colors.push(col);
+        };
+        corner(-1.0, -1.0);
+        corner(1.0, -1.0);
+        corner(1.0, 1.0);
+        corner(-1.0, 1.0);
+        if sign > 0.0 {
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        } else {
+            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+    }
+}
+
+/// Merged voxel-cloud mesh: ~14 deterministic flat-bottomed box clusters
+/// at 28-38 m, one draw call, unlit vertex colours (bright tops, shaded
+/// bottoms). Render-only: no collision, never shadow-cast/received.
+pub fn build_cloud_mesh() -> Mesh {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut colors = Vec::new();
+    let mut indices = Vec::new();
+    let top = [1.12, 1.12, 1.15, 1.0];
+    let side = [0.94, 0.96, 1.0, 1.0];
+    let bottom = [0.70, 0.74, 0.82, 1.0];
+    let mut rng = Lcg(0xC10D5);
+    for _ in 0..14 {
+        let cx = rng.range(-130.0, 130.0);
+        let cz = rng.range(-90.0, 90.0);
+        let cy = rng.range(28.0, 36.0);
+        let boxes = 3 + (rng.next_f32() * 4.0) as i32;
+        for _ in 0..boxes {
+            let centre = Vec3::new(
+                cx + rng.range(-7.0, 7.0),
+                cy + rng.range(-0.6, 0.6),
+                cz + rng.range(-2.5, 2.5),
+            );
+            let half = Vec3::new(
+                rng.range(3.0, 9.0),
+                rng.range(0.6, 1.0),
+                rng.range(1.5, 3.5),
+            );
+            push_box(
+                &mut positions,
+                &mut normals,
+                &mut colors,
+                &mut indices,
+                centre,
+                half,
+                top,
+                side,
+                bottom,
+            );
+        }
+    }
+    Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+    .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+    .with_inserted_indices(Indices::U32(indices))
+}
+
+/// Slow eastward drift with wrap over a 320 m span around the arena
+/// centre; the wrap pop happens ~150 m away inside linear fog.
+fn drift_clouds(time: Res<Time>, mut clouds: Query<&mut Transform, With<CloudLayer>>) {
+    let centre_x = crate::render::ARENA_CENTER.x;
+    let offset = (time.elapsed_secs() * 0.4) % 320.0 - 160.0;
+    for mut t in &mut clouds {
+        t.translation.x = centre_x + offset;
+    }
+}
+
 pub fn install(app: &mut App) {
     app.add_systems(Update, spawn_sky_when_fog_ready);
+    app.add_systems(Update, drift_clouds);
 }
 
 #[cfg(test)]
@@ -340,6 +495,30 @@ mod tests {
         for v in c {
             assert!(v.iter().all(|x| x.is_finite() && *x >= 0.0));
             assert_eq!(v[3], 1.0);
+        }
+    }
+
+    #[test]
+    fn cloud_mesh_is_deterministic_boxes_in_height_band() {
+        let m1 = build_cloud_mesh();
+        let m2 = build_cloud_mesh();
+        let pos = m1.attribute(Mesh::ATTRIBUTE_POSITION).unwrap();
+        let idx = m1.indices().unwrap();
+        let bevy::mesh::VertexAttributeValues::Float32x3(p) = pos else {
+            panic!("unexpected attribute format");
+        };
+        assert!(!p.is_empty() && idx.len() % 6 == 0);
+        assert_eq!(
+            p.len(),
+            m2.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().len()
+        );
+        for v in p {
+            assert!(
+                (26.0..=38.0).contains(&v[1]),
+                "cloud vertex y {} outside band",
+                v[1]
+            );
+            assert!(v.iter().all(|c| c.is_finite()));
         }
     }
 

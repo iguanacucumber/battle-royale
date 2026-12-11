@@ -505,6 +505,11 @@ pub fn remap_mapgen_palette(id: u8) -> u8 {
         crate::mapgen::PAL_BRICK => 11,
         crate::mapgen::PAL_ROOF => 12,
         crate::mapgen::PAL_CONCRETE => 14,
+        crate::mapgen::PAL_SAND => 6,
+        crate::mapgen::PAL_WATER => 28, // render "blue", retuned as water
+        crate::mapgen::PAL_FLOWER_RED => 23,
+        crate::mapgen::PAL_FLOWER_YELLOW => 25,
+        crate::mapgen::PAL_SNOW => 20,
         _ => 3,
     }
 }
@@ -572,6 +577,11 @@ mod tests {
         assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_BRICK), 11);
         assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_ROOF), 12);
         assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_CONCRETE), 14);
+        assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_SAND), 6);
+        assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_WATER), 28);
+        assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_FLOWER_RED), 23);
+        assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_FLOWER_YELLOW), 25);
+        assert_eq!(remap_mapgen_palette(crate::mapgen::PAL_SNOW), 20);
         assert_eq!(remap_mapgen_palette(200), 3); // unknown -> stone
     }
 
@@ -585,10 +595,8 @@ mod tests {
         // Centre of the spawn plateau: surface voxel is GROUND -> id 1.
         let c = IVec3::new(128, crate::mapgen::PLATEAU_Y, 128);
         assert_eq!(g.get(c), 1);
-        // No mapgen-namespace glass id (7) survives the remap anywhere in
-        // the first chunk column scan sample: every voxel id is a known
-        // gameplay id (0..=19 here).
-        assert!(g.voxels.iter().all(|&v| v <= 19));
+        // Every voxel id is a known gameplay id (<= 28 after remap).
+        assert!(g.voxels.iter().all(|&v| v <= 28));
     }
 
     #[test]
