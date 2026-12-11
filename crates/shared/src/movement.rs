@@ -3422,6 +3422,37 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_preserves_velocity_away_from_wall() {
+        // Complement of the into-wall zeroing pin: moving away
+        // from the centroid side, depenetration leaves vel.x
+        // untouched (only ground-stop friction decays it this tick).
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(40, 4, 36), IVec3::new(43, 11, 43), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(9.8, 1.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(-2.0, 0.0, 0.0);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        let want_vx = -2.0 * (-10.0 * dt).exp();
+        assert!(
+            (out.vel.x - want_vx).abs() < 1e-4,
+            "vel.x {} want {want_vx}",
+            out.vel.x
+        );
+        assert!(
+            (out.pos.x - (9.6 + want_vx * dt)).abs() < 1e-4,
+            "pos.x {} want {}",
+            out.pos.x,
+            9.6 + want_vx * dt
+        );
+        assert_eq!(out.vel.y, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grapple_attach_pull_and_release_cancel() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
