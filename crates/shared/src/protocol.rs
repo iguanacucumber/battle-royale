@@ -513,6 +513,14 @@ mod tests {
         assert_eq!(quantize_cm(-0.004), 0);
         assert_eq!(quantize_cm(-0.006), -1);
         assert!((dequantize_cm(quantize_cm(-45.678)) + 45.68).abs() < 1e-4);
+        // Absurd/non-finite magnitudes saturate (Rust float->int
+        // casts): huge -> i32 bounds, NaN -> 0.
+        assert_eq!(quantize_cm(1e30), i32::MAX);
+        assert_eq!(quantize_cm(-1e30), i32::MIN);
+        assert_eq!(quantize_cm(f32::INFINITY), i32::MAX);
+        assert_eq!(quantize_cm(f32::NEG_INFINITY), i32::MIN);
+        assert_eq!(quantize_cm(f32::NAN), 0);
+        assert!((dequantize_cm(i32::MAX) - 21474836.48).abs() < 2.0);
     }
 
     #[test]
@@ -538,6 +546,11 @@ mod tests {
         assert!((dequantize_yaw(quantize_yaw(PI)) - PI).abs() < 1e-4);
         assert!((dequantize_yaw(49152) - 1.5 * PI).abs() < 1e-5);
         assert!(dequantize_yaw(u16::MAX) < TAU);
+        // Non-finite yaw collapses to 0 (fract of NaN/inf is NaN,
+        // which casts to 0).
+        assert_eq!(quantize_yaw(f32::NAN), 0);
+        assert_eq!(quantize_yaw(f32::INFINITY), 0);
+        assert_eq!(quantize_yaw(f32::NEG_INFINITY), 0);
     }
 
     #[test]
