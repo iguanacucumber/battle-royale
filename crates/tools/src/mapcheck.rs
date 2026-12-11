@@ -29,8 +29,8 @@
 //! (with a warning) above [`MAX_REACHABILITY_VOXELS`] cells.
 
 use glam::{IVec3, Vec3};
-use shared::WorldQuery as _;
 use shared::VoxelGrid;
+use shared::WorldQuery as _;
 use shared::map_format::{MAP_MAGIC, MapData, MapFormatError};
 
 /// Solid ground is only accepted within this many voxels below the feet cell
@@ -899,8 +899,14 @@ pub fn issues_to_json(
     spawn_count: usize,
     structure_only: bool,
 ) -> String {
-    let errors = issues.iter().filter(|i| i.severity == Severity::Error).count();
-    let warnings = issues.iter().filter(|i| i.severity == Severity::Warning).count();
+    let errors = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .count();
+    let warnings = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Warning)
+        .count();
     let mut out = String::new();
     out.push_str("{\n");
     out.push_str(&format!("  \"source\": \"{}\",\n", json_escape(source)));
@@ -1012,10 +1018,7 @@ pub fn active_spawns_for(
 
 /// JSON `source` label for `--active` runs: `active:brmp:<path>` when
 /// the Active kind resolved through `BR_MAP_FILE`, else `active:<kind>`.
-pub fn active_json_source(
-    kind: crate::mapbench::MapKind,
-    brmp_path: Option<&str>,
-) -> String {
+pub fn active_json_source(kind: crate::mapbench::MapKind, brmp_path: Option<&str>) -> String {
     match (kind, brmp_path) {
         (crate::mapbench::MapKind::Active, Some(p)) => format!("active:brmp:{p}"),
         _ => format!("active:{}", kind.label()),
@@ -1042,8 +1045,7 @@ pub fn active_json_source(
 pub fn active_map_and_spawns(
     kind: crate::mapbench::MapKind,
 ) -> (VoxelGrid, Vec<Vec3>, bool, String) {
-    let (grid, spawns, _loot, structure_only, source) =
-        active_map_and_spawns_and_loot(kind);
+    let (grid, spawns, _loot, structure_only, source) = active_map_and_spawns_and_loot(kind);
     (grid, spawns, structure_only, source)
 }
 
@@ -1062,8 +1064,7 @@ pub fn active_map_and_spawns_and_loot(
 ) -> (VoxelGrid, Vec<Vec3>, Vec<Vec3>, bool, String) {
     match kind {
         crate::mapbench::MapKind::Active => {
-            let (grid, embedded, loot) =
-                shared::voxel::build_active_map_with_spawns_and_loot();
+            let (grid, embedded, loot) = shared::voxel::build_active_map_with_spawns_and_loot();
             let source = crate::mapbench::active_source_label(
                 shared::brmp_map_path().as_deref(),
                 shared::large_map_enabled(),
@@ -1164,14 +1165,8 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        let (grid, spawns, loot, structure_only, source) =
-            active_map_and_spawns_and_loot(kind);
-        let issues = validate_map_with_loot(
-            &grid,
-            &spawns,
-            &loot,
-            &MapValidationConfig::default(),
-        );
+        let (grid, spawns, loot, structure_only, source) = active_map_and_spawns_and_loot(kind);
+        let issues = validate_map_with_loot(&grid, &spawns, &loot, &MapValidationConfig::default());
         let errors: Vec<&MapIssue> = issues
             .iter()
             .filter(|i| i.severity == Severity::Error)
@@ -1662,7 +1657,11 @@ mod tests {
                 !kinds(&issues).contains(&MapIssueKind::BorderOpen),
                 "border_wall_voxels={height}: {issues:?}"
             );
-            assert_eq!(issues, Vec::new(), "border_wall_voxels={height}: {issues:?}");
+            assert_eq!(
+                issues,
+                Vec::new(),
+                "border_wall_voxels={height}: {issues:?}"
+            );
         }
     }
 
@@ -1692,10 +1691,18 @@ mod tests {
     fn loot_inside_solid_is_error() {
         let g = arena();
         let issues = validate_loot_points(&g, &[spawn_at(IVec3::new(0, 1, 8))]);
-        assert_eq!(kinds(&issues), vec![MapIssueKind::LootInsideSolid], "{issues:?}");
+        assert_eq!(
+            kinds(&issues),
+            vec![MapIssueKind::LootInsideSolid],
+            "{issues:?}"
+        );
         assert_eq!(issues[0].severity, Severity::Error);
         assert_eq!(issues[0].voxel, Some(IVec3::new(0, 1, 8)));
-        assert!(issues[0].message.contains("loot 0"), "{}", issues[0].message);
+        assert!(
+            issues[0].message.contains("loot 0"),
+            "{}",
+            issues[0].message
+        );
     }
 
     #[test]
@@ -1704,10 +1711,18 @@ mod tests {
         // Loot cell y=12: nearest solid below (floor y=0) is 12 voxels
         // down, beyond SPAWN_GROUND_SEARCH_VOXELS=4.
         let issues = validate_loot_points(&g, &[spawn_at(IVec3::new(8, 12, 8))]);
-        assert_eq!(kinds(&issues), vec![MapIssueKind::LootNoGround], "{issues:?}");
+        assert_eq!(
+            kinds(&issues),
+            vec![MapIssueKind::LootNoGround],
+            "{issues:?}"
+        );
         assert_eq!(issues[0].severity, Severity::Error);
         assert_eq!(issues[0].voxel, Some(IVec3::new(8, 12, 8)));
-        assert!(issues[0].message.contains("loot 0"), "{}", issues[0].message);
+        assert!(
+            issues[0].message.contains("loot 0"),
+            "{}",
+            issues[0].message
+        );
     }
 
     #[test]
@@ -1817,7 +1832,10 @@ mod tests {
         assert!(json.contains("\"warnings\": 1"), "{json}");
         assert!(json.contains("\"kind\": \"BorderOpen\""), "{json}");
         assert!(json.contains("\"voxel\": [1, 2, 3]"), "{json}");
-        assert!(json.contains("wall \\\"gap\\\" here\\nsecond line"), "{json}");
+        assert!(
+            json.contains("wall \\\"gap\\\" here\\nsecond line"),
+            "{json}"
+        );
         assert!(json.contains("\"voxel\": null"), "{json}");
         let empty = issues_to_json(&[], "x.dump", Some("arena"), IVec3::new(1, 1, 1), 0, true);
         assert!(empty.contains("\"pass\": true"), "{empty}");
@@ -1968,18 +1986,13 @@ mod tests {
         let embedded = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)];
         // Active + BRMP embedded set: embedded spawns win over env
         // selection, returned as authored (unsnapped, full set).
-        let spawns = active_spawns_for(
-            crate::mapbench::MapKind::Active,
-            &grid,
-            Some(&embedded),
+        let spawns = active_spawns_for(crate::mapbench::MapKind::Active, &grid, Some(&embedded));
+        assert_eq!(
+            spawns,
+            vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)]
         );
-        assert_eq!(spawns, vec![Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 5.0, 6.0)]);
         // Fixed ignores the embedded set (spiral spawns, 20 of them).
-        let fixed = active_spawns_for(
-            crate::mapbench::MapKind::Fixed,
-            &grid,
-            Some(&embedded),
-        );
+        let fixed = active_spawns_for(crate::mapbench::MapKind::Fixed, &grid, Some(&embedded));
         assert_eq!(fixed.len(), 20);
         assert_eq!(fixed[0], Vec3::new(32.0, 1.0, 32.0));
     }
@@ -2011,9 +2024,7 @@ mod tests {
         assert_eq!(spawns, shared_embedded);
         assert_eq!(spawns, map_data_spawns(&md));
         // Empty embedded set stays empty (structure-only), as before.
-        assert!(
-            active_spawns_for(crate::mapbench::MapKind::Active, &grid, Some(&[])).is_empty()
-        );
+        assert!(active_spawns_for(crate::mapbench::MapKind::Active, &grid, Some(&[])).is_empty());
     }
 
     #[test]
@@ -2262,14 +2273,12 @@ mod tests {
             "loot issues must follow spawn/structure issues: {direct:?}"
         );
         assert!(
-            direct[loot_pos..]
-                .iter()
-                .all(|i| matches!(
-                    i.kind,
-                    MapIssueKind::LootOutOfBounds
-                        | MapIssueKind::LootInsideSolid
-                        | MapIssueKind::LootNoGround
-                )),
+            direct[loot_pos..].iter().all(|i| matches!(
+                i.kind,
+                MapIssueKind::LootOutOfBounds
+                    | MapIssueKind::LootInsideSolid
+                    | MapIssueKind::LootNoGround
+            )),
             "loot issues must be a suffix: {direct:?}"
         );
         assert_eq!(direct[loot_pos].severity, Severity::Error);
@@ -2282,8 +2291,7 @@ mod tests {
         let bytes = shared::map_format::encode_map(&data);
         let decoded = shared::map_format::decode_map(&bytes).unwrap();
         assert_eq!(decoded.loot_points.len(), 1);
-        let round_tripped =
-            validate_map_data(&decoded, &MapValidationConfig::default()).unwrap();
+        let round_tripped = validate_map_data(&decoded, &MapValidationConfig::default()).unwrap();
         assert_eq!(kinds(&round_tripped), kinds(&direct), "{round_tripped:?}");
 
         // Empty embedded loot (from_grid default) changes nothing: the
@@ -2314,12 +2322,7 @@ mod tests {
         assert!(!structure_only);
         assert_eq!(spawns.len(), 20);
         assert_eq!(loot, Vec::new(), "generated modes embed no loot");
-        let issues = validate_map_with_loot(
-            &grid,
-            &spawns,
-            &loot,
-            &MapValidationConfig::default(),
-        );
+        let issues = validate_map_with_loot(&grid, &spawns, &loot, &MapValidationConfig::default());
         assert_eq!(issues, Vec::new(), "{issues:?}");
     }
 
