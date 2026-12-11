@@ -2128,6 +2128,49 @@ mod tests {
     }
 
     #[test]
+    fn mantle_expiry_above_ledge_snaps_down_within_tenth() {
+        // Above-top mirror of mantle_expiry_snaps_only_within_tenth_of_ledge:
+        // expiry uses (pos.y - top).abs() <= 0.1, so 0.05 m ABOVE the ledge
+        // top snaps DOWN to the top while 0.15 m above does not snap; timers
+        // clear either way and one gravity tick integrates from the
+        // (possibly snapped) height, leaving the body Airborne over the
+        // flat floor (top 1.0 m).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let run = |y: f32| {
+            let mut s = PlayerState::spawn(Vec3::new(10.0, y, 10.0), 0.0, &cfg);
+            s.move_state = MoveState::Mantling;
+            s.slide_timer = dt;
+            s.slide_boost_speed = 2.0;
+            step(&s, &PlayerInput::neutral(1), dt, &w, &cfg)
+        };
+        let snapped = run(2.05);
+        assert_eq!(snapped.slide_timer, 0.0);
+        assert_eq!(snapped.slide_boost_speed, 0.0);
+        assert!(
+            (snapped.pos.y - (2.0 - cfg.gravity * dt * dt)).abs() < 1e-4,
+            "pos.y {} want {}",
+            snapped.pos.y,
+            2.0 - cfg.gravity * dt * dt
+        );
+        assert!(!snapped.grounded);
+        assert_eq!(snapped.move_state, MoveState::Airborne);
+
+        let unsnapped = run(2.15);
+        assert_eq!(unsnapped.slide_timer, 0.0);
+        assert_eq!(unsnapped.slide_boost_speed, 0.0);
+        assert!(
+            (unsnapped.pos.y - (2.15 - cfg.gravity * dt * dt)).abs() < 1e-4,
+            "pos.y {} want {}",
+            unsnapped.pos.y,
+            2.15 - cfg.gravity * dt * dt
+        );
+        assert!(!unsnapped.grounded);
+        assert_eq!(unsnapped.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn slide_steering_blends_direction_toward_wish_one_tick() {
         // While sliding, wish input steers velocity direction by
         // blend = 1 - exp(-1.5*dt) toward wish_dir (renormalized),
