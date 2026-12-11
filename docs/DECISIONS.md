@@ -107,9 +107,10 @@
   `VisibilityRange`.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (one mesh per spawned chunk).
-  large400 spawns 2,759 chunks — over the <1500 budget — so chunk
-  streaming/LOD/culling is required; per-frame counts remain
-  UNKNOWN until measured on target hardware (see `docs/PERF.md`).
+  large400 spawns 2,759 chunks — over the <1500 budget without
+  streaming, which has since landed (PR #76/#95/#108); per-frame
+  counts with streaming remain UNKNOWN until measured on target
+  hardware (see `docs/PERF.md`).
 
 ## Milestones
 Built in parallel branches/PRs per user instruction (overrides plan's
