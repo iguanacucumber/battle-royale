@@ -350,6 +350,10 @@ mod tests {
         // Zero-length segment inside the solid is trivially clear
         // (early return before any raycast).
         assert!(inside.has_line_of_sight(origin, origin));
+        // Non-finite origins read blocked (segment length is NaN/inf,
+        // failing the finiteness guard before any raycast).
+        assert!(!inside.has_line_of_sight(Vec3::NAN, origin));
+        assert!(!inside.has_line_of_sight(Vec3::new(f32::INFINITY, 0.0, 0.0), origin));
     }
 
     #[test]
