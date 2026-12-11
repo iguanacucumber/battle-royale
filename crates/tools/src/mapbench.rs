@@ -605,6 +605,9 @@ pub fn run_cli(args: &[String]) -> i32 {
             if !lines.is_empty() {
                 println!("{lines}");
             }
+            let dims = VoxelGrid::chunks_for_dims(built.grid.dims);
+            let total = (dims.x.max(0) as u64) * (dims.y.max(0) as u64) * (dims.z.max(0) as u64);
+            println!("chunks listed: {} nonempty of {} total", chunks.len(), total);
         }
         return 0;
     }
