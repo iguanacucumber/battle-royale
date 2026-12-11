@@ -1223,6 +1223,21 @@ mod tests {
     }
 
     #[test]
+    fn no_grapple_oob_access_is_noop() {
+        // Out-of-dims coords (positive overflow side and negative):
+        // writes dropped, reads empty/false, no panic.
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        for c in [IVec3::new(999, 0, 0), IVec3::new(-1, 0, 0), IVec3::new(0, 0, 999)] {
+            g.set_no_grapple(c, true);
+            assert!(!g.is_no_grapple(c));
+            assert_eq!(g.palette_at(c), 0);
+        }
+        // In-range still works.
+        g.set_no_grapple(IVec3::new(1, 1, 1), true);
+        assert!(g.is_no_grapple(IVec3::new(1, 1, 1)));
+    }
+
+    #[test]
     fn root_reexports_resolve() {
         // The spawn-seam builder/kind are re-exported at the crate root
         // like the other voxel builders (callers use shared::ActiveMapKind).
