@@ -23,6 +23,9 @@ bevy_render.workspace = true
 # Nov 2026 release). bevy's own `audio` feature stays OFF (see features above).
 bevy_seedling = { version = "0.9.0", features = ["hrtf", "effects"] }
 shared.workspace = true
+# Warn-only startup map validation (tools::mapcheck): tools depends only
+# on shared/glam/serde, so this creates no dependency cycle.
+tools = { path = "../tools" }
 glam.workspace = true
 # Settings persistence (menu.rs): workspace-pinned, no new crates.
 serde.workspace = true

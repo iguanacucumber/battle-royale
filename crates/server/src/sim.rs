@@ -245,19 +245,11 @@ pub fn log_startup_map_validation(
     spawns: &[Vec3],
 ) -> Vec<tools::mapcheck::MapIssue> {
     let issues = validate_startup_map(grid, spawns);
-    let errors = issues
-        .iter()
-        .filter(|i| i.severity == tools::mapcheck::Severity::Error)
-        .count();
+    let summary = tools::mapcheck::summarize_map_issues(&issues);
     if issues.is_empty() {
-        eprintln!("[server] map validation: PASS (0 issues)");
+        eprintln!("[server] map validation: {summary}");
     } else {
-        eprintln!(
-            "[server] map validation: {} error(s), {} warning(s) \
-             (continuing; see docs/MAP.md)",
-            errors,
-            issues.len() - errors
-        );
+        eprintln!("[server] map validation: {summary} (continuing; see docs/MAP.md)");
         for issue in &issues {
             eprintln!(
                 "[server] mapcheck {:?} voxel {:?}: {}",

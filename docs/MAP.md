@@ -174,7 +174,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    server joins cycle through them (`index % len`, yaw facing the
    map centre, Y snapped at join/reset as before) and the warn-only
    startup validation checks that same embedded set; the client's
-   local spawn is embedded #0 snapped onto its grid. Generated
+   local spawn is embedded #0 snapped onto its grid, and the client
+   also runs its warn-only startup validation over just that local
+   spawn (integrator checklist item 1). Generated
    modes are unchanged. A BRMP file embedding no spawns keeps the
    pre-existing fallbacks (client/shared core: snapped grid-centre
    spiral; server: historic fixed-centre spiral; tools `--active`:
@@ -193,12 +195,19 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 
 ## Integrator checklist
 
-1. Wire `validate_map` into map loading: server startup now logs
+1. Wire `validate_map` into map loading: server startup logs
    warn-only validation over the active map + snapped spawns (the
-   BRMP embedded set in `BR_MAP_FILE` mode, else 20 derived spawns),
-   and `mapcheck --active` covers the same check from tools. Still open:
-   gating meshing/client loading on errors for shipped maps (dev maps
-   intentionally fail `BorderOpen`, hence warn-only today).
+   BRMP embedded set in `BR_MAP_FILE` mode, else 20 derived spawns);
+   client startup now does the same warn-only check at install
+   (`crates/client/src/game.rs`: active grid + just the client's own
+   snapped local spawn, default config), logging the shared
+   `tools::mapcheck::summarize_map_issues` one-liner plus per-issue
+   lines mirroring the server format, and `mapcheck --active` covers
+   the same check from tools. Both sides continue regardless — never
+   abort: dev maps intentionally fail `BorderOpen`, so that error on
+   the default map is expected noise in the log. Still open: gating
+   meshing/client loading on errors for shipped maps (hence warn-only
+   today).
 2. Decide the spawnfile format (or drop the CLI argument and require
    in-process spawns). Shared spawn unification landed in PR #66 and
    tools `--active` delegates to it (PR #69); the text spawnfile format
