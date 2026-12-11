@@ -1527,6 +1527,18 @@ mod tests {
     }
 
     #[test]
+    fn death_one_char_cause_exact_bytes() {
+        // Reliable(Death) with cause "x": tags + Death variant (2) +
+        // string len 1 + 'x' (120) = [2, 4, 2, 1, 120].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::Death {
+            cause: "x".to_string(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 2, 1, 120]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
