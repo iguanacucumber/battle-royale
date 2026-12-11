@@ -2439,6 +2439,42 @@ mod tests {
     }
 
     #[test]
+    fn mantle_trigger_wish_threshold_boundary() {
+        // Trigger gate is wish_now_len > 0.1: weak wish 0.09
+        // climbing the same ledge via step-assist never mantles,
+        // while 0.11 mantles on wall contact like the full-wish case.
+        let cfg = Config::default();
+        let run = |wish_y: f32| {
+            let mut w = VoxelGrid::empty(IVec3::new(80, 20, 80));
+            w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+            w.fill_box(IVec3::new(36, 4, 24), IVec3::new(43, 9, 31), 5);
+            let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 8.6), 0.0, &cfg);
+            s.vel = Vec3::new(0.0, 0.0, -5.0);
+            let mut saw_mantling = false;
+            for i in 0..60u32 {
+                let mut inp = PlayerInput::neutral(i);
+                inp.move_vec = Vec2::new(0.0, wish_y);
+                s = step(&s, &inp, cfg.tick_dt(), &w, &cfg);
+                if s.move_state == MoveState::Mantling {
+                    saw_mantling = true;
+                }
+            }
+            (s, saw_mantling)
+        };
+        let (low, low_mantled) = run(0.09);
+        assert!(!low_mantled, "wish 0.09 must not trigger a mantle");
+        assert!(low.grounded);
+        assert!(
+            (low.pos.y - 2.5).abs() < 0.01,
+            "step-assist top y={}",
+            low.pos.y
+        );
+
+        let (_high, high_mantled) = run(0.11);
+        assert!(high_mantled, "wish 0.11 must trigger a mantle on contact");
+    }
+
+    #[test]
     fn step_attach_sets_exact_anchor_and_pulls_same_tick() {
         // step() attach path (Ready + held + validate Ok): anchor is
         // the exact wall-face point at eye height, and the pull
