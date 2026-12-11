@@ -87,7 +87,8 @@ fn cmd_vox(args: &[String]) -> ExitCode {
                     .palette_counts
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, &c)| (c > 0).then(|| format!("{i}:{c}")))
+                    .filter(|(_, c)| **c > 0)
+                    .map(|(i, c)| format!("{i}:{c}"))
                     .collect();
                 if !used.is_empty() {
                     println!("palette counts (index:count): {}", used.join(" "));

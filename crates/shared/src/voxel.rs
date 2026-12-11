@@ -100,10 +100,10 @@ impl VoxelGrid {
             .unwrap_or(0)
     }
     pub fn set(&mut self, v: IVec3, palette: u8) {
-        if let Some(i) = self.idx(v) {
-            if let Some(slot) = self.voxels.get_mut(i) {
-                *slot = palette;
-            }
+        if let Some(i) = self.idx(v)
+            && let Some(slot) = self.voxels.get_mut(i)
+        {
+            *slot = palette;
         }
     }
     /// True when `v` is solid and at least one face neighbour is empty
@@ -277,10 +277,10 @@ impl VoxelGrid {
     }
 
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
-        if let Some(i) = self.idx(v) {
-            if let Some(slot) = self.no_grapple.get_mut(i) {
-                *slot = val;
-            }
+        if let Some(i) = self.idx(v)
+            && let Some(slot) = self.no_grapple.get_mut(i)
+        {
+            *slot = val;
         }
     }
     pub fn world_to_voxel(p: Vec3) -> IVec3 {
