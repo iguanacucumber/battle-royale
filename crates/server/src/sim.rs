@@ -3022,11 +3022,7 @@ mod tests {
         // Pure BRMP-mode helper path (no env mutation): flat floors,
         // authored points on the surface (caller snap is identity).
         let mut grid = VoxelGrid::empty(glam::IVec3::new(256, 40, 256));
-        grid.fill_box(
-            glam::IVec3::new(0, 0, 0),
-            glam::IVec3::new(255, 0, 255),
-            1,
-        );
+        grid.fill_box(glam::IVec3::new(0, 0, 0), glam::IVec3::new(255, 0, 255), 1);
         let embedded = [Vec3::new(8.0, 0.25, 8.0), Vec3::new(40.0, 0.25, 20.0)];
         for index in [0usize, 1, 2, 3, 7] {
             let (pos, yaw) = ServerSim::spawn_pos_yaw_impl(&grid, Some(&embedded), index);
@@ -3045,11 +3041,7 @@ mod tests {
         // Embedded wins over the large-grid spiral too: a >100 m grid
         // would otherwise spiral around its centre (64, 64) here.
         let mut large = VoxelGrid::empty(glam::IVec3::new(512, 8, 512));
-        large.fill_box(
-            glam::IVec3::new(0, 0, 0),
-            glam::IVec3::new(511, 0, 511),
-            1,
-        );
+        large.fill_box(glam::IVec3::new(0, 0, 0), glam::IVec3::new(511, 0, 511), 1);
         assert!(is_large_grid(&large));
         let (pos, _) = ServerSim::spawn_pos_yaw_impl(&large, Some(&embedded), 0);
         assert_eq!(pos, embedded[0]);
