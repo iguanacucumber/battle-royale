@@ -143,7 +143,7 @@ to be measured on target hardware.
 |---|---|---|
 | Frame rate, Low @720p, UHD 620-class | 60 FPS | UNKNOWN — TO MEASURE |
 | Frame time | <16 ms, no spikes >33 ms in play | UNKNOWN — TO MEASURE |
-| Draw calls (Low) | <1500/frame | UNKNOWN — TO MEASURE |
+| Draw calls (Low) | <1500/frame | Spawn-everything estimate on large400 is 2,759 (`mapbench`, PR #33) — over budget without streaming/LOD; per-frame count with streaming UNKNOWN — TO MEASURE |
 | 400×400 m map on Low | 60 FPS, no LOD cracks/light leaks | UNKNOWN — needs real target HW |
 | Bandwidth/player | <15 KB/s down, <3 KB/s up avg | UNKNOWN — TO MEASURE |
 | Audio RAM (Low) | <100 MB | UNKNOWN — TO MEASURE |
