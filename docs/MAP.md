@@ -108,6 +108,11 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   bytes, exact length enforced. The palette is **not** stored (grid ids
   only; keep `VoxImport::palette_rgba` alongside), and `.vox` imports
   start all-grappleable because `.vox` has no no-grapple tags.
+- `--json` (anywhere in the args) replaces the grouped text report with
+  one JSON object (`source`, `brmp_name`, `dims`, `spawns`,
+  `structure_only`, `pass`, `errors`, `warnings`, `issues[]` with
+  severity/kind/voxel/message). Exit codes are unchanged; usage/IO/format
+  errors still go to stderr as text.
 - Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
   non-`#` line. In-process callers should prefer passing the server's
