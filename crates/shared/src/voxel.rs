@@ -574,8 +574,14 @@ impl SimpleRng {
 /// the identical grid or reconciliation fights the server).
 pub const TEST_MAP_SEED: u32 = 1337;
 
+/// Grid dimensions of the fixed test map built by [`build_test_map`]
+/// (256x40x256 voxels = 64 m x 10 m x 64 m). Lets dims-only consumers
+/// (e.g. tools `mapbench --stream-sim fixed`) size chunk grids without
+/// building the map.
+pub const TEST_MAP_DIMS: IVec3 = IVec3::new(256, 40, 256);
+
 pub fn build_test_map(seed: u32) -> VoxelGrid {
-    let dims = IVec3::new(256, 40, 256);
+    let dims = TEST_MAP_DIMS;
     let mut g = VoxelGrid::empty(dims);
     let mut rng = SimpleRng(seed.wrapping_add(0x9E37_79B9).max(1));
 
@@ -1172,6 +1178,16 @@ mod tests {
         let g = crate::build_map_for_kind(crate::ActiveMapKind::Fixed);
         assert_eq!(g.dims, build_test_map(TEST_MAP_SEED).dims);
         assert_eq!(g.voxels, build_test_map(TEST_MAP_SEED).voxels);
+    }
+
+    #[test]
+    fn test_map_dims_const_matches_build_test_map() {
+        // Constant refactor guard: build_test_map must keep producing
+        // exactly these dims (dims-only consumers rely on the const
+        // agreeing with the built grid), re-exported at the crate root.
+        assert_eq!(TEST_MAP_DIMS, IVec3::new(256, 40, 256));
+        assert_eq!(crate::TEST_MAP_DIMS, TEST_MAP_DIMS);
+        assert_eq!(build_test_map(TEST_MAP_SEED).dims, TEST_MAP_DIMS);
     }
 
     #[test]

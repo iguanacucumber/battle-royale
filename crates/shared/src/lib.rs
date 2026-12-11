@@ -27,7 +27,7 @@ pub use protocol::{
     encode_client, encode_server,
 };
 pub use voxel::{
-    ActiveMapKind, CHUNK_SIZE, MAX_GRID_CELLS, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid,
+    ActiveMapKind, CHUNK_SIZE, MAX_GRID_CELLS, TEST_MAP_DIMS, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid,
     WATER_PALETTE_ID, brmp_map_path, build_active_map, build_map_for_kind,
     build_map_from_brmp_bytes, build_test_map, large_map_enabled, procedural_map_enabled,
     remap_mapgen_grid, remap_mapgen_palette,
