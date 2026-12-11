@@ -1921,6 +1921,75 @@ mod tests {
     }
 
     #[test]
+    fn air_control_no_accel_when_projection_equals_sprint_target() {
+        // Airborne no-accel boundary: vel is already exactly sprint
+        // speed toward the wish, so proj = 7.0 and
+        // target_proj = max(sprint_speed * 1, min(hs, cap))
+        //             = max(7.0, min(7.0, 8.75)) = 7.0.
+        // proj < target_proj is false (equal), so the projection
+        // branch adds nothing this tick; only gravity applies and
+        // the hard cap does not rescale (hs 7 < 8.75).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, -7.0);
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
+    fn air_control_no_accel_preserves_overspeed_and_hard_caps_above_cap() {
+        // Overspeed side of the same gate, sprint wish (-Z) throughout:
+        // - vel -8.0: proj = 8.0, target_proj =
+        //   max(7.0, min(8.0, 8.75)) = 8.0, so proj < target_proj is
+        //   false and the below-cap overspeed is preserved exactly
+        //   (no projection accel/decel toward sprint speed).
+        // - vel -10.0: proj = 10.0, target_proj =
+        //   max(7.0, min(10.0, 8.75)) = 8.75, so proj < target_proj is
+        //   false and the projection branch adds nothing; the hard
+        //   cap after gravity then scales hs to exactly 8.75.
+        // Gravity applies undamped in both cases.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let cap = cfg.sprint_speed * cfg.speed_hard_cap_mult;
+
+        let mut preserved = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        preserved.vel = Vec3::new(0.0, 0.0, -8.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&preserved, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, -8.0);
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+
+        let mut above_cap = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        above_cap.vel = Vec3::new(0.0, 0.0, -10.0);
+        let out = step(&above_cap, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - (-cap)).abs() < 1e-4,
+            "vel.z {} want {} (-8.75)",
+            out.vel.z,
+            -cap
+        );
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn ground_stop_friction_one_tick_decays_velocity() {
         // Grounded with no wish input: the stop branch bleeds
         // horizontal velocity by (1 - exp(-GROUND_STOP_RATE*dt)) in
