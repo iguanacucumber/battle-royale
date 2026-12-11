@@ -3477,6 +3477,26 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_corner_overlap_no_candidate_leaves_position() {
+        // Corner overlap (sunk in floor and into wall at once):
+        // every single-axis push still lands in a solid (west
+        // push still in floor, up push still in wall, south push
+        // still in wall), so depenetration leaves the penetrated
+        // position exactly as spawned this tick.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(40, 4, 36), IVec3::new(43, 11, 43), 5);
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(9.8, 0.8, 10.0), 0.0, &cfg);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert_eq!(out.pos, Vec3::new(9.8, 0.8, 10.0));
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grapple_attach_pull_and_release_cancel() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
