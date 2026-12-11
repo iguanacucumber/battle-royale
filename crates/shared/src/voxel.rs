@@ -92,11 +92,18 @@ impl VoxelGrid {
         Some((v.x + v.y * self.dims.x + v.z * self.dims.x * self.dims.y) as usize)
     }
     pub fn get(&self, v: IVec3) -> u8 {
-        self.idx(v).map(|i| self.voxels[i]).unwrap_or(0)
+        // Length-safe: malformed storage (shorter than dims) reads as
+        // empty instead of panicking (idx() bounds by dims, not by len).
+        self.idx(v)
+            .and_then(|i| self.voxels.get(i))
+            .copied()
+            .unwrap_or(0)
     }
     pub fn set(&mut self, v: IVec3, palette: u8) {
         if let Some(i) = self.idx(v) {
-            self.voxels[i] = palette;
+            if let Some(slot) = self.voxels.get_mut(i) {
+                *slot = palette;
+            }
         }
     }
     /// True when `v` is solid and at least one face neighbour is empty
@@ -271,7 +278,9 @@ impl VoxelGrid {
 
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
-            self.no_grapple[i] = val;
+            if let Some(slot) = self.no_grapple.get_mut(i) {
+                *slot = val;
+            }
         }
     }
     pub fn world_to_voxel(p: Vec3) -> IVec3 {
@@ -485,7 +494,10 @@ impl WorldQuery for VoxelGrid {
         p != 0 && p != WATER_PALETTE_ID
     }
     fn is_no_grapple(&self, voxel: IVec3) -> bool {
-        self.idx(voxel).map(|i| self.no_grapple[i]).unwrap_or(false)
+        self.idx(voxel)
+            .and_then(|i| self.no_grapple.get(i))
+            .copied()
+            .unwrap_or(false)
     }
     fn palette_at(&self, voxel: IVec3) -> u8 {
         self.get(voxel)
@@ -1023,6 +1035,25 @@ mod tests {
         // Clearing the voxel (id 0) drops it from the count.
         g.set(IVec3::new(0, 0, 0), 0);
         assert_eq!(g.no_grapple_solid_count(), 1);
+    }
+
+    #[test]
+    fn malformed_storage_access_is_safe() {
+        let mut g = VoxelGrid::empty(IVec3::new(2, 2, 2));
+        g.voxels.truncate(3);
+        g.no_grapple.truncate(3);
+        // Index 7 is within dims but beyond storage: reads as empty/false,
+        // writes are dropped, nothing panics.
+        assert_eq!(g.get(IVec3::new(1, 1, 1)), 0);
+        g.set(IVec3::new(1, 1, 1), 5);
+        assert_eq!(g.get(IVec3::new(1, 1, 1)), 0);
+        g.set_no_grapple(IVec3::new(1, 1, 1), true);
+        assert!(!g.is_no_grapple(IVec3::new(1, 1, 1)));
+        // In-storage cells still work.
+        g.set(IVec3::new(0, 0, 0), 5);
+        assert_eq!(g.get(IVec3::new(0, 0, 0)), 5);
+        g.set_no_grapple(IVec3::new(0, 0, 0), true);
+        assert!(g.is_no_grapple(IVec3::new(0, 0, 0)));
     }
 
     #[test]
