@@ -2680,6 +2680,36 @@ mod tests {
     }
 
     #[test]
+    fn lakebed_jump_cancels_grapple_before_swimup_clamp() {
+        // Ordering: the attached-block jump term cancels the
+        // grapple (full cooldown) before the grounded jump sets
+        // vel.y, so the water swim-up clamp applies (cap 2.4)
+        // instead of the attached exemption.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 2.62, 0.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, cfg.tick_dt(), &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(out.grapple.cooldown_timer, cfg.grapple_cooldown);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.vel.y, 2.4);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn mantling_blocks_grapple_attach() {
         // Attach block requires !mantling: even Ready + held + a
         // valid wall aim (the #235 geometry), a mantling body does
