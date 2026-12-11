@@ -211,11 +211,14 @@ crates/server   headless authoritative server (Bevy MinimalPlugins)
   store.rs        SqliteStore (rusqlite, bundled)
 crates/client   prediction, camera, rendering, HUD, audio
   render.rs       greedy meshing + baked AO, presets, AA modes
+  chunk_stream.rs camera-relative chunk spawn/despawn, LOD bands
+                  (Far = 2x-decimated meshes), preset-following config
   game.rs         FPS input, prediction/reconciliation, remote players,
                   grapple rope, tracers, viewmodel
   hud.rs          health/shield/ammo, F1 netcode overlay, help
   audio.rs        spatial audio manager, voice pool, occlusion
-crates/tools    fake lag, .vox import, replay digest
+crates/tools    fake lag, .vox import + dump/BRMP writes, mapcheck
+                  validation, mapbench stats/stream-sim, replay, credits
 data/           config.ron, weapons.ron, skins.ron — all tuning here
 assets/         MANIFEST.csv, MISSING.md, generated CREDITS.md
 docs/           decisions, contracts, perf notes, AA test plan
