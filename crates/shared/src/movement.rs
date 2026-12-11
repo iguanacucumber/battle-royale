@@ -2534,6 +2534,38 @@ mod tests {
     }
 
     #[test]
+    fn dead_ready_player_never_attaches_grapple() {
+        // Death early-return precedes the attach block: a dead
+        // Ready-phase player with held valid aim stays Ready,
+        // anchor untouched, velocity zeroed, slide cleared.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s.alive = false;
+        s.vel = Vec3::new(1.0, 2.0, 3.0);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.pos, s.pos);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert_eq!(out.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(out.grapple.anchor, Vec3::ZERO);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.grapple.cooldown_timer, 0.0);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Dead);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
