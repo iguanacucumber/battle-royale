@@ -1503,6 +1503,40 @@ mod tests {
     }
 
     #[test]
+    fn slide_boost_speed_caps_at_jump_cap() {
+        // Slide entry boost is (attained speed * slide_boost) capped
+        // at sprint * slide_jump_cap_mult: entering at sprint speed
+        // boosts by the plain 1.10x, entering above sprint caps at
+        // exactly 1.25x sprint instead of scaling without bound.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let run = |speed: f32| {
+            let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+            s.vel = Vec3::new(0.0, 0.0, -speed);
+            let mut inp = PlayerInput::neutral(1);
+            inp.sprint = true;
+            inp.move_vec = Vec2::new(0.0, 1.0);
+            inp.slide = true;
+            step(&s, &inp, dt, &w, &cfg)
+        };
+        let at_sprint = run(cfg.sprint_speed);
+        assert_eq!(at_sprint.move_state, MoveState::Sliding);
+        assert!(
+            (at_sprint.slide_boost_speed - 7.7).abs() < 1e-4,
+            "boost {} want 7.7",
+            at_sprint.slide_boost_speed
+        );
+
+        let above_sprint = run(10.0);
+        assert_eq!(above_sprint.move_state, MoveState::Sliding);
+        assert_eq!(
+            above_sprint.slide_boost_speed,
+            cfg.sprint_speed * cfg.slide_jump_cap_mult
+        );
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
