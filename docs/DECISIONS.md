@@ -109,8 +109,8 @@
   [v/3, 2v/3, v]); invalid distances fall back to the Low defaults.
   Runtime preset switches are picked up by polling the settings
   resource (no change signal exists upstream). The Far band renders
-  2x-decimated meshes (PR #108; visual only — collision always uses
-  the full grid, no skirts yet); Beyond is culled via the empty
+  2x-decimated meshes (PR #108, plus border skirts from PR #136;
+  visual only — collision always uses the full grid); Beyond is culled via the empty
   `VisibilityRange`.
 - **Headless stream-sim mirrors the client formulas**: `mapbench
   --stream-sim` reimplements chunk_stream's disc/LOD/hysteresis math
