@@ -3399,6 +3399,29 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_zeroes_velocity_toward_wall() {
+        // Same wall overlap as the exact-push pin, but moving into
+        // the wall: depenetration zeroes the into-wall velocity
+        // component it exits against, so the tick ends at rest.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(40, 4, 36), IVec3::new(43, 11, 43), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(9.8, 1.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(2.0, 0.0, 0.0);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert!(
+            (out.pos.x - 9.6).abs() < 1e-4,
+            "pos.x {} want 9.6",
+            out.pos.x
+        );
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grapple_attach_pull_and_release_cancel() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
