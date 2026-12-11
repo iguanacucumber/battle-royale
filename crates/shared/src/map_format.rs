@@ -442,11 +442,22 @@ pub fn load_map(path: impl AsRef<Path>) -> Result<MapData, MapFormatError> {
     decode_map(&bytes)
 }
 
-/// Validate and write `data` as a BRMP file at `path` (created/truncated).
+/// Validate and write `data` as a BRMP file at `path` atomically:
+/// bytes go to a sibling `.tmp` file first and are then renamed over
+/// the destination, so a failed/interrupted write never corrupts a
+/// previously saved map (validation also runs before any file is
+/// touched). Concurrent saves to the same path race on the shared
+/// `.tmp` sibling; last rename wins.
 pub fn save_map(path: impl AsRef<Path>, data: &MapData) -> Result<(), MapFormatError> {
     data.validate()?;
     let bytes = encode_map(data);
-    std::fs::write(path.as_ref(), bytes)?;
+    let dest = path.as_ref();
+    let tmp = dest.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(MapFormatError::Io(e));
+    }
     Ok(())
 }
 
@@ -939,6 +950,32 @@ mod tests {
         assert_eq!(decode_map(&bytes), Err(MapFormatError::InvalidLength));
         data.no_grapple = vec![0b0000_0111];
         assert_eq!(decode_map(&encode_map(&data)).unwrap(), data);
+    }
+
+    #[test]
+    fn save_map_atomic_replaces_and_preserves_on_error() {
+        let mut data = sample_map();
+        data.spawn_points = vec![[0.0, 0.25, -1.23]];
+        let path = std::env::temp_dir().join(format!(
+            "brmp-map-atomic-test-{}.brmp",
+            std::process::id()
+        ));
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
+        save_map(&path, &data).unwrap();
+        assert!(!tmp.exists(), "tmp sibling must be renamed away");
+        assert_eq!(load_map(&path).unwrap(), data);
+
+        // Invalid data: validation fails before writing, existing file
+        // is preserved byte-for-byte.
+        let before = std::fs::read(&path).unwrap();
+        let mut bad = data.clone();
+        bad.spawn_points = vec![[f32::NAN, 0.0, 0.0]];
+        assert_eq!(save_map(&path, &bad), Err(MapFormatError::NonFinitePoint));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
