@@ -73,6 +73,27 @@ as target-spec evidence. UHD 620 numbers remain UNKNOWN below.
 Bench mode: `BR_BENCH_SECONDS=<n>` in the client collects frame times,
 prints `[bench] frames=… avg_ms=… p95_ms=… max_ms=… avg_fps=…`, exits.
 
+### X1 lighting (sun shadows on, linear fog, pinned exposure) — 2026-12-11
+
+Same dev machine/method (780M, debug, 2 cores), 8 s run after the change
+(`preset applied: shadow_map_size=1024 cascades=1 shadow_distance=40m
+fog=linear 50..130m exposure_ev100=9.7 ambient=850`, Low auto-picked):
+
+| Metric | Before (table above) | After (X1) |
+|---|---|---|
+| Frames sampled | 1538 in 9.5 s | 1217 in 7.5 s |
+| Mean frame time | 6.18 ms | 6.17 ms |
+| p50 / p95 | 6.10 / 6.91 ms | 6.08 / 6.70 ms |
+| Worst spike | 15.68 ms | 24.31 ms |
+| Mean FPS | 161.7 | 162.0 |
+
+Verdict: enabling the 1-cascade 1024²/40 m shadow map (previously the
+cascade config was applied but `shadow_maps_enabled` stayed false) costs
+no measurable mean/p95 time in this spawn-view debug scene. Caveats as
+above, plus: the seeded-map change (#13) landed between the two runs, and
+a single-spike max is noise at this scale. Still NOT target-hardware
+evidence.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |

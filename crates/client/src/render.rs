@@ -43,9 +43,10 @@ use bevy::anti_alias::fxaa::Fxaa;
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::Exposure;
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
-use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
+use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight};
 use bevy::log::{info, warn};
 use bevy::mesh::Indices;
 use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
@@ -53,6 +54,7 @@ use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::view::Tonemapping;
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
@@ -251,8 +253,34 @@ pub fn preset_name(p: QualityPreset) -> &'static str {
     }
 }
 
-/// Fog density cycle for F6 (exponential falloff, world units).
-pub const FOG_DENSITIES: [f32; 3] = [0.012, 0.004, 0.035];
+/// Fog cycle for F6: 0 = preset linear fog, 1 = clearer (pushed out to the
+/// far plane), 2 = denser (pulled in). Per-preset spans live in
+/// `shared::config::PresetTable` (`fog_start_m`/`fog_end_m`).
+pub const FOG_CYCLE_LEN: usize = 3;
+
+/// Sun direction anchor: ~40 deg elevation, 45 deg azimuth (+x/+z quadrant),
+/// 40 m out (distance is irrelevant for a directional light; only the
+/// looking-at direction matters). Lower than the old spawn (~55 deg) so
+/// cast shadows from voxel structures read at a glance.
+pub const SUN_POSITION: Vec3 = Vec3::new(21.7, 25.7, 21.7);
+/// Direct daylight (`bevy_light::light_consts::lux::AMBIENT_DAYLIGHT`).
+pub const SUN_ILLUMINANCE_LUX: f32 = 10_000.0;
+/// Warm-white sun tint (slightly warm so shaded/ambient side stays cool).
+pub fn sun_color() -> Color {
+    Color::srgb(1.0, 0.95, 0.87)
+}
+/// Cool sky-fill ambient: lifts shadowed faces so baked vertex AO still
+/// reads instead of crushing to black next to a 10k-lux sun. Same on every
+/// preset (ambient light is free; there is no budget reason to starve Low).
+pub const AMBIENT_BRIGHTNESS: f32 = 850.0;
+pub fn ambient_color() -> Color {
+    Color::srgb(0.60, 0.72, 0.95)
+}
+/// Explicit exposure for every preset: EV100 9.7 = Bevy's calibrated
+/// `Exposure::BLENDER` default. Kept identical across presets (exposure
+/// costs nothing on an iGPU and differing values would pop on F2), but
+/// pinned here so sky/post work cannot silently drift it.
+pub const EXPOSURE_EV100: f32 = 9.7;
 /// Arena centre in world metres (centre of the 64 m map).
 pub const ARENA_CENTER: Vec3 = Vec3::new(32.0, 0.0, 32.0);
 
@@ -301,8 +329,15 @@ impl QualitySettings {
     pub fn view_distance(&self) -> f32 {
         self.table().view_distance_m
     }
-    pub fn fog_density(&self) -> f32 {
-        FOG_DENSITIES[self.fog_density_idx % FOG_DENSITIES.len()]
+    /// Linear fog for the current preset + F6 cycle position.
+    pub fn fog_falloff(&self) -> FogFalloff {
+        let t = self.table();
+        let (start, end) = match self.fog_density_idx % FOG_CYCLE_LEN {
+            1 => (t.fog_start_m * 1.7, t.view_distance_m),
+            2 => (t.fog_start_m * 0.45, t.fog_end_m * 0.6),
+            _ => (t.fog_start_m, t.fog_end_m),
+        };
+        FogFalloff::Linear { start, end }
     }
 }
 
@@ -1425,8 +1460,13 @@ fn handle_keys(
         );
     }
     if keys.just_pressed(KeyCode::F6) {
-        settings.fog_density_idx = (settings.fog_density_idx + 1) % FOG_DENSITIES.len();
-        info!("fog density -> {:.3}", settings.fog_density());
+        settings.fog_density_idx = (settings.fog_density_idx + 1) % FOG_CYCLE_LEN;
+        if let FogFalloff::Linear { start, end } = settings.fog_falloff() {
+            info!(
+                "fog -> linear {:.0}m..{:.0}m (preset fog cycle)",
+                start, end
+            );
+        }
     }
 }
 
@@ -1444,7 +1484,8 @@ fn handle_keys(
 fn apply_preset_side_effects(
     mut settings: ResMut<QualitySettings>,
     mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
-    mut lights: Query<Entity, With<DirectionalLight>>,
+    mut ambient: Option<ResMut<GlobalAmbientLight>>,
+    mut lights: Query<(Entity, &mut DirectionalLight, &mut Transform), With<DirectionalLight>>,
     mut commands: Commands,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut cameras: Query<(Entity, &Camera), With<Camera3d>>,
@@ -1462,11 +1503,7 @@ fn apply_preset_side_effects(
         if let Some(sm) = shadow_map.as_deref_mut() {
             sm.size = table.shadow_map_size as usize;
         }
-        let cascades = match settings.preset {
-            QualityPreset::Low => 1,
-            QualityPreset::Medium => 2,
-            QualityPreset::High => 3,
-        };
+        let cascades = table.shadow_cascades as usize;
         let cfg = CascadeShadowConfigBuilder {
             num_cascades: cascades,
             minimum_distance: 0.0,
@@ -1476,12 +1513,36 @@ fn apply_preset_side_effects(
             ..default()
         }
         .build();
-        for e in lights.iter_mut() {
+        // `DirectionalLight::default()` has `shadow_maps_enabled: false`, so
+        // cascade config alone never cast a shadow. Enable + tune the sun
+        // here (sun spawn stays in main.rs). Biases stay at Bevy defaults:
+        // at 1024px/40m a texel is ~4 cm, well under the 25 cm voxel, so
+        // the default normal bias (~1.8 texels) does not detach shadows.
+        for (e, mut light, mut transform) in lights.iter_mut() {
+            light.shadow_maps_enabled = true;
+            light.contact_shadows_enabled = false;
+            light.color = sun_color();
+            light.illuminance = SUN_ILLUMINANCE_LUX;
+            light.shadow_depth_bias = DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS;
+            light.shadow_normal_bias = DirectionalLight::DEFAULT_SHADOW_NORMAL_BIAS;
+            transform.translation = SUN_POSITION;
+            transform.look_at(Vec3::ZERO, Vec3::Y);
             commands.entity(e).insert(cfg.clone());
         }
+        if let Some(a) = ambient.as_deref_mut() {
+            a.color = ambient_color();
+            a.brightness = AMBIENT_BRIGHTNESS;
+        }
         info!(
-            "preset applied: shadow_map_size={} cascades={} shadow_distance={:.0}m view_distance={:.0}m",
-            table.shadow_map_size, cascades, table.shadow_distance_m, table.view_distance_m
+            "preset applied: shadow_map_size={} cascades={} shadow_distance={:.0}m view_distance={:.0}m fog=linear {:.0}..{:.0}m exposure_ev100={} ambient={}",
+            table.shadow_map_size,
+            cascades,
+            table.shadow_distance_m,
+            table.view_distance_m,
+            table.fog_start_m,
+            table.fog_end_m,
+            EXPOSURE_EV100,
+            AMBIENT_BRIGHTNESS
         );
     }
 
@@ -1552,15 +1613,17 @@ fn apply_quality_to_cameras(
             Option<&TemporalAntiAliasing>,
             Option<&crate::fsr1::Fsr1Easu>,
             Option<&mut ContrastAdaptiveSharpening>,
+            Option<&mut Exposure>,
+            Option<&mut Tonemapping>,
         ),
         With<Camera3d>,
     >,
 ) {
     let table = settings.table();
-    let fog = FogFalloff::Exponential {
-        density: settings.fog_density(),
-    };
-    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, fsr1, cas) in cameras.iter_mut() {
+    let fog = settings.fog_falloff();
+    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, fsr1, cas, exposure, tonemapping) in
+        cameras.iter_mut()
+    {
         if let Some(mut m) = msaa {
             if *m != Msaa::Off {
                 *m = Msaa::Off;
@@ -1581,6 +1644,32 @@ fn apply_quality_to_cameras(
                     falloff: fog.clone(),
                     ..default()
                 });
+            }
+        }
+        // Pin exposure + tonemapper (TonyMcMapface = Bevy's neutral default,
+        // plan RENDERING filmic) on every preset: costs nothing on iGPUs and
+        // stops other systems from drifting the image. Only writes on
+        // mismatch, so this is not a per-frame mutation.
+        match exposure {
+            Some(mut e) => {
+                if e.ev100 != EXPOSURE_EV100 {
+                    e.ev100 = EXPOSURE_EV100;
+                }
+            }
+            None => {
+                commands.entity(entity).insert(Exposure {
+                    ev100: EXPOSURE_EV100,
+                });
+            }
+        }
+        match tonemapping {
+            Some(mut t) => {
+                if *t != Tonemapping::TonyMcMapface {
+                    *t = Tonemapping::TonyMcMapface;
+                }
+            }
+            None => {
+                commands.entity(entity).insert(Tonemapping::TonyMcMapface);
             }
         }
 
@@ -1738,7 +1827,26 @@ mod tests {
         assert_eq!(AaMode::Fxaa.next(), AaMode::Off);
         // quality_preset table sanity (shared contract).
         assert!(shared::quality_preset(QualityPreset::Low).view_distance_m >= 150.0);
-        assert_eq!(FOG_DENSITIES.len(), 3);
+        assert_eq!(FOG_CYCLE_LEN, 3);
+        // Fog spans follow the preset table; F6 cycle positions rescale.
+        // (FogFalloff has no PartialEq in Bevy 0.20, so match it out.)
+        fn linear(f: FogFalloff) -> (f32, f32) {
+            match f {
+                FogFalloff::Linear { start, end } => (start, end),
+                other => panic!("expected linear fog, got {other:?}"),
+            }
+        }
+        let mut s = QualitySettings::default();
+        s.preset = QualityPreset::Low;
+        s.fog_density_idx = 0;
+        assert_eq!(linear(s.fog_falloff()), (50.0, 130.0));
+        s.fog_density_idx = 1;
+        assert_eq!(linear(s.fog_falloff()), (85.0, 150.0));
+        s.fog_density_idx = 2;
+        assert_eq!(linear(s.fog_falloff()), (22.5, 78.0));
+        s.preset = QualityPreset::High;
+        s.fog_density_idx = 0;
+        assert_eq!(linear(s.fog_falloff()), (140.0, 340.0));
     }
 
     #[test]
