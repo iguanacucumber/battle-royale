@@ -258,6 +258,16 @@ impl VoxelGrid {
         self.no_grapple.iter().filter(|&&b| b).count()
     }
 
+    /// Storage payload sizes in bytes: (`voxels` bytes at 1 byte each,
+    /// `no_grapple` bytes at 1 byte per bool). Reflects actual storage
+    /// lengths, so malformed grids report their real footprint.
+    pub fn memory_bytes(&self) -> (usize, usize) {
+        (
+            self.voxels.len() * std::mem::size_of::<u8>(),
+            self.no_grapple.len() * std::mem::size_of::<bool>(),
+        )
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -774,6 +784,16 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn memory_bytes_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        assert_eq!(g.memory_bytes(), (64, 64));
+        g.voxels.truncate(3);
+        assert_eq!(g.memory_bytes(), (3, 64));
+        let empty = VoxelGrid::empty(IVec3::ZERO);
+        assert_eq!(empty.memory_bytes(), (0, 0));
     }
 
     #[test]
