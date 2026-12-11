@@ -747,6 +747,21 @@ mod tests {
     }
 
     #[test]
+    fn single_input_batch_exact_byte_length() {
+        // Client tag + InputBatch variant + vec len + one neutral
+        // input (seq varint + move_vec f32x2 + 4 bools + aim f32x3):
+        // 1+1+1+1+8+4+12 = 28 bytes for seq 1.
+        let msg = ClientMsg::InputBatch {
+            inputs: vec![PlayerInput::neutral(1)],
+        };
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes.len(), 28);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 1); // InputBatch variant index
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
