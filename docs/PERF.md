@@ -148,7 +148,11 @@ chunks (1,237 columns), peak decimated 1,496, churn 6,416 events
 (3,900 spawned / 2,516 despawned), final managed 1,384; the
 nonempty-aware bound (voxel_at scan truth, no grid build) peaks at
 1,297 managed / 1,156 visible / 789 decimated with churn 3,402 —
-still sim upper bounds, not per-frame measurements.
+still sim upper bounds, not per-frame measurements. The circle
+path (PR #163) peaks at 1,852 managed / 1,012 decimated / 1,720
+visible positional chunks with churn 11,376 (final managed 1,688);
+the diagonal path (PR #170) peaks at 2,448 managed / 1,470
+decimated with churn 7,062 (final 730) — same upper-bound caveat.
 
 Generation/memory cost (large400 smoke, PR #33, debug dev machine):
 4,005.9 ms construction (excludes stats/BRMP encode) and a
