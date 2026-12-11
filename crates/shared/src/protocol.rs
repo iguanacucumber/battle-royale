@@ -1253,6 +1253,20 @@ mod tests {
     }
 
     #[test]
+    fn death_exact_byte_length_and_roundtrip() {
+        // Reliable(Death) with an empty cause: server tag (1 B) +
+        // ServerMsg::Reliable variant index (1 B) +
+        // ReliableServerEvent::Death variant index (1 B) + String
+        // length varint 0 (1 B) + 0 payload bytes = [2, 4, 2, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::Death {
+            cause: String::new(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 2, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn hit_retract_exact_bytes() {
         // Reliable(HitRetract): server tag + Reliable variant (4) +
         // HitRetract variant (5) + seq varint 300 = [2,4,5,0xAC,0x02].
