@@ -607,6 +607,9 @@ mod ground_within_tests {
         let xz = Vec3::new(0.625, 0.0, 0.625);
         // Exactly on the surface counts.
         assert_eq!(world.ground_height_within(xz, 0.75, 2.0), Some(0.75));
+        // Zero drop yields None by contract (guard runs before the
+        // scan), even when exactly on the surface.
+        assert_eq!(world.ground_height_within(xz, 0.75, 0.0), None);
         // from_y inside the voxel: its top (0.75) is above from_y and
         // must not be returned; nothing solid below it either.
         assert_eq!(world.ground_height_within(xz, 0.6, 2.0), None);
