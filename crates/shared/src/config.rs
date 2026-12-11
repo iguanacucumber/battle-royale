@@ -96,9 +96,10 @@ impl Config {
     pub fn tick_dt(&self) -> f32 {
         1.0 / self.tick_rate as f32
     }
-    /// Load from a RON file; falls back to defaults with `include_defaults`
-    /// semantics handled by serde defaults on missing fields is NOT done
-    /// (RON must be complete) — on any error returns Err, never guesses.
+    /// Load from a RON file. Missing fields fall back to
+    /// [`Config::default()`] (the manual `Deserialize` impl seeds every
+    /// field from defaults and overwrites present ones); malformed
+    /// input returns Err.
     pub fn from_ron_str(s: &str) -> Result<Self, ron::error::SpannedError> {
         ron::from_str(s)
     }
@@ -434,5 +435,18 @@ mod tests {
         let c = Config::default();
         let v = c.jump_speed();
         assert!((v * v / (2.0 * c.gravity) - c.jump_height).abs() < 1e-4);
+    }
+    #[test]
+    fn missing_ron_fields_fall_back_to_defaults() {
+        // The manual Deserialize impl seeds every field from
+        // Config::default() and overwrites present ones, so "{}"
+        // parses to all-defaults and a partial struct overrides only
+        // the fields it names; empty input is still a parse error.
+        assert_eq!(Config::from_ron_str("{}").unwrap(), Config::default());
+        let partial = Config::from_ron_str("{\"walk_speed\": 9.0}").unwrap();
+        assert_eq!(partial.walk_speed, 9.0);
+        assert_eq!(partial.gravity, Config::default().gravity);
+        assert_eq!(partial.zone_start_radius, 200.0);
+        assert!(Config::from_ron_str("").is_err());
     }
 }
