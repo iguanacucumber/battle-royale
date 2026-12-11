@@ -583,7 +583,7 @@ Dump format (written by `tools vox <file.vox> [out.dump]`):
   the same number of no_grapple bytes (0/1). Length must match exactly.
   Palette and .vox colours beyond grid palette ids are not stored.
 
-ASSUMPTION (spawnfile format; pending mapgen agent):
+Spawnfile format (tools CLI interim; BRMP embedded spawns preferred):
   UTF-8 text, one spawn per non-blank, non-`#` line as `x y z`
   (feet position, world metres, finite floats).";
 
@@ -653,7 +653,7 @@ pub fn parse_dump_bytes(data: &[u8]) -> Result<VoxelGrid, String> {
     })
 }
 
-/// Parse the ASSUMPTION spawnfile format; see [`USAGE`].
+/// Parse the spawnfile format (see [`USAGE`]).
 pub fn parse_spawns_text(text: &str) -> Result<Vec<Vec3>, String> {
     let mut spawns = Vec::new();
     for (lineno, line) in text.lines().enumerate() {

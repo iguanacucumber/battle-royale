@@ -132,20 +132,20 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   the BRMP's embedded spawn points. Combinable with `--json` (source
   label `active:<kind>`, or `active:brmp:<path>` under `BR_MAP_FILE`);
   exit codes unchanged.
-- Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
+- Spawnfile format (tools CLI interim; BRMP embedded spawns are
+  preferred for BRMP inputs): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
   non-`#` line. In-process callers should prefer passing the server's
   spawn list directly to `validate_map`.
 
 ## Remaining gaps (milestone 0B)
 
-1. **BRMP landed; `mapcheck` migration pending**: BRMP v1 and the
-   procedural map are on main (PR #13), but `mapcheck` still reads the
-   interim dump above. Swap the reader behind `parse_dump_bytes` to
-   `map_format::to_grid` (keeping the dump path for `.vox` output);
-   `validate_map` itself is format-agnostic. The procedural map's pinned
-   validation outcome (expected issues vs. the test map's `BorderOpen`)
-   is likewise still to be pinned.
+1. **BRMP migration done; dump retained**: `mapcheck` reads BRMP
+   (embedded spawns unless a spawnfile overrides, PR #26) and `vox`
+   writes BRMP by extension (PR #32); the dump format remains as the
+   `vox` default interim interchange. The procedural map's validation
+   outcome is pinned clean (PR #26), and large400 validates with
+   replicated spiral spawns (PR #47; reachability skipped >64M cells).
 2. **Procedural map is live but opt-in, and not yet a 400 m match map**:
    `build_active_map()` defaults to the deterministic dev arena;
    `BR_MAP=procedural` (64 m) is the exception. A full-size match map
