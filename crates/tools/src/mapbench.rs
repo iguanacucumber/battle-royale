@@ -309,10 +309,11 @@ pub fn brmp_encoded_size(grid: &VoxelGrid) -> usize {
 }
 
 /// Grid memory payload in bytes: `voxels.len()` (u8 each) plus
-/// `no_grapple.len()` (`bool` = 1 byte each).
+/// `no_grapple.len()` (`bool` = 1 byte each). Delegates to
+/// [`VoxelGrid::memory_bytes`].
 pub fn grid_memory_bytes(grid: &VoxelGrid) -> usize {
-    grid.voxels.len() * std::mem::size_of::<u8>()
-        + grid.no_grapple.len() * std::mem::size_of::<bool>()
+    let (voxel_bytes, no_grapple_bytes) = grid.memory_bytes();
+    voxel_bytes + no_grapple_bytes
 }
 
 /// All benchmark numbers for one grid. Generation time is *not* part of
@@ -356,8 +357,7 @@ pub fn compute_stats(grid: &VoxelGrid) -> MapBenchStats {
     let nonempty_voxels = grid.solid_count() as u64;
     let exposed_faces = grid.exposed_face_count();
     let nonempty_chunks = grid.nonempty_chunk_count();
-    let voxel_bytes = grid.voxels.len() * std::mem::size_of::<u8>();
-    let no_grapple_bytes = grid.no_grapple.len() * std::mem::size_of::<bool>();
+    let (voxel_bytes, no_grapple_bytes) = grid.memory_bytes();
     MapBenchStats {
         dims: grid.dims,
         total_voxels: grid.voxels.len() as u64,
