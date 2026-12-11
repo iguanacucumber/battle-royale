@@ -298,28 +298,34 @@ impl Lcg {
     }
 }
 
-fn push_box(
-    positions: &mut Vec<[f32; 3]>,
-    normals: &mut Vec<[f32; 3]>,
-    colors: &mut Vec<[f32; 4]>,
-    indices: &mut Vec<u32>,
-    centre: Vec3,
-    half: Vec3,
+/// Vertex-buffer accumulator for the merged cloud mesh.
+struct CloudBuffers<'a> {
+    positions: &'a mut Vec<[f32; 3]>,
+    normals: &'a mut Vec<[f32; 3]>,
+    colors: &'a mut Vec<[f32; 4]>,
+    indices: &'a mut Vec<u32>,
+}
+
+/// Per-face colours for a cloud box (bright top, shaded bottom).
+#[derive(Clone, Copy)]
+struct CloudPalette {
     top: [f32; 4],
     side: [f32; 4],
     bottom: [f32; 4],
-) {
+}
+
+fn push_box(buffers: &mut CloudBuffers<'_>, centre: Vec3, half: Vec3, palette: CloudPalette) {
     // 6 faces, outward normals/winding.
     let faces: [(Vec3, [f32; 4]); 6] = [
-        (Vec3::Y, top),
-        (Vec3::NEG_Y, bottom),
-        (Vec3::X, side),
-        (Vec3::NEG_X, side),
-        (Vec3::Z, side),
-        (Vec3::NEG_Z, side),
+        (Vec3::Y, palette.top),
+        (Vec3::NEG_Y, palette.bottom),
+        (Vec3::X, palette.side),
+        (Vec3::NEG_X, palette.side),
+        (Vec3::Z, palette.side),
+        (Vec3::NEG_Z, palette.side),
     ];
     for (n, col) in faces {
-        let base = positions.len() as u32;
+        let base = buffers.positions.len() as u32;
         let axis = if n.x.abs() > 0.5 {
             0
         } else if n.y.abs() > 0.5 {
@@ -338,18 +344,22 @@ fn push_box(
             p[axis] += sign * half[axis];
             p[u] += su * half[u];
             p[v] += sv * half[v];
-            positions.push(p.to_array());
-            normals.push(n.to_array());
-            colors.push(col);
+            buffers.positions.push(p.to_array());
+            buffers.normals.push(n.to_array());
+            buffers.colors.push(col);
         };
         corner(-1.0, -1.0);
         corner(1.0, -1.0);
         corner(1.0, 1.0);
         corner(-1.0, 1.0);
         if sign > 0.0 {
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            buffers
+                .indices
+                .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         } else {
-            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+            buffers
+                .indices
+                .extend([base, base + 2, base + 1, base, base + 3, base + 2]);
         }
     }
 }
@@ -362,9 +372,17 @@ pub fn build_cloud_mesh() -> Mesh {
     let mut normals = Vec::new();
     let mut colors = Vec::new();
     let mut indices = Vec::new();
-    let top = [1.12, 1.12, 1.15, 1.0];
-    let side = [0.94, 0.96, 1.0, 1.0];
-    let bottom = [0.70, 0.74, 0.82, 1.0];
+    let palette = CloudPalette {
+        top: [1.12, 1.12, 1.15, 1.0],
+        side: [0.94, 0.96, 1.0, 1.0],
+        bottom: [0.70, 0.74, 0.82, 1.0],
+    };
+    let mut buffers = CloudBuffers {
+        positions: &mut positions,
+        normals: &mut normals,
+        colors: &mut colors,
+        indices: &mut indices,
+    };
     let mut rng = Lcg(0xC10D5);
     for _ in 0..14 {
         let cx = rng.range(-130.0, 130.0);
@@ -382,17 +400,7 @@ pub fn build_cloud_mesh() -> Mesh {
                 rng.range(0.6, 1.0),
                 rng.range(1.5, 3.5),
             );
-            push_box(
-                &mut positions,
-                &mut normals,
-                &mut colors,
-                &mut indices,
-                centre,
-                half,
-                top,
-                side,
-                bottom,
-            );
+            push_box(&mut buffers, centre, half, palette);
         }
     }
     Mesh::new(
