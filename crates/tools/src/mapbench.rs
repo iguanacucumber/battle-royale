@@ -61,7 +61,10 @@ use shared::{
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [--json] [active|fixed|procedural|large400|all]
+usage: tools mapbench [--json] [--chunks] [active|fixed|procedural|large400|all]
+  --chunks    list per-chunk stats (coord, nonempty voxels, exposed
+              faces) for one map kind instead of the totals report;
+              cannot combine with `all`
   active      shared::build_active_map() (default; honors BR_MAP: \
 `procedural` selects the procedural map, anything else the fixed test map)
   fixed       shared::build_test_map(TEST_MAP_SEED)
@@ -542,6 +545,36 @@ pub fn bench_all_kinds() -> [MapKind; 2] {
     [MapKind::Fixed, MapKind::Procedural]
 }
 
+/// One `chunk (x,y,z): nonempty=N faces=F` line per chunk (already in
+/// deterministic cz,cy,cx order from [`per_chunk_stats`]), joined by
+/// newlines; empty input yields an empty string.
+pub fn render_chunk_lines(chunks: &[ChunkStats]) -> String {
+    chunks
+        .iter()
+        .map(|c| {
+            format!(
+                "chunk ({},{},{}): nonempty={} faces={}",
+                c.chunk.x, c.chunk.y, c.chunk.z, c.nonempty_voxels, c.exposed_faces
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One JSON object per chunk from [`per_chunk_stats`], for joining via
+/// [`render_json_array`].
+pub fn render_chunk_json_objects(chunks: &[ChunkStats]) -> Vec<String> {
+    chunks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"chunk\": [{}, {}, {}], \"nonempty_voxels\": {}, \"exposed_faces\": {}}}",
+                c.chunk.x, c.chunk.y, c.chunk.z, c.nonempty_voxels, c.exposed_faces
+            )
+        })
+        .collect()
+}
+
 /// Join per-map JSON objects into one JSON array document.
 pub fn render_json_array(objects: &[String]) -> String {
     format!("[\n{}\n]", objects.join(",\n"))
@@ -551,7 +584,12 @@ pub fn render_json_array(objects: &[String]) -> String {
 /// word. Returns the process exit code (0 ok, 2 usage).
 pub fn run_cli(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
-    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let chunks_mode = args.iter().any(|a| a == "--chunks");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--json" && *a != "--chunks")
+        .cloned()
+        .collect();
     let args: &[String] = &filtered;
     match args.first().map(|s| s.as_str()) {
         Some("-h") | Some("--help") | Some("help") => {
@@ -562,6 +600,10 @@ pub fn run_cli(args: &[String]) -> i32 {
     }
     if args.len() > 1 {
         eprintln!("mapbench: too many arguments\n{USAGE}");
+        return 2;
+    }
+    if chunks_mode && matches!(args.first().map(|s| s.as_str()), Some("all")) {
+        eprintln!("mapbench: --chunks takes a single map kind, not `all`\n{USAGE}");
         return 2;
     }
     if matches!(args.first().map(|s| s.as_str()), Some("all")) {
@@ -597,6 +639,26 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let built = build_map(kind);
+    if chunks_mode {
+        let chunks = per_chunk_stats(&built.grid);
+        if json {
+            println!(
+                "{}",
+                render_json_array(&render_chunk_json_objects(&chunks))
+            );
+        } else {
+            println!(
+                "mapbench chunks: {} ({})",
+                kind.label(),
+                built.source
+            );
+            let lines = render_chunk_lines(&chunks);
+            if !lines.is_empty() {
+                println!("{lines}");
+            }
+        }
+        return 0;
+    }
     let stats = compute_stats(&built.grid);
     if json {
         println!(
@@ -789,6 +851,28 @@ mod tests {
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
         assert!(report.contains("generate_test_map"), "{report}");
         assert!(report.contains("remap_mapgen_grid"), "{report}");
+    }
+
+    #[test]
+    fn chunk_listing_renderers() {
+        let g = grid_with(
+            IVec3::new(64, 4, 4),
+            &[IVec3::new(31, 1, 1), IVec3::new(32, 1, 1)],
+        );
+        let chunks = per_chunk_stats(&g);
+        assert_eq!(chunks.len(), 2);
+        let lines = render_chunk_lines(&chunks);
+        assert!(lines.contains("chunk (0,0,0): nonempty=1 faces=5"), "{lines}");
+        assert!(lines.contains("chunk (1,0,0): nonempty=1 faces=5"), "{lines}");
+        assert_eq!(render_chunk_lines(&[]), "");
+        let objects = render_chunk_json_objects(&chunks);
+        assert_eq!(objects.len(), 2);
+        assert_eq!(
+            objects[0],
+            "{\"chunk\": [0, 0, 0], \"nonempty_voxels\": 1, \"exposed_faces\": 5}"
+        );
+        // --chunks with `all` is a usage error, before any map builds.
+        assert_eq!(run_cli(&["--chunks".to_string(), "all".to_string()]), 2);
     }
 
     #[test]

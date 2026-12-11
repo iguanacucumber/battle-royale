@@ -48,7 +48,8 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   exposed-face count, estimated draw calls (= nonempty chunks under the
   current renderer), BRMP encoded size, grid memory, generation time.
   `all` benches fixed+procedural (`large400` separately: seconds +
-  ~250 MB grid). Latest numbers + caveats in `docs/PERF.md`.
+  ~250 MB grid). `--chunks` lists per-chunk stats for one kind instead
+  of the totals. Latest numbers + caveats in `docs/PERF.md`.
 - `replay --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
