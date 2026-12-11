@@ -1356,6 +1356,31 @@ mod tests {
     }
 
     #[test]
+    fn grapple_pull_timer_just_below_max_stays_attached() {
+        // Timeout cancel fires only once pull_timer (incremented by
+        // dt first) reaches grapple_max_pull_time: starting two
+        // ticks shy, one held step lands one tick short and the
+        // grapple stays Attached (open-sky anchor, LOS clear).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 12.0, 5.0);
+        s.grapple.pull_timer = cfg.grapple_max_pull_time - 2.0 * dt;
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert!(
+            (out.grapple.pull_timer - (cfg.grapple_max_pull_time - dt)).abs() < 1e-5,
+            "pull_timer {} want {}",
+            out.grapple.pull_timer,
+            cfg.grapple_max_pull_time - dt
+        );
+    }
+
+    #[test]
     fn sprint_reaches_sprint_speed_and_walk_is_slower() {
         let cfg = Config::default();
         let w = long_flat_world();
