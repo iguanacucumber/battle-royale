@@ -74,12 +74,20 @@
 //! still apply per band exactly as before. Decimation is
 //! render-only: collision/simulation always query the full-res
 //! `WorldGrid` (`WorldQuery`); the decimated grid is a throwaway
-//! meshing input, never stored or swapped in. Known limit: no
-//! skirts or cross-fade yet (plan.md's LOD rule wants those), so
-//! seams/cracks can show at Far band boundaries where the decimated
-//! silhouette diverges from the full-res neighbour.
+//! meshing input, never stored or swapped in. Decimated meshes
+//! carry downward border skirts ([`add_border_skirts`], applied in
+//! [`chunk_mesh_data`]): every qualifying edge on a vertical chunk
+//! boundary plane (`x`/`z` min/max) is extruded one decimated voxel
+//! down (0.25 m pre-scale, 0.5 m world at [`FAR_LOD_SCALE`]) with
+//! darkened colours, mitigating vertical cracks at Far band
+//! boundaries. Honest limits: no cross-fade yet, edges on the
+//! chunk's top/bottom (`y`) planes are not skirted in v1, and the
+//! horizontal surface offset between a decimated chunk and a
+//! full-res neighbour (its surface sits at decimated-voxel steps)
+//! remains — skirts cover the vertical gap below a boundary edge,
+//! they do not align the two surfaces.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bevy::camera::visibility::VisibilityRange;
 use bevy::prelude::*;
@@ -109,6 +117,19 @@ pub const DECIMATED_CHUNK_SIZE: i32 = CHUNK_SIZE / 2;
 /// positions are chunk-local metres (`(pos - chunk_lo) * VOXEL_SIZE`)
 /// under a `Transform` at the chunk's world minimum.
 pub const FAR_LOD_SCALE: f32 = 2.0;
+
+/// Skirt depth for decimated (Far/Beyond) meshes, in pre-scale
+/// local metres: one decimated voxel edge (`VOXEL_SIZE` = 0.25 m in
+/// the decimated grid's own mesh coordinates), which the entity's
+/// [`FAR_LOD_SCALE`] stretches to 0.5 m world — one decimated voxel
+/// tall, enough to cover the surface step a 2x decimation introduces
+/// against a full-res neighbour.
+pub const SKIRT_DEPTH_M: f32 = VOXEL_SIZE;
+
+/// Colour multiplier for skirt bottom vertices: source vertex
+/// colours darkened by this factor (RGB only; alpha copied) so the
+/// curtain reads as shadowed gap-filler, not lit surface.
+pub const SKIRT_DARKEN_FACTOR: f32 = 0.7;
 
 /// Streaming configuration. All radii/boundaries are in chunk units
 /// or metres as named; see field docs. Held as a [`Resource`] so the
@@ -422,6 +443,265 @@ pub fn decimate_chunk(grid: &VoxelGrid, chunk: IVec3) -> VoxelGrid {
     out
 }
 
+/// Plane-match tolerance (metres) for skirt boundary detection.
+/// `render::mesh_chunk` positions are exact multiples of
+/// `VOXEL_SIZE` (0.25), so this only absorbs float representation
+/// noise in synthetic/hand-built meshes.
+const SKIRT_PLANE_EPSILON_M: f32 = 1e-4;
+
+fn skirt_on_plane(value: f32, plane: f32) -> bool {
+    (value - plane).abs() <= SKIRT_PLANE_EPSILON_M
+}
+
+/// Outward horizontal normal for an edge lying on a vertical
+/// chunk-boundary plane, or `None` when the endpoints share no such
+/// plane. `extent_m` is the chunk-local extent per axis (positions
+/// run `0..extent_m` per axis). X planes win over Z planes when an
+/// edge qualifies for both (only possible for a degenerate corner
+/// edge, which the caller's non-parallel filter then drops).
+fn skirt_plane_normal(a: [f32; 3], b: [f32; 3], extent_m: Vec3) -> Option<[f32; 3]> {
+    if skirt_on_plane(a[0], 0.0) && skirt_on_plane(b[0], 0.0) {
+        Some([-1.0, 0.0, 0.0])
+    } else if skirt_on_plane(a[0], extent_m.x) && skirt_on_plane(b[0], extent_m.x) {
+        Some([1.0, 0.0, 0.0])
+    } else if skirt_on_plane(a[2], 0.0) && skirt_on_plane(b[2], 0.0) {
+        Some([0.0, 0.0, -1.0])
+    } else if skirt_on_plane(a[2], extent_m.z) && skirt_on_plane(b[2], extent_m.z) {
+        Some([0.0, 0.0, 1.0])
+    } else {
+        None
+    }
+}
+
+/// Quantized position key for positional edge deduplication.
+/// `mesh_chunk` duplicates corner positions across quads with
+/// bit-identical floats; quantization at 1e-4 m also absorbs
+/// hand-built synthetic duplicates.
+fn skirt_position_key(p: [f32; 3]) -> (i64, i64, i64) {
+    (
+        (p[0] * 10_000.0).round() as i64,
+        (p[1] * 10_000.0).round() as i64,
+        (p[2] * 10_000.0).round() as i64,
+    )
+}
+
+/// Dominant-axis unit normal of a triangle, as signed axis tuple
+/// (greedy voxel faces are axis-aligned). Degenerate triangles map
+/// to `(0, 0, 0)`.
+fn skirt_triangle_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> (i32, i32, i32) {
+    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let n = [
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    ];
+    let axis = (0..3)
+        .max_by(|&i, &j| {
+            n[i as usize]
+                .abs()
+                .partial_cmp(&n[j as usize].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(0);
+    if n[axis as usize].abs() <= SKIRT_PLANE_EPSILON_M {
+        return (0, 0, 0);
+    }
+    let s = n[axis as usize].signum() as i32;
+    match axis {
+        0 => (s, 0, 0),
+        1 => (0, s, 0),
+        _ => (0, 0, s),
+    }
+}
+
+/// Append downward border skirts to a chunk-local mesh in place.
+///
+/// A skirt is a vertical curtain extruded `depth_m` straight down
+/// from one boundary edge: two new bottom vertices at
+/// `(x, y - depth_m, z)` of the edge endpoints, carrying the
+/// outward horizontal normal of the boundary plane (away from the
+/// chunk centre) and the source endpoint colours darkened by
+/// [`SKIRT_DARKEN_FACTOR`] (RGB only). The top corners reuse the
+/// source vertices, so each skirt adds exactly 2 vertices and
+/// 2 triangles. Winding is chosen so the geometric normal matches
+/// the outward normal (front-facing from outside the chunk).
+///
+/// # Which edges get skirts
+///
+/// Adapted to `render::mesh_chunk`'s actual output — *unwelded*
+/// quads (4 fresh vertices per quad, positions duplicated at
+/// shared corners):
+///
+/// 1. The undirected edge **by vertex index** is used by exactly
+///    one triangle. On greedy output that is every quad perimeter
+///    edge (the quad diagonal is used twice); on a welded mesh it
+///    is exactly the open-boundary edges.
+/// 2. Both endpoints lie on the same vertical chunk-boundary plane
+///    (`x ≈ 0`, `x ≈ extent_m.x`, `z ≈ 0`, or `z ≈ extent_m.z`
+///    within [`SKIRT_PLANE_EPSILON_M`]).
+/// 3. The edge is not parallel to the down direction (no vertical
+///    edges — extruding those would be zero-area) and not lying in
+///    a horizontal chunk-boundary plane (`y ≈ 0` or
+///    `y ≈ extent_m.y` both endpoints): top/bottom layer edges are
+///    untouched in v1 (documented limit).
+/// 4. Silhouette check on the *positional* edge: it is used by a
+///    single triangle, or by triangles with more than one dominant
+///    face normal (e.g. the top face meeting a border side face).
+///    This drops horizontal seams between stacked coplanar border
+///    quads, which would otherwise paint a spurious curtain strip
+///    across a flat border face.
+/// 5. Deduplicated by *positional* undirected edge: where a top
+///    face and a side face share a boundary edge with distinct
+///    vertex indices, only the first-encountered skirt is appended.
+///
+/// Interior edges never qualify (rule 2). Empty meshes, non-finite
+/// or non-positive `extent_m`/`depth_m`, out-of-range indices, and
+/// trailing partial triangles are skipped without panicking; a
+/// mesh with no qualifying edge is left unchanged.
+///
+/// Only the original triangles are considered — appended skirt
+/// triangles are never themselves skirted.
+pub fn add_border_skirts(data: &mut ChunkMeshData, extent_m: Vec3, depth_m: f32) {
+    if data.positions.is_empty()
+        || data.indices.is_empty()
+        || !depth_m.is_finite()
+        || depth_m <= 0.0
+        || !extent_m.x.is_finite()
+        || !extent_m.y.is_finite()
+        || !extent_m.z.is_finite()
+        || extent_m.x <= 0.0
+        || extent_m.y <= 0.0
+        || extent_m.z <= 0.0
+    {
+        return;
+    }
+    let pos_of = |data: &ChunkMeshData, idx: u32| data.positions.get(idx as usize).copied();
+
+    // Pass 1: index-edge triangle counts + positional edge info.
+    let mut index_counts: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut positional: HashMap<
+        ((i64, i64, i64), (i64, i64, i64)),
+        (usize, HashSet<(i32, i32, i32)>),
+    > = HashMap::new();
+    for tri in data.indices.chunks_exact(3) {
+        let (Some(pa), Some(pb), Some(pc)) = (
+            pos_of(data, tri[0]),
+            pos_of(data, tri[1]),
+            pos_of(data, tri[2]),
+        ) else {
+            continue;
+        };
+        let normal = skirt_triangle_normal(pa, pb, pc);
+        let tri_pos = [pa, pb, pc];
+        for e in 0..3 {
+            let (i, j) = (tri[e], tri[(e + 1) % 3]);
+            if i != j {
+                *index_counts.entry((i.min(j), i.max(j))).or_default() += 1;
+            }
+            let (ka, kb) = (
+                skirt_position_key(tri_pos[e]),
+                skirt_position_key(tri_pos[(e + 1) % 3]),
+            );
+            let key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            let entry = positional.entry(key).or_insert_with(|| (0, HashSet::new()));
+            entry.0 += 1;
+            entry.1.insert(normal);
+        }
+    }
+
+    // Pass 2: collect qualifying edges (first occurrence wins after
+    // positional dedup) in triangle scan order, oriented so that
+    // `down x edge` points along the outward normal — that makes
+    // both skirt triangles front-facing outward.
+    let mut candidates: Vec<(u32, u32, [f32; 3])> = Vec::new();
+    let mut seen_positional: HashSet<((i64, i64, i64), (i64, i64, i64))> = HashSet::new();
+    for tri in data.indices.chunks_exact(3) {
+        for e in 0..3 {
+            let (i, j) = (tri[e], tri[(e + 1) % 3]);
+            if i == j || index_counts.get(&(i.min(j), i.max(j))).copied() != Some(1) {
+                continue;
+            }
+            let (Some(pa), Some(pb)) = (pos_of(data, i), pos_of(data, j)) else {
+                continue;
+            };
+            // Horizontal component must be non-trivial (rule 3).
+            if (pb[0] - pa[0]).abs() <= SKIRT_PLANE_EPSILON_M
+                && (pb[2] - pa[2]).abs() <= SKIRT_PLANE_EPSILON_M
+            {
+                continue;
+            }
+            // Edges lying in the chunk's y planes are untouched (v1).
+            if (skirt_on_plane(pa[1], 0.0) && skirt_on_plane(pb[1], 0.0))
+                || (skirt_on_plane(pa[1], extent_m.y) && skirt_on_plane(pb[1], extent_m.y))
+            {
+                continue;
+            }
+            let Some(normal) = skirt_plane_normal(pa, pb, extent_m) else {
+                continue;
+            };
+            let (ka, kb) = (skirt_position_key(pa), skirt_position_key(pb));
+            let pos_key = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            // Rule 4: single-triangle positional edge, or a
+            // silhouette between differently-oriented faces.
+            match positional.get(&pos_key) {
+                Some((1, _)) => {}
+                Some((_, normals)) if normals.len() > 1 => {}
+                _ => continue,
+            }
+            if !seen_positional.insert(pos_key) {
+                continue;
+            }
+            // down x edge = (-(bz-az), 0, bx-ax) for down = (0,-1,0).
+            let cross = [-(pb[2] - pa[2]), 0.0, pb[0] - pa[0]];
+            let dot = cross[0] * normal[0] + cross[2] * normal[2];
+            if dot.abs() <= SKIRT_PLANE_EPSILON_M {
+                continue;
+            }
+            candidates.push(if dot < 0.0 {
+                (j, i, normal)
+            } else {
+                (i, j, normal)
+            });
+        }
+    }
+
+    // Pass 3: append one skirt quad per candidate. Top corners
+    // reuse the source vertex indices; bottom corners are new.
+    for (a_idx, b_idx, normal) in candidates {
+        let (Some(pa), Some(pb)) = (pos_of(data, a_idx), pos_of(data, b_idx)) else {
+            continue;
+        };
+        if data.positions.len() > u32::MAX as usize - 1 {
+            break;
+        }
+        let darkened = |idx: u32| {
+            let c = data
+                .colors
+                .get(idx as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            [
+                c[0] * SKIRT_DARKEN_FACTOR,
+                c[1] * SKIRT_DARKEN_FACTOR,
+                c[2] * SKIRT_DARKEN_FACTOR,
+                c[3],
+            ]
+        };
+        let (ca, cb) = (darkened(a_idx), darkened(b_idx));
+        let base = data.positions.len() as u32;
+        data.positions.push([pa[0], pa[1] - depth_m, pa[2]]);
+        data.positions.push([pb[0], pb[1] - depth_m, pb[2]]);
+        data.normals.push(normal);
+        data.normals.push(normal);
+        data.colors.push(ca);
+        data.colors.push(cb);
+        // (a, a', b) and (a', b', b): geometric normal = down x edge.
+        data.indices
+            .extend_from_slice(&[a_idx, base, b_idx, base, base + 1, b_idx]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Bevy layer
 // ---------------------------------------------------------------------------
@@ -446,15 +726,31 @@ fn visibility_range_for_band(band: LodBand, cfg: &ChunkStreamConfig) -> Visibili
 
 /// Mesh data for one chunk in the mesh category `band` calls for:
 /// decimated bands mesh a throwaway [`decimate_chunk`] grid over
-/// its own `[0, dims)` range (positions stay chunk-local, 0..4 m,
-/// and the entity scale of [`FAR_LOD_SCALE`] stretches them over
-/// the chunk); full bands mesh the shared grid directly. The
-/// decimated grid is never stored — collision/queries always read
-/// the full-res `WorldGrid`.
+/// its own `[0, dims)` range (positions stay chunk-local, 0..4 m
+/// for an interior chunk, and the entity scale of
+/// [`FAR_LOD_SCALE`] stretches them over the chunk) and append
+/// border skirts ([`add_border_skirts`]); full bands mesh the
+/// shared grid directly. The decimated grid is never stored —
+/// collision/queries always read the full-res `WorldGrid`.
 fn chunk_mesh_data(grid: &VoxelGrid, coord: IVec3, band: LodBand) -> ChunkMeshData {
     if band.uses_decimated_mesh() {
         let decimated = decimate_chunk(grid, coord);
-        mesh_chunk(&decimated, IVec3::ZERO, decimated.dims)
+        let mut data = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        // Skirt constants, derived from `mesh_chunk`'s output
+        // convention (chunk-local metres, `(pos - chunk_lo) *
+        // VOXEL_SIZE`, here with `chunk_lo = IVec3::ZERO` on the
+        // decimated grid): the local extent per axis is
+        // `dims * VOXEL_SIZE` — 16 * 0.25 = 4.0 m for an interior
+        // chunk, shorter on grid-edge chunks, which is why the
+        // extent is per-axis rather than a fixed 4.0. Depth is
+        // [`SKIRT_DEPTH_M`] pre-scale: the entity scale of 2.0
+        // stretches the 0.25 m local skirt to 0.5 m world, matching
+        // `FAR_LOD_SCALE`'s stretch of one decimated voxel. Skirt
+        // vertices only move `y` down, so the 0..4 m local bounds
+        // the `FAR_LOD_SCALE` transform relies on are preserved.
+        let extent_m = decimated.dims.as_vec3() * VOXEL_SIZE;
+        add_border_skirts(&mut data, extent_m, SKIRT_DEPTH_M);
+        data
     } else {
         let (min, max) = VoxelGrid::chunk_bounds(coord);
         mesh_chunk(grid, min, max)
@@ -1161,6 +1457,342 @@ mod tests {
                 .flatten()
                 .all(|c| (0.0..=8.0).contains(c)),
             "full mesh must stay within 0..8 m"
+        );
+    }
+
+    // --- Border skirt tests (pure, synthetic meshes) ---------------------
+    //
+    // Synthetic quads mirror `render::mesh_chunk`'s greedy output:
+    // unwelded, 4 fresh vertices per quad, two triangles per quad.
+
+    fn push_quad(
+        data: &mut ChunkMeshData,
+        corners: [[f32; 3]; 4],
+        colors: [[f32; 4]; 4],
+        normal: [f32; 3],
+    ) {
+        let base = data.positions.len() as u32;
+        for (p, c) in corners.iter().zip(colors.iter()) {
+            data.positions.push(*p);
+            data.normals.push(normal);
+            data.colors.push(*c);
+        }
+        data.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    fn white_quad(data: &mut ChunkMeshData, corners: [[f32; 3]; 4], normal: [f32; 3]) {
+        push_quad(data, corners, [[1.0, 1.0, 1.0, 1.0]; 4], normal);
+    }
+
+    #[test]
+    fn skirt_single_boundary_quad_on_x0_gets_one_outward_skirt() {
+        // One vertical quad on the x=0 plane (y 0..2, z 1..3) in a
+        // 4 m chunk. Its top edge (y=2, along z) is the only skirt
+        // candidate: the bottom edge sits on the y=0 plane
+        // (untouched in v1) and both side edges are vertical
+        // (extruding them down would be zero-area).
+        let mut data = ChunkMeshData::default();
+        push_quad(
+            &mut data,
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 3.0],
+                [0.0, 2.0, 3.0],
+                [0.0, 2.0, 1.0],
+            ],
+            [
+                [1.0, 0.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0, 0.5],
+                [0.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 0.25],
+            ],
+            [-1.0, 0.0, 0.0],
+        );
+        add_border_skirts(&mut data, Vec3::splat(4.0), 0.25);
+
+        assert_eq!(data.positions.len(), 6, "+2 skirt bottom verts");
+        assert_eq!(data.indices.len(), 12, "original 2 tris + 2 skirt tris");
+        // Bottom verts hang 0.25 below the top edge endpoints...
+        let at = |pos: [f32; 3]| {
+            data.positions
+                .iter()
+                .zip(data.colors.iter())
+                .zip(data.normals.iter())
+                .find_map(|((p, c), n)| (*p == pos).then_some((*c, *n)))
+                .unwrap_or_else(|| panic!("no vertex at {pos:?}"))
+        };
+        // ...at z=1 (source colour white, alpha preserved) and
+        // z=3 (source colour blue), darkened by SKIRT_DARKEN_FACTOR.
+        let (c1, n1) = at([0.0, 1.75, 1.0]);
+        let (c3, n3) = at([0.0, 1.75, 3.0]);
+        assert_eq!(c1, [0.7, 0.7, 0.7, 0.25]);
+        assert_eq!(c3, [0.0, 0.0, 0.7, 1.0]);
+        assert_eq!(n1, [-1.0, 0.0, 0.0], "skirt normal faces -x (outward)");
+        assert_eq!(n3, [-1.0, 0.0, 0.0]);
+        // Skirt winding is front-facing outward (geometric normal -x).
+        let tri = &data.indices[6..9];
+        let (pa, pb, pc) = (
+            data.positions[tri[0] as usize],
+            data.positions[tri[1] as usize],
+            data.positions[tri[2] as usize],
+        );
+        let u = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let v = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let gx = u[1] * v[2] - u[2] * v[1];
+        assert!(
+            gx < 0.0,
+            "skirt triangle geometric normal x must be negative, got {gx}"
+        );
+    }
+
+    #[test]
+    fn skirt_interior_quad_is_unchanged() {
+        // Horizontal quad floating mid-chunk: no edge has both
+        // endpoints on a vertical boundary plane.
+        let mut data = ChunkMeshData::default();
+        white_quad(
+            &mut data,
+            [
+                [1.0, 2.0, 1.0],
+                [3.0, 2.0, 1.0],
+                [3.0, 2.0, 3.0],
+                [1.0, 2.0, 3.0],
+            ],
+            [0.0, 1.0, 0.0],
+        );
+        let before = (
+            data.positions.clone(),
+            data.normals.clone(),
+            data.colors.clone(),
+            data.indices.clone(),
+        );
+        add_border_skirts(&mut data, Vec3::splat(4.0), 0.25);
+        assert_eq!(data.positions, before.0);
+        assert_eq!(data.normals, before.1);
+        assert_eq!(data.colors, before.2);
+        assert_eq!(data.indices, before.3);
+    }
+
+    #[test]
+    fn skirt_unwelded_cube_skirts_only_chunk_plane_edges() {
+        // Closed cube (unwelded like greedy output) spanning
+        // x 0..2, y 1..3, z 0..2 inside a 4 m chunk: only its west
+        // (x=0) and south (z=0) edges lie on chunk boundary planes.
+        // Top/bottom perimeter edges on those planes qualify (2
+        // each); east/north cube edges at 2.0 do not; vertical
+        // corner edges are parallel to down. Top/side faces share
+        // positional perimeter edges with distinct indices, so
+        // positional dedup keeps exactly one skirt per edge: 4
+        // skirts total, not 8.
+        let mut data = ChunkMeshData::default();
+        white_quad(
+            &mut data,
+            [
+                [0.0, 3.0, 0.0],
+                [0.0, 3.0, 2.0],
+                [2.0, 3.0, 2.0],
+                [2.0, 3.0, 0.0],
+            ],
+            [0.0, 1.0, 0.0],
+        ); // top
+        white_quad(
+            &mut data,
+            [
+                [0.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [2.0, 1.0, 2.0],
+                [0.0, 1.0, 2.0],
+            ],
+            [0.0, -1.0, 0.0],
+        ); // bottom
+        white_quad(
+            &mut data,
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 2.0],
+                [0.0, 3.0, 2.0],
+                [0.0, 3.0, 0.0],
+            ],
+            [-1.0, 0.0, 0.0],
+        ); // west
+        white_quad(
+            &mut data,
+            [
+                [2.0, 1.0, 0.0],
+                [2.0, 3.0, 0.0],
+                [2.0, 3.0, 2.0],
+                [2.0, 1.0, 2.0],
+            ],
+            [1.0, 0.0, 0.0],
+        ); // east
+        white_quad(
+            &mut data,
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [2.0, 3.0, 0.0],
+                [2.0, 1.0, 0.0],
+            ],
+            [0.0, 0.0, -1.0],
+        ); // south
+        white_quad(
+            &mut data,
+            [
+                [0.0, 1.0, 2.0],
+                [2.0, 1.0, 2.0],
+                [2.0, 3.0, 2.0],
+                [0.0, 3.0, 2.0],
+            ],
+            [0.0, 0.0, 1.0],
+        ); // north
+        assert_eq!(data.positions.len(), 24);
+        add_border_skirts(&mut data, Vec3::splat(4.0), 0.25);
+
+        assert_eq!(data.positions.len(), 24 + 8, "4 skirts x 2 bottom verts");
+        assert_eq!(data.indices.len(), 36 + 24, "4 skirts x 2 tris x 3");
+        for normal in &data.normals[24..] {
+            assert!(
+                *normal == [-1.0, 0.0, 0.0] || *normal == [0.0, 0.0, -1.0],
+                "only west/south plane normals expected, got {normal:?}"
+            );
+        }
+        // Bottom verts hang below the cube's top (y=2.75) and bottom
+        // (y=0.75) west/south edges respectively.
+        let ys: Vec<f32> = data.positions[24..].iter().map(|p| p[1]).collect();
+        assert_eq!(ys.iter().filter(|&&y| y == 2.75).count(), 4);
+        assert_eq!(ys.iter().filter(|&&y| y == 0.75).count(), 4);
+    }
+
+    #[test]
+    fn skirt_stacked_coplanar_seam_gets_no_skirt() {
+        // Two stacked quads on x=0 (y 0..1 and 1..2) share the
+        // horizontal seam edge at y=1. Both triangles there face
+        // -x, so the seam is not a silhouette and gets no skirt;
+        // the top edge (y=2) gets the only skirt, the y=0 bottom
+        // edge is on the y plane (untouched in v1).
+        let mut data = ChunkMeshData::default();
+        white_quad(
+            &mut data,
+            [
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 3.0],
+                [0.0, 1.0, 3.0],
+                [0.0, 1.0, 1.0],
+            ],
+            [-1.0, 0.0, 0.0],
+        );
+        white_quad(
+            &mut data,
+            [
+                [0.0, 1.0, 1.0],
+                [0.0, 1.0, 3.0],
+                [0.0, 2.0, 3.0],
+                [0.0, 2.0, 1.0],
+            ],
+            [-1.0, 0.0, 0.0],
+        );
+        add_border_skirts(&mut data, Vec3::splat(4.0), 0.25);
+        assert_eq!(data.positions.len(), 8 + 2, "exactly one skirt (top edge)");
+        assert_eq!(data.indices.len(), 12 + 6);
+        assert!(data.positions[8..].iter().all(|p| p[1] == 1.75));
+    }
+
+    #[test]
+    fn skirt_empty_and_degenerate_meshes_are_noops() {
+        let mut empty = ChunkMeshData::default();
+        add_border_skirts(&mut empty, Vec3::splat(4.0), 0.25);
+        assert!(empty.is_empty() && empty.positions.is_empty());
+
+        // Trailing partial triangle / out-of-range index: skipped,
+        // no panic, nothing appended.
+        let mut junk = ChunkMeshData {
+            positions: vec![[0.0, 2.0, 1.0]],
+            normals: vec![[0.0, 1.0, 0.0]],
+            colors: vec![[1.0, 1.0, 1.0, 1.0]],
+            indices: vec![0, 99],
+        };
+        add_border_skirts(&mut junk, Vec3::splat(4.0), 0.25);
+        assert_eq!(junk.positions.len(), 1);
+        assert_eq!(junk.indices, vec![0, 99]);
+
+        // Non-positive depth / extent are no-ops.
+        let mut quad = ChunkMeshData::default();
+        white_quad(
+            &mut quad,
+            [
+                [0.0, 2.0, 1.0],
+                [0.0, 2.0, 3.0],
+                [2.0, 2.0, 3.0],
+                [2.0, 2.0, 1.0],
+            ],
+            [0.0, 1.0, 0.0],
+        );
+        for (extent, depth) in [(Vec3::splat(4.0), 0.0), (Vec3::ZERO, 0.25)] {
+            let mut copy = ChunkMeshData {
+                positions: quad.positions.clone(),
+                normals: quad.normals.clone(),
+                colors: quad.colors.clone(),
+                indices: quad.indices.clone(),
+            };
+            add_border_skirts(&mut copy, extent, depth);
+            assert_eq!(copy.positions.len(), quad.positions.len());
+            assert_eq!(copy.indices.len(), quad.indices.len());
+        }
+    }
+
+    #[test]
+    fn far_chunk_mesh_data_appends_border_skirts_at_call_site() {
+        // Origin voxel: decimates to one voxel at the decimated
+        // grid origin (local 0..0.25 m). Its top face's west/south
+        // edges lie on the x=0/z=0 planes => exactly 2 skirts.
+        let mut grid = VoxelGrid::empty(IVec3::splat(32));
+        grid.set(IVec3::ZERO, 7);
+        let decimated = decimate_chunk(&grid, IVec3::ZERO);
+        let raw = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        let skirted = chunk_mesh_data(&grid, IVec3::ZERO, LodBand::Far);
+        assert_eq!(skirted.positions.len(), raw.positions.len() + 4);
+        assert_eq!(skirted.indices.len(), raw.indices.len() + 12);
+        assert!(
+            skirted.positions[raw.positions.len()..]
+                .iter()
+                .all(|p| p[1] == 0.0)
+        );
+        // Near bands never skirt: identical vertex/index counts to
+        // the full-res mesh.
+        let full = mesh_chunk(&grid, IVec3::ZERO, IVec3::splat(CHUNK_SIZE));
+        let near = chunk_mesh_data(&grid, IVec3::ZERO, LodBand::Near);
+        assert_eq!(near.positions.len(), full.positions.len());
+        assert_eq!(near.indices.len(), full.indices.len());
+
+        // Far-corner voxel (31,0,31) -> decimated (15,0,15), local
+        // x/z reaching extent 4.0: east/north top edges skirt.
+        let mut grid = VoxelGrid::empty(IVec3::splat(32));
+        grid.set(IVec3::new(31, 0, 31), 7);
+        let decimated = decimate_chunk(&grid, IVec3::ZERO);
+        let raw = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        let skirted = chunk_mesh_data(&grid, IVec3::ZERO, LodBand::Far);
+        assert_eq!(skirted.positions.len(), raw.positions.len() + 4);
+        let appended = &skirted.positions[raw.positions.len()..];
+        assert!(appended.iter().any(|p| p[0] == 4.0 && p[1] == 0.0));
+        assert!(appended.iter().any(|p| p[2] == 4.0 && p[1] == 0.0));
+
+        // Partial edge chunk (grid 50 wide, chunk x=1 extent 18
+        // source voxels -> decimated dims x=9 -> local extent
+        // 2.25 m, not 4.0): a voxel at the chunk's max-x face must
+        // still skirt, proving the per-axis extent derivation.
+        let mut grid = VoxelGrid::empty(IVec3::new(50, 32, 32));
+        grid.set(IVec3::new(49, 0, 0), 7);
+        let coord = IVec3::new(1, 0, 0);
+        let decimated = decimate_chunk(&grid, coord);
+        assert_eq!(decimated.dims, IVec3::new(9, 16, 16));
+        let raw = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        let skirted = chunk_mesh_data(&grid, coord, LodBand::Far);
+        assert!(skirted.positions.len() > raw.positions.len());
+        assert!(
+            skirted.positions[raw.positions.len()..]
+                .iter()
+                .any(|p| p[0] == 2.25 && p[1] == 0.0)
         );
     }
 

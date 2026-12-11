@@ -317,9 +317,20 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    Far↔Beyond never remeshes, while full↔decimated transitions
    despawn+respawn (adopted upstream chunks included). Near/Mid
    keep full meshes, and the per-band cull range still applies on
-   top of the decimation. No skirts or cross-fade yet, so seams/
-   cracks remain possible at Far band boundaries (the plan.md LOD
-   rule's skirt/cross-fade clause is still unmet). Collision and
+   top of the decimation. Border skirts now mitigate vertical
+   border cracks at Far band boundaries: qualifying edges on a
+   decimated chunk's vertical (`x`/`z`) boundary planes are extruded
+   one decimated voxel down (0.25 m pre-scale, 0.5 m world after the
+   entity scale) with outward normals and colours darkened ×0.7
+   (`add_border_skirts` in `chunk_stream.rs`, applied only on the
+   decimated spawn path). Honest remaining limits: there is still
+   no cross-fade, edges on the chunk's top/bottom (`y`) planes are
+   not skirted in v1, and the horizontal surface offset against a
+   full-res neighbour remains — a decimated surface sits at
+   decimated-voxel steps, so the two surfaces can meet at
+   different heights (a visible step); skirts cover the vertical
+   gap below a boundary edge, they do not align the surfaces.
+   Collision and
    simulation are untouched: gameplay always queries the full-res
    grid — decimation is a throwaway render-time meshing input.
 5. Decide whether `build_test_map` should grow a validator-closed border
