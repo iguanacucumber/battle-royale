@@ -61,7 +61,7 @@ use shared::{
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [--json] [active|fixed|procedural|large400]
+usage: tools mapbench [--json] [active|fixed|procedural|large400|all]
   active      shared::build_active_map() (default; honors BR_MAP: \
 `procedural` selects the procedural map, anything else the fixed test map)
   fixed       shared::build_test_map(TEST_MAP_SEED)
@@ -69,7 +69,9 @@ usage: tools mapbench [--json] [active|fixed|procedural|large400]
 + shared::remap_mapgen_grid (same construction as BR_MAP=procedural)
   large400    shared::mapgen::generate_large_map(TEST_MAP_SEED as u64) \
 + shared::remap_mapgen_grid (1600x48x1600 voxels = 400x400 m; same \
-construction as BR_MAP=large400)";
+construction as BR_MAP=large400)
+  all         fixed + procedural sequentially (large400 excluded: run \
+it separately, it takes seconds and ~250 MB of grid)";
 
 /// Which grid to benchmark. `active` is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,6 +573,18 @@ fn duration_ms(d: Duration) -> String {
     format!("{:.1}", d.as_secs_f64() * 1000.0)
 }
 
+/// Kinds benched by the `all` CLI pseudo-kind, in order. Large400 is
+/// deliberately excluded (seconds of generation + ~250 MB grid); bench
+/// it explicitly with `large400`.
+pub fn bench_all_kinds() -> [MapKind; 2] {
+    [MapKind::Fixed, MapKind::Procedural]
+}
+
+/// Join per-map JSON objects into one JSON array document.
+pub fn render_json_array(objects: &[String]) -> String {
+    format!("[\n{}\n]", objects.join(",\n"))
+}
+
 /// `mapbench` subcommand entry point. `args` excludes the `mapbench`
 /// word. Returns the process exit code (0 ok, 2 usage).
 pub fn run_cli(args: &[String]) -> i32 {
@@ -587,6 +601,30 @@ pub fn run_cli(args: &[String]) -> i32 {
     if args.len() > 1 {
         eprintln!("mapbench: too many arguments\n{USAGE}");
         return 2;
+    }
+    if matches!(args.first().map(|s| s.as_str()), Some("all")) {
+        let kinds = bench_all_kinds();
+        if json {
+            let parts: Vec<String> = kinds
+                .iter()
+                .map(|&k| {
+                    let built = build_map(k);
+                    let stats = compute_stats(&built.grid);
+                    render_json(k, &built.source, &stats, built.generation)
+                })
+                .collect();
+            println!("{}", render_json_array(&parts));
+        } else {
+            for &k in &kinds {
+                let built = build_map(k);
+                let stats = compute_stats(&built.grid);
+                println!(
+                    "{}\n",
+                    render_report(k, &built.source, &stats, built.generation)
+                );
+            }
+        }
+        return 0;
     }
     let kind = match args.first().map(|s| MapKind::parse(s)) {
         None => MapKind::Active,
@@ -789,6 +827,19 @@ mod tests {
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
         assert!(report.contains("generate_test_map"), "{report}");
         assert!(report.contains("remap_mapgen_grid"), "{report}");
+    }
+
+    #[test]
+    fn bench_all_kinds_excludes_large400() {
+        assert_eq!(
+            bench_all_kinds(),
+            [MapKind::Fixed, MapKind::Procedural]
+        );
+        let arr = render_json_array(&["{\"a\": 1}".to_string(), "{\"b\": 2}".to_string()]);
+        assert!(arr.starts_with("[\n{"), "{arr}");
+        assert!(arr.contains("},\n{"), "{arr}");
+        assert!(arr.trim_end().ends_with(']'), "{arr}");
+        assert_eq!(render_json_array(&[]), "[\n\n]");
     }
 
     #[test]
