@@ -259,11 +259,17 @@ fn update_hud(
     });
 
     let ammo_line: Option<String> = refresh.then(|| {
-        if local.reloading > 0.0 {
+        let base = if local.reloading > 0.0 {
             format!("RELOADING {:.1}s", local.reloading)
         } else {
             format!("{} / ∞", local.ammo)
+        };
+        let mut line = format!("{}  {}", local.weapon.name, base);
+        if !local.interact_prompt.is_empty() {
+            line.push('\n');
+            line.push_str(&local.interact_prompt);
         }
+        line
     });
 
     let grapple_line: Option<String> = refresh.then(|| {
@@ -300,7 +306,7 @@ fn update_hud(
 
     let help_line: Option<String> = if hud.help_visible && refresh {
         Some(format!(
-            "move {:?}/{:?}/{:?}/{:?}  jump {:?}  slide {:?}  sprint {:?}\ngrapple RMB/{:?}  fire LMB  reload {:?}\nclick: lock mouse  Esc: unlock  {:?}: debug  {:?}: help",
+            "move {:?}/{:?}/{:?}/{:?}  jump {:?}  slide {:?}  sprint {:?}\ngrapple RMB/{:?}  fire LMB  reload {:?}\nweapons 1/2/3  Q: prev weapon  E: pick up loot\nclick: lock mouse  Esc: unlock  {:?}: debug  {:?}: help",
             bindings.forward,
             bindings.back,
             bindings.left,
