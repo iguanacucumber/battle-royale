@@ -1337,6 +1337,25 @@ mod tests {
     }
 
     #[test]
+    fn grapple_los_blocked_tolerance_boundary() {
+        // Blocked iff the fresh raycast hit lands more than one voxel
+        // (0.25 m) before the anchor: a hit exactly at dist-0.25 is
+        // NOT blocked (side-face anchor tolerance), one 0.01 m
+        // earlier is.
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let eye = Vec3::new(15.0, 2.62, 26.0);
+        // Wall face z=24.0 is 2.0 m from the eye. Anchor 2.25 m away:
+        // threshold dist-0.25 = 2.0, hit exactly at threshold.
+        assert!(!grapple_los_blocked(&w, eye, Vec3::new(15.0, 2.62, 23.75)));
+        // Anchor 2.26 m away: threshold 2.01 > hit 2.0 -> blocked.
+        assert!(grapple_los_blocked(&w, eye, Vec3::new(15.0, 2.62, 23.74)));
+        // Far anchor behind the wall is blocked (existing cancel path).
+        assert!(grapple_los_blocked(&w, eye, Vec3::new(15.0, 2.62, 20.0)));
+    }
+
+    #[test]
     fn sprint_reaches_sprint_speed_and_walk_is_slower() {
         let cfg = Config::default();
         let w = long_flat_world();
