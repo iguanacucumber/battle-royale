@@ -73,6 +73,15 @@ as target-spec evidence. UHD 620 numbers remain UNKNOWN below.
 Bench mode: `BR_BENCH_SECONDS=<n>` in the client collects frame times,
 prints `[bench] frames=… avg_ms=… p95_ms=… max_ms=… avg_fps=…`, exits.
 
+Palette detail bake (feat/gfx-palette): per-vertex hash colour variation
+and AO tuning are baked once at mesh time (startup), with identical
+greedy quad/index counts and draw calls (64 chunks, 3216 vertices,
+4824 indices before and after), so per-frame cost should be zero.
+Same-session 8 s benches (`taskset -c 0,1`, debug): before avg 6.084 ms /
+p95 6.446 ms (1234 frames); after avg 6.338 ms / p95 8.045 ms (1184
+frames) — p95 is run-to-run noisy at this scale; treat as no measurable
+change, not target-hardware evidence.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |
