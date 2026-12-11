@@ -535,10 +535,38 @@ pub fn remap_mapgen_grid(g: &mut VoxelGrid) {
     }
 }
 
-/// The live map for server, renderer and prediction: procedural when
-/// `BR_MAP=procedural`, else the fixed test map. Single seam so all
-/// three consumers always agree on one grid.
+/// Path from `BR_MAP_FILE` when set and non-empty: load the active map
+/// from that BRMP file instead of generating one. See [`build_active_map`].
+pub fn brmp_map_path() -> Option<String> {
+    std::env::var("BR_MAP_FILE").ok().filter(|v| !v.is_empty())
+}
+
+/// Decode BRMP bytes into the collision grid. Pure core of the
+/// `BR_MAP_FILE` path in [`build_active_map`]; never panics on malformed
+/// input (typed [`crate::map_format::MapFormatError`] instead).
+pub fn build_map_from_brmp_bytes(
+    bytes: &[u8],
+) -> Result<VoxelGrid, crate::map_format::MapFormatError> {
+    crate::map_format::decode_map(bytes)?.to_grid()
+}
+
+/// The live map for server, renderer and prediction: the BRMP file named
+/// by `BR_MAP_FILE` when set (takes precedence over `BR_MAP`), else the
+/// large/procedural generated map when `BR_MAP` selects it, else the
+/// fixed test map. Single seam so all three consumers always agree on
+/// one grid.
+///
+/// `BR_MAP_FILE` fails loudly (panic) on a missing/unreadable/invalid
+/// file: an env-selected map that silently fell back to a different
+/// grid per consumer would desync server and prediction.
 pub fn build_active_map() -> VoxelGrid {
+    if let Some(path) = brmp_map_path() {
+        let data = crate::map_format::load_map(&path)
+            .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: failed to load BRMP map: {e}"));
+        return data
+            .to_grid()
+            .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: invalid BRMP map: {e}"));
+    }
     if large_map_enabled() {
         let mut g = crate::mapgen::generate_large_map(TEST_MAP_SEED as u64);
         remap_mapgen_grid(&mut g);
@@ -555,6 +583,39 @@ pub fn build_active_map() -> VoxelGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brmp_bytes_round_trip_to_grid() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 3, 4));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(3, 0, 3), 3);
+        g.set(IVec3::new(1, 1, 1), 7);
+        g.set_no_grapple(IVec3::new(1, 1, 1), true);
+        let palette: Vec<[u8; 4]> = (0..8).map(|i| [(i * 30) as u8, 0, 0, 255]).collect();
+        let data =
+            crate::map_format::MapData::from_grid(&g, "test-brmp", palette, vec![[1.0, 2.0, 3.0]]);
+        let bytes = crate::map_format::encode_map(&data);
+        let back = build_map_from_brmp_bytes(&bytes).expect("valid BRMP must decode");
+        assert_eq!(back.dims, g.dims);
+        assert_eq!(back.voxels, g.voxels);
+        assert_eq!(back.no_grapple, g.no_grapple);
+    }
+
+    #[test]
+    fn brmp_bytes_reject_garbage_without_panic() {
+        assert!(build_map_from_brmp_bytes(b"").is_err());
+        assert!(build_map_from_brmp_bytes(b"NOPE....").is_err());
+        let mut g = VoxelGrid::empty(IVec3::new(4, 3, 4));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(3, 0, 3), 3);
+        let data = crate::map_format::MapData::from_grid(
+            &g,
+            "test-brmp",
+            vec![[0, 0, 0, 0]],
+            Vec::new(),
+        );
+        let bytes = crate::map_format::encode_map(&data);
+        let truncated = &bytes[..bytes.len() / 2];
+        assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
 
     #[test]
     fn chunk_helpers() {

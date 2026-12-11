@@ -28,7 +28,8 @@ pub use protocol::{
 };
 pub use voxel::{
     CHUNK_SIZE, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, WATER_PALETTE_ID, build_active_map,
-    build_test_map, large_map_enabled, procedural_map_enabled, remap_mapgen_grid,
+    build_map_from_brmp_bytes, build_test_map, brmp_map_path, large_map_enabled,
+    procedural_map_enabled, remap_mapgen_grid,
     remap_mapgen_palette,
 };
 pub use world::{RayHit, WorldQuery};
