@@ -3343,6 +3343,7 @@ mod tests {
     /// Build a history with `target` boxes at `line_pos` at t_line and at
     /// `away_pos` at t_away, then fire from `shooter_eye` along +X at the
     /// given server_time_estimate. Returns (outgoing, target health).
+    #[allow(clippy::too_many_arguments)] // test helper: flat position/time knobs at 2 call sites
     fn fire_with_history(
         sim: &mut ServerSim,
         shooter: u16,
@@ -3962,10 +3963,10 @@ mod tests {
         })
     }
 
-    fn weapon_state(
-        outs: &[Outgoing],
-        id: u16,
-    ) -> Option<(String, String, Vec<(String, u32, bool)>)> {
+    type WeaponSlotTuple = (String, u32, bool);
+    type WeaponStateTuple = (String, String, Vec<WeaponSlotTuple>);
+
+    fn weapon_state(outs: &[Outgoing], id: u16) -> Option<WeaponStateTuple> {
         outs.iter().rev().find_map(|o| match (&o.msg, o.to == id) {
             (
                 ServerMsg::Reliable(ReliableServerEvent::WeaponState {
@@ -4076,7 +4077,7 @@ mod tests {
         let id = ids[0];
         // Loot cycle with default_weapons: shotgun, sniper, smg, shotgun, ...
         let outs = pickup_to(&mut sim, id, 0); // shotgun
-        assert_eq!(pickup_result(&outs, id).unwrap().0, true);
+        assert!(pickup_result(&outs, id).unwrap().0);
         assert_eq!(ammo_of(&sim, id, "shotgun"), (6, false));
         // Drain the shotgun magazine, then pick up the duplicate shotgun.
         sim.players
@@ -4104,7 +4105,7 @@ mod tests {
         // Third slot: sniper. Fourth distinct weapon (smg): inventory full.
         let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
         let outs = pickup_to(&mut sim, id, 1); // sniper
-        assert_eq!(pickup_result(&outs, id).unwrap().0, true);
+        assert!(pickup_result(&outs, id).unwrap().0);
         assert_eq!(sim.player(id).unwrap().owned_weapons.len(), 3);
         assert_eq!(sim.player(id).unwrap().current_weapon, "sniper");
         let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
