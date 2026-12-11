@@ -3597,6 +3597,40 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_z_push_preserves_away_velocity() {
+        // Z-axis depenetration: overlapping the wall's south face
+        // by 0.2 m pushes straight back (+Z) to face+radius; the
+        // away-from-wall velocity is preserved (only ground-stop
+        // friction decays it this tick).
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(36, 4, 32), IVec3::new(43, 11, 39), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.2), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, 2.0);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        let want_vz = 2.0 * (-10.0 * dt).exp();
+        assert!(
+            (out.pos.z - (10.4 + want_vz * dt)).abs() < 1e-4,
+            "pos.z {} want {}",
+            out.pos.z,
+            10.4 + want_vz * dt
+        );
+        assert!(
+            (out.vel.z - want_vz).abs() < 1e-4,
+            "vel.z {} want {want_vz}",
+            out.vel.z
+        );
+        assert_eq!(out.pos.x, 10.0);
+        assert_eq!(out.pos.y, 1.0);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn depenetrate_no_free_candidate_leaves_position() {
         // Full-map ceiling overhead: every depenetration push
         // candidate lands in a solid (down into floor, sideways
