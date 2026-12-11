@@ -1282,6 +1282,41 @@ mod tests {
     }
 
     #[test]
+    fn validate_grapple_verdict_priorities() {
+        // Priority order in validate_grapple: Dead beats OnCooldown,
+        // and a positive cooldown_timer blocks even in Ready phase;
+        // with neither, an upward aim on flat ground is OutOfRange.
+        let cfg = Config::default();
+        let w = flat_world();
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::new(0.0, 1.0, 0.0);
+        inp.grapple_held = true;
+
+        let mut dead = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        dead.alive = false;
+        dead.grapple.phase = GrapplePhase::Cooldown;
+        dead.grapple.cooldown_timer = 5.0;
+        assert_eq!(
+            validate_grapple(&dead, &inp, &w, &cfg),
+            (GrappleVerdict::Dead, None)
+        );
+
+        let mut timed = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        timed.grapple.phase = GrapplePhase::Ready;
+        timed.grapple.cooldown_timer = 0.5;
+        assert_eq!(
+            validate_grapple(&timed, &inp, &w, &cfg),
+            (GrappleVerdict::OnCooldown, None)
+        );
+
+        let ready = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        assert_eq!(
+            validate_grapple(&ready, &inp, &w, &cfg),
+            (GrappleVerdict::OutOfRange, None)
+        );
+    }
+
+    #[test]
     fn sprint_reaches_sprint_speed_and_walk_is_slower() {
         let cfg = Config::default();
         let w = long_flat_world();
