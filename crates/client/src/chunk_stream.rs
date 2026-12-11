@@ -1,5 +1,6 @@
 //! Chunk streaming / culling / LOD management (plan.md RENDERING:
-//! VisibilityRange LOD, view distances Low 150 m).
+//! VisibilityRange LOD, preset view distances Low 150 m / Medium
+//! 250 m / High 400 m).
 //!
 //! # What upstream `render.rs` already does (rebased onto upstream main)
 //!
@@ -24,10 +25,14 @@
 //!
 //! - **Pure core** ([`ChunkStreamConfig`], [`chunk_coord_of`],
 //!   [`desired_chunks`], [`LodBand`], …): no Bevy types, unit-tested.
-//!   Defaults are plan-derived for the Low preset: 150 m view
-//!   distance = 19 chunks of 8 m (`CHUNK_SIZE * VOXEL_SIZE`), LOD
-//!   boundaries at 50/100/150 m, load→unload hysteresis of 2 chunks
-//!   (16 m), throttled checks every 0.25 s.
+//!   [`config_for_view_distance`] derives a config from a preset view
+//!   distance in metres (load radius = ceil(view / 8 m chunk),
+//!   unload = load + 2 chunks of hysteresis, LOD boundaries at
+//!   view/3, 2·view/3, view rounded to whole metres). At the Low
+//!   preset's 150 m that reproduces the original defaults exactly:
+//!   19 chunks, LOD 50/100/150 m, hysteresis 16 m, checks every
+//!   0.25 s. Non-finite, zero, or negative input falls back to
+//!   those 150 m Low defaults.
 //! - **Bevy layer** ([`install`]): a throttled `Update` system that
 //!   finds the world camera, computes its chunk, adopts the
 //!   statically-spawned upstream chunk entities (recognised by their
@@ -48,11 +53,19 @@
 //! named `chunk_<x>,<y>,<z>` per the slice brief; the adoption
 //! parser accepts both that and upstream's underscore form.
 //!
+//! The streaming config follows the active quality preset (see
+//! [`install`]): it is initialised from
+//! `render::QualitySettings::view_distance()` and kept in sync by a
+//! small observer system in this module whenever that resource's
+//! preset changes (adapter probe, F2 key, or the settings menu —
+//! upstream emits no preset-change signal, so the observer polls
+//! and compares). A preset switch therefore takes effect on the
+//! next throttled streaming pass (≤0.25 s).
+//!
 //! Known limits: LOD bands only cull via `VisibilityRange` — there
 //! is no downsampled-LOD mesh yet (all bands use the full-res real
 //! mesh; crossfade margins could be added by constructing
-//! `start_margin`/`end_margin` ranges). Config defaults follow the
-//! Low preset (150 m) and do not yet track runtime preset switches.
+//! `start_margin`/`end_margin` ranges).
 
 use std::collections::HashSet;
 
@@ -61,7 +74,7 @@ use bevy::prelude::*;
 use glam::{IVec3, Vec3};
 use shared::voxel::{CHUNK_SIZE, VOXEL_SIZE};
 
-use crate::render::{ChunkMaterial, RenderStats, WorldGrid, mesh_chunk};
+use crate::render::{ChunkMaterial, QualitySettings, RenderStats, WorldGrid, mesh_chunk};
 
 // ---------------------------------------------------------------------------
 // Pure core (no Bevy types)
@@ -71,8 +84,10 @@ use crate::render::{ChunkMaterial, RenderStats, WorldGrid, mesh_chunk};
 pub const CHUNK_WORLD_SIZE: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE;
 
 /// Streaming configuration. All radii/boundaries are in chunk units
-/// or metres as named; see field docs.
-#[derive(Debug, Clone, PartialEq)]
+/// or metres as named; see field docs. Held as a [`Resource`] so the
+/// preset observer ([`sync_config_from_preset`]) can update it at
+/// runtime when the active quality preset changes.
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub struct ChunkStreamConfig {
     /// Spawn chunks in columns within this XZ radius (chunk units)
     /// of the camera chunk. Default 19 (= 152 m at the chunk edge,
@@ -95,18 +110,54 @@ pub struct ChunkStreamConfig {
     pub check_interval_s: f32,
 }
 
+/// View distance (m) of the Low quality preset
+/// (`shared::config::PresetTable::view_distance_m` for
+/// `QualityPreset::Low`); the fallback for invalid input and the
+/// [`ChunkStreamConfig::default`] derivation point.
+pub const LOW_VIEW_DISTANCE_M: f32 = 150.0;
+
+/// Load→unload hysteresis in chunks (× [`CHUNK_WORLD_SIZE`] = 16 m).
+const HYSTERESIS_CHUNKS: i32 = 2;
+
+/// Derive a streaming config from a preset view distance in metres
+/// (plan.md quality preset table: Low 150 m / Medium 250 m /
+/// High 400 m — the values of
+/// `render::QualitySettings::view_distance()`):
+///
+/// | view (m) | load | unload | LOD boundaries (m) |
+/// |---|---|---|---|
+/// | 150 | 19 | 21 | [50, 100, 150] |
+/// | 250 | 32 | 34 | [83, 167, 250] |
+/// | 400 | 50 | 52 | [133, 267, 400] |
+///
+/// Load radius is `ceil(view / CHUNK_WORLD_SIZE)` chunks, unload is
+/// load + [`HYSTERESIS_CHUNKS`], and LOD boundaries are
+/// `[round(view/3), round(2·view/3), view]`. At 150 m this
+/// reproduces the original Low defaults exactly.
+///
+/// Non-finite (NaN/±∞), zero, or negative input falls back to the
+/// 150 m Low defaults ([`LOW_VIEW_DISTANCE_M`]) rather than
+/// producing a degenerate (zero/negative-radius) config.
+pub fn config_for_view_distance(view_distance_m: f32) -> ChunkStreamConfig {
+    let view = if view_distance_m.is_finite() && view_distance_m > 0.0 {
+        view_distance_m
+    } else {
+        LOW_VIEW_DISTANCE_M
+    };
+    let load_radius_chunks = ((view / CHUNK_WORLD_SIZE).ceil() as i32).max(1);
+    ChunkStreamConfig {
+        load_radius_chunks,
+        unload_radius_chunks: load_radius_chunks + HYSTERESIS_CHUNKS,
+        lod_distances_m: [(view / 3.0).round(), (2.0 * view / 3.0).round(), view],
+        hysteresis_m: HYSTERESIS_CHUNKS as f32 * CHUNK_WORLD_SIZE, // 16 m
+        check_interval_s: 0.25,
+    }
+}
+
 impl Default for ChunkStreamConfig {
     fn default() -> Self {
         // Plan-derived Low-preset defaults: 150 m view distance.
-        let load_radius_chunks = (150.0 / CHUNK_WORLD_SIZE).ceil() as i32; // 19
-        let hysteresis_chunks = 2;
-        Self {
-            load_radius_chunks,
-            unload_radius_chunks: load_radius_chunks + hysteresis_chunks,
-            lod_distances_m: [50.0, 100.0, 150.0],
-            hysteresis_m: hysteresis_chunks as f32 * CHUNK_WORLD_SIZE, // 16 m
-            check_interval_s: 0.25,
-        }
+        config_for_view_distance(LOW_VIEW_DISTANCE_M)
     }
 }
 
@@ -291,12 +342,17 @@ struct StreamState {
     /// caching them avoids re-meshing air every tick. The world
     /// grid is static in v1, so this never needs invalidation.
     empty_chunks: HashSet<IVec3>,
+    /// Config the last completed pass ran with. A preset-driven
+    /// config change forces every managed chunk's `VisibilityRange`
+    /// to be refreshed on the next pass, even when its `LodBand`
+    /// enum is unchanged (the band's metre range moved).
+    last_config: Option<ChunkStreamConfig>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_chunks(
     time: Res<Time>,
-    cfg: Local<ChunkStreamConfig>,
+    cfg: Option<Res<ChunkStreamConfig>>,
     mut state: Local<StreamState>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -308,6 +364,10 @@ fn stream_chunks(
     managed: Query<(Entity, &ChunkCoord, Option<&VisibilityRange>)>,
     unadopted: Query<(Entity, &Name), Without<ChunkCoord>>,
 ) {
+    // Config resource (kept in sync with the active quality preset
+    // by `sync_config_from_preset`); fall back to the Low defaults
+    // if `install` somehow has not run yet.
+    let cfg = cfg.as_deref().cloned().unwrap_or_default();
     if state.elapsed_s == 0.0 {
         // First run (Local default 0.0): treat as overdue so
         // upstream's Startup chunks are adopted immediately.
@@ -331,12 +391,17 @@ fn stream_chunks(
         .map(|t| t.translation());
     let Some(camera_pos) = camera_pos else { return };
     state.elapsed_s = 0.0;
+    // Preset-driven config change since the last completed pass?
+    // Forces a VisibilityRange refresh below even where a chunk's
+    // LodBand enum is unchanged but its metre range moved.
+    let config_changed = state.last_config.as_ref() != Some(&cfg);
 
     let center = chunk_coord_of(camera_pos);
     let mut loaded: HashSet<IVec3> = HashSet::new();
 
     // 1) Existing managed chunks: despawn beyond unload radius,
-    //    refresh VisibilityRange when the LOD band changes.
+    //    refresh VisibilityRange when the LOD band changes (or the
+    //    whole config changed with the preset since the last pass).
     for (entity, cc, range) in managed.iter() {
         let dist_chunks = chunk_distance_xz(cc.coord, center);
         if cfg.should_unload(dist_chunks) {
@@ -349,7 +414,7 @@ fn stream_chunks(
         loaded.insert(cc.coord);
         let dist_m = (chunk_center_world(cc.coord) - camera_pos).length();
         let band = cfg.lod_for_distance(dist_m);
-        if band != cc.lod || range.is_none() {
+        if band != cc.lod || range.is_none() || config_changed {
             commands.entity(entity).insert((
                 ChunkCoord {
                     coord: cc.coord,
@@ -436,16 +501,71 @@ fn stream_chunks(
             }
         }
     }
+    state.last_config = Some(cfg);
+}
+
+/// Keep the [`ChunkStreamConfig`] resource in step with the active
+/// quality preset. Upstream emits no preset-change signal: the
+/// preset is mutated in place on the `QualitySettings` resource by
+/// render's adapter probe and F2 handler and by the settings menu,
+/// so this observer polls it every frame (chained before
+/// [`stream_chunks`]) and rewrites the config only when the derived
+/// value actually changes. The throttle interval is preserved
+/// across preset switches. Effect latency: the observer updates
+/// the resource within a frame; `stream_chunks` applies it on its
+/// next throttled pass (≤ `check_interval_s`).
+fn sync_config_from_preset(
+    quality: Option<Res<QualitySettings>>,
+    cfg: Option<ResMut<ChunkStreamConfig>>,
+) {
+    let Some(quality) = quality else { return };
+    let Some(mut cfg) = cfg else { return };
+    let view_distance_m = quality.view_distance();
+    let mut next = config_for_view_distance(view_distance_m);
+    next.check_interval_s = cfg.check_interval_s;
+    if *cfg != next {
+        info!(
+            "chunk_stream: preset view_distance={:.0}m -> load_radius {}->{} chunks, unload_radius {}->{} chunks, lod {:?} m",
+            view_distance_m,
+            cfg.load_radius_chunks,
+            next.load_radius_chunks,
+            cfg.unload_radius_chunks,
+            next.unload_radius_chunks,
+            next.lod_distances_m,
+        );
+        *cfg = next;
+    }
 }
 
 /// Wiring entry point (see docs/CONTRACTS.md):
 /// `chunk_stream::install(&mut app);` — call after
 /// `render::install(&mut app)` so `WorldGrid` exists.
+///
+/// The `ChunkStreamConfig` resource is initialised from the
+/// currently active preset when `QualitySettings` is already
+/// inserted (the `main.rs` wiring order: render before
+/// chunk_stream); otherwise it falls back to the Low defaults.
+/// That initial value is provisional — `render::install` inserts
+/// the Medium default, after which the adapter probe, the menu's
+/// persisted-settings apply (menu installs after this module in
+/// `main.rs`), F2, or the settings menu can all change the preset
+/// — so [`sync_config_from_preset`] re-derives it from
+/// `QualitySettings::view_distance()` every frame, chained before
+/// [`stream_chunks`]. No `render.rs` accessor was needed:
+/// `QualitySettings::view_distance()` already exists.
 pub fn install(app: &mut App) {
-    app.add_systems(Update, stream_chunks);
-    let cfg = ChunkStreamConfig::default();
+    let initial_view_distance_m = app
+        .world_mut()
+        .get_resource_mut::<QualitySettings>()
+        .map(|q| q.view_distance());
+    let cfg = initial_view_distance_m
+        .map(config_for_view_distance)
+        .unwrap_or_default();
+    app.insert_resource(cfg.clone());
+    app.add_systems(Update, (sync_config_from_preset, stream_chunks).chain());
     info!(
-        "chunk_stream: load_radius={} chunks ({} m), unload_radius={} chunks, hysteresis={:.0} m, lod={:?} m, check={:.2} s",
+        "chunk_stream: preset view_distance={:.0} m, load_radius={} chunks ({} m), unload_radius={} chunks, hysteresis={:.0} m, lod={:?} m, check={:.2} s",
+        cfg.lod_distances_m[2],
         cfg.load_radius_chunks,
         cfg.load_radius_chunks * CHUNK_WORLD_SIZE as i32,
         cfg.unload_radius_chunks,
@@ -576,6 +696,58 @@ mod tests {
         // Plan-derived Low defaults.
         assert_eq!(cfg.load_radius_chunks, 19); // ceil(150/8)
         assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
+    }
+
+    #[test]
+    fn config_for_view_distance_150_reproduces_low_defaults_exactly() {
+        let cfg = config_for_view_distance(150.0);
+        assert_eq!(cfg, ChunkStreamConfig::default());
+        assert_eq!(cfg.load_radius_chunks, 19); // ceil(150/8)
+        assert_eq!(cfg.unload_radius_chunks, 21);
+        assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
+        assert_eq!(cfg.hysteresis_m, 16.0);
+        assert_eq!(cfg.check_interval_s, 0.25);
+    }
+
+    #[test]
+    fn config_for_view_distance_250_medium() {
+        let cfg = config_for_view_distance(250.0);
+        assert_eq!(cfg.load_radius_chunks, 32); // ceil(250/8)
+        assert_eq!(cfg.unload_radius_chunks, 34);
+        // round(250/3)=83, round(2*250/3)=167, far = view.
+        assert_eq!(cfg.lod_distances_m, [83.0, 167.0, 250.0]);
+        assert_eq!(cfg.hysteresis_m, 16.0);
+        assert_eq!(cfg.check_interval_s, 0.25);
+    }
+
+    #[test]
+    fn config_for_view_distance_400_high() {
+        let cfg = config_for_view_distance(400.0);
+        assert_eq!(cfg.load_radius_chunks, 50); // ceil(400/8)
+        assert_eq!(cfg.unload_radius_chunks, 52);
+        // round(400/3)=133, round(2*400/3)=267, far = view.
+        assert_eq!(cfg.lod_distances_m, [133.0, 267.0, 400.0]);
+        assert_eq!(cfg.hysteresis_m, 16.0);
+        assert_eq!(cfg.check_interval_s, 0.25);
+    }
+
+    #[test]
+    fn config_for_view_distance_invalid_falls_back_to_low() {
+        let low = ChunkStreamConfig::default();
+        for view in [
+            0.0,
+            -1.0,
+            -250.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(
+                config_for_view_distance(view),
+                low,
+                "invalid view {view} must fall back to Low defaults"
+            );
+        }
     }
 
     #[test]

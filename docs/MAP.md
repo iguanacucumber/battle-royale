@@ -22,8 +22,8 @@ PRs #27–#81 added the mapbench/mapcheck/vox JSON, atomic-write and
 shared-counter series. BRMP embedded spawns are the live
 `BR_MAP_FILE` spawn source behind the shared seam (this change; see
 Remaining gaps). Still in flight: streaming config following the
-quality preset. Nothing below claims that has landed — check the PR
-list.
+quality preset (see item 4 below). Nothing below claims that has
+landed — check the PR list.
 
 ## What already exists on main (not changed here, except where noted)
 
@@ -206,8 +206,16 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 3. Replace the interim dump reader with BRMP (landed in PR #13); keep
    exact-length validation so format drift fails loudly.
 4. ~~Close the streaming gap~~ landed in PR #76 (camera-relative
-   spawn/despawn + `VisibilityRange` LOD bands in `chunk_stream.rs`).
-   Remaining: streaming config following the quality preset (in
-   flight) and downsampled far-LOD meshes (bands cull only today).
+   spawn/despawn + `VisibilityRange` LOD bands in `chunk_stream.rs`,
+   one draw call per spawned chunk). The streaming config now
+   follows the active quality preset's view distance
+   (`config_for_view_distance`: Low 150 m → load 19 / unload 21
+   chunks, LOD [50, 100, 150] m; Medium 250 m → 32 / 34,
+   [83, 167, 250] m; High 400 m → 50 / 52, [133, 267, 400] m) and
+   tracks runtime preset switches (adapter probe, F2, settings
+   menu) via a `QualitySettings` observer in `chunk_stream`,
+   taking effect on the next throttled streaming pass (≤0.25 s).
+   Remaining: downsampled far-LOD meshes (bands cull only today —
+   no downsampled-LOD meshes yet).
 5. Decide whether `build_test_map` should grow a validator-closed border
    or stay a dev arena with the border check off.
