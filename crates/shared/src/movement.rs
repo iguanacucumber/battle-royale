@@ -1167,6 +1167,39 @@ mod tests {
         assert_eq!(step(&s0, &inp, f32::INFINITY, &w, &cfg), at_cap);
     }
 
+    #[test]
+    fn sanitized_clamps_components_and_repairs_nonfinite() {
+        // Per-component |.|<=1 clamp (not magnitude normalize); seq
+        // and buttons pass through untouched.
+        let mut inp = PlayerInput::neutral(7);
+        inp.move_vec = Vec2::new(2.0, -3.0);
+        inp.jump = true;
+        let s = inp.sanitized();
+        assert_eq!(s.move_vec, Vec2::new(1.0, -1.0));
+        assert_eq!(s.seq, 7);
+        assert!(s.jump);
+        // Finite diagonals are kept as-is (no normalize step).
+        inp.move_vec = Vec2::new(0.5, 0.5);
+        assert_eq!(inp.sanitized().move_vec, Vec2::new(0.5, 0.5));
+        // Infinity clamps to the bound first and stays finite;
+        // any NaN component zeroes the whole vector.
+        inp.move_vec = Vec2::new(f32::INFINITY, 0.5);
+        assert_eq!(inp.sanitized().move_vec, Vec2::new(1.0, 0.5));
+        inp.move_vec = Vec2::new(f32::NAN, 0.5);
+        assert_eq!(inp.sanitized().move_vec, Vec2::ZERO);
+        // Aim: zero/tiny/non-finite fall back to NEG_Z, else normalized.
+        inp.move_vec = Vec2::ZERO;
+        inp.aim_dir = Vec3::ZERO;
+        assert_eq!(inp.sanitized().aim_dir, Vec3::NEG_Z);
+        inp.aim_dir = Vec3::new(1e-4, 0.0, 0.0);
+        assert_eq!(inp.sanitized().aim_dir, Vec3::NEG_Z);
+        inp.aim_dir = Vec3::NAN;
+        assert_eq!(inp.sanitized().aim_dir, Vec3::NEG_Z);
+        inp.aim_dir = Vec3::new(3.0, 4.0, 0.0);
+        let a = inp.sanitized().aim_dir;
+        assert!((a.x - 0.6).abs() < 1e-6 && (a.y - 0.8).abs() < 1e-6 && a.z == 0.0);
+    }
+
     fn fake_input(i: u32, _cfg: &Config) -> PlayerInput {
         PlayerInput {
             seq: i,
