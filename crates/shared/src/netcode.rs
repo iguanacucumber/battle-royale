@@ -1255,6 +1255,40 @@ mod tests {
         assert_eq!(b.len(), MAX_SNAPSHOT_SAMPLES);
     }
 
+    #[test]
+    fn snapshot_interp_delay_exact_sample_and_clamps_before_first() {
+        let cfg = crate::config::Config::default();
+        let interp_s = cfg.interp_delay_ms / 1000.0;
+        let tick_dt = cfg.tick_dt();
+        let mut b = SnapshotBuffer::new();
+        // First sample carries a velocity so backward extrapolation, if it
+        // existed, would move the result visibly negative; the code instead
+        // clamps to the first position (netcode.rs sample_at).
+        b.push(0.0, Vec3::ZERO, Vec3::X);
+        b.push(interp_s, Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO);
+        // Render time exactly one interp delay past a sample lands sampled
+        // time exactly on that sample, at both ends of the window.
+        let at_first = b.sample_at(interp_s, interp_s).unwrap();
+        assert_eq!(at_first, Vec3::ZERO, "delay lands exactly on first sample");
+        let at_last = b.sample_at(interp_s + interp_s, interp_s).unwrap();
+        assert_eq!(
+            at_last,
+            Vec3::new(10.0, 0.0, 0.0),
+            "delay lands exactly on last sample"
+        );
+        // One tick earlier: sampled time is one tick before the first
+        // sample, so it clamps to the first position (no extrapolation).
+        let before_first = b.sample_at(interp_s - tick_dt, interp_s).unwrap();
+        assert!(
+            before_first.length() < 1e-4,
+            "one tick before first clamps to it, got {before_first}"
+        );
+        // A negative interp delay is clamped to zero (.max(0.0)): sampling
+        // at the midpoint time returns the midpoint position.
+        let mid = b.sample_at(interp_s * 0.5, -interp_s).unwrap();
+        assert_eq!(mid, Vec3::new(5.0, 0.0, 0.0));
+    }
+
     // --------------------------------------------------------------- ClockSync
 
     #[test]
@@ -1323,6 +1357,98 @@ mod tests {
         assert!((h.rewind_time(10.0, 9.9, 0.250) - 9.9).abs() < 1e-6);
         // Future render time clamps to now.
         assert!((h.rewind_time(10.0, 10.5, 0.250) - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lag_comp_rewind_exact_max_and_one_tick_beyond() {
+        let cfg = crate::config::Config::default();
+        let tick_dt = cfg.tick_dt();
+        let max_rewind_s = cfg.max_rewind_ms / 1000.0;
+        let now = 10.0;
+        let boundary_t = now - max_rewind_s;
+        let older_t = boundary_t - tick_dt;
+        let older_box = vec![(7u16, Vec3::new(1.0, 0.0, 0.0), Vec3::ONE)];
+        let boundary_box = vec![(7u16, Vec3::new(2.0, 0.0, 0.0), Vec3::ONE)];
+        let now_box = vec![(7u16, Vec3::new(3.0, 0.0, 0.0), Vec3::ONE)];
+        let mut h = LagCompHistory::new();
+        h.push(older_t, older_box.clone());
+        h.push(boundary_t, boundary_box.clone());
+        h.push(now, now_box);
+        assert_eq!(h.len(), 3);
+
+        // Exactly max_rewind old: the clamp leaves the time untouched and
+        // at() (latest sample at or before t) returns the boundary sample.
+        let exact = h.rewind_time(now, boundary_t, max_rewind_s);
+        assert_eq!(exact, boundary_t, "exactly at max rewind is not clamped");
+        assert_eq!(h.at(exact).unwrap(), &boundary_box);
+
+        // One tick beyond max_rewind: clamped back to the boundary time,
+        // so it still selects the boundary sample even though the older
+        // sample is retained in the 1 s history.
+        let beyond_render = boundary_t - tick_dt;
+        let clamped = h.rewind_time(now, beyond_render, max_rewind_s);
+        assert_eq!(clamped, boundary_t, "one tick beyond clamps to boundary");
+        assert_eq!(
+            h.at(clamped).unwrap(),
+            &boundary_box,
+            "clamped rewind selects the boundary sample, not the older one"
+        );
+        // The older sample is reachable only without the clamp.
+        assert_eq!(h.at(beyond_render).unwrap(), &older_box);
+    }
+
+    #[test]
+    fn lag_comp_prune_exact_window_and_one_tick_beyond() {
+        let cfg = crate::config::Config::default();
+        let tick_dt = cfg.tick_dt();
+        let oldest_box = vec![(1u16, Vec3::new(1.0, 0.0, 0.0), Vec3::ONE)];
+        let boundary_box = vec![(1u16, Vec3::new(2.0, 0.0, 0.0), Vec3::ONE)];
+        let newest_box = vec![(1u16, Vec3::new(3.0, 0.0, 0.0), Vec3::ONE)];
+        let mut h = LagCompHistory::new();
+        h.push(0.0, oldest_box.clone());
+        // Newest is exactly LAG_COMP_WINDOW_S past the oldest: the retain
+        // predicate is `newest - st <= window` (inclusive), so it stays.
+        h.push(LAG_COMP_WINDOW_S, boundary_box.clone());
+        assert_eq!(h.len(), 2, "sample exactly one window old is retained");
+        assert_eq!(h.at(0.0).unwrap(), &oldest_box);
+        assert_eq!(h.samples[0].0, 0.0);
+
+        // One tick beyond the window: the oldest is pruned, the sample
+        // that was exactly on the boundary is now one tick old and stays.
+        h.push(LAG_COMP_WINDOW_S + tick_dt, newest_box.clone());
+        assert_eq!(h.len(), 2, "sample one tick past the window is pruned");
+        assert_eq!(h.samples[0].0, LAG_COMP_WINDOW_S);
+        assert!(h.at(0.0).is_none(), "pruned sample no longer selectable");
+        assert_eq!(h.at(LAG_COMP_WINDOW_S).unwrap(), &boundary_box);
+        assert_eq!(h.at(LAG_COMP_WINDOW_S + tick_dt).unwrap(), &newest_box);
+    }
+
+    #[test]
+    fn lag_comp_cap_evicts_oldest_on_121st_push() {
+        // Spacing keeps the whole run inside the 1 s window (span 0.5 s),
+        // isolating the MAX_LAG_COMP_SAMPLES cap from the time prune.
+        let step = LAG_COMP_WINDOW_S / (2.0 * MAX_LAG_COMP_SAMPLES as f32);
+        let mk_box = |i: usize| vec![(1u16, Vec3::new(i as f32, 0.0, 0.0), Vec3::ONE)];
+        let mut h = LagCompHistory::new();
+        for i in 0..MAX_LAG_COMP_SAMPLES {
+            h.push(i as f32 * step, mk_box(i));
+        }
+        assert_eq!(h.len(), MAX_LAG_COMP_SAMPLES);
+        assert_eq!(h.at(0.0).unwrap(), &mk_box(0));
+
+        // 121st push evicts the oldest to hold the cap.
+        h.push(
+            MAX_LAG_COMP_SAMPLES as f32 * step,
+            mk_box(MAX_LAG_COMP_SAMPLES),
+        );
+        assert_eq!(h.len(), MAX_LAG_COMP_SAMPLES);
+        assert_eq!(h.samples[0].0, step);
+        assert!(h.at(0.0).is_none(), "oldest evicted by the cap");
+        assert_eq!(h.at(step).unwrap(), &mk_box(1));
+        assert_eq!(
+            h.at(MAX_LAG_COMP_SAMPLES as f32 * step).unwrap(),
+            &mk_box(MAX_LAG_COMP_SAMPLES)
+        );
     }
 
     #[test]
