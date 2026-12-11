@@ -569,6 +569,36 @@ mod tests {
     }
 
     #[test]
+    fn maxed_ack_exact_byte_length_and_roundtrip() {
+        // Worst-case AckState: every varint field at its maximum.
+        // Derivation (mirroring snapshot_worst_case_* below: signed
+        // zigzag LEB128, u8/bool fixed single byte in postcard):
+        // tag 1 + Ack variant 1 + last_seq u32::MAX varint 5 +
+        // pos_cm zigzag varints 5+5+5 (i32::MAX -> zigzag 4294967294,
+        // i32::MIN -> 4294967295, i32::MAX again) + vel_q zigzag
+        // varints 3+3+3 (i16::MAX -> 65534, i16::MIN -> 65535,
+        // i16::MAX) + yaw_q u16::MAX varint 3 +
+        // move_state/grapple_phase/health/shield fixed 1 each = 4 +
+        // alive bool 1 = 39 bytes total.
+        let ack = ServerMsg::Ack(AckState {
+            last_seq: u32::MAX,
+            pos_cm: [i32::MAX, i32::MIN, i32::MAX],
+            vel_q: [i16::MAX, i16::MIN, i16::MAX],
+            yaw_q: u16::MAX,
+            move_state: u8::MAX,
+            grapple_phase: u8::MAX,
+            health: u8::MAX,
+            shield: u8::MAX,
+            alive: true,
+        });
+        let bytes = encode_server(&ack);
+        assert_eq!(bytes.len(), 39);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 1); // Ack variant index
+        assert_eq!(decode_server(&bytes).unwrap(), ack);
+    }
+
+    #[test]
     fn snapshot_worst_case_at_max_players_within_budget() {
         // Worst-case single-snapshot size at the entity cap. The server
         // admits at most `Config::max_players` concurrent players
