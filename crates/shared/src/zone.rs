@@ -261,6 +261,44 @@ mod tests {
     }
 
     #[test]
+    fn stage3_shrink_settles_to_target_then_holds() {
+        // Stage-3 settled plateau (cf. stage-2 settle/hold):
+        // stage 3 starts at 270 s, target is max(200 * 0.75^3, 5)
+        // = 84.375, prev_radius is 112.5, and at 270 + 45 = 315 s
+        // progress has clamped at 1.0 so current == target; it
+        // then holds until stage 4 at 360 s.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 315.0);
+        assert_eq!(z.stage, 3);
+        assert!(
+            (z.target_radius - 84.375).abs() < 0.01,
+            "target {} want ~84.375",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 84.375).abs() < 0.05,
+            "current {} want ~84.375",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=345, before stage 4 at 360 s
+        assert_eq!(z.stage, 3);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 20.0); // 5 * (1 + 3)
+    }
+
+    #[test]
     fn large_dt_advances_multiple_stages() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
