@@ -2236,6 +2236,128 @@ mod tests {
         assert_eq!(QualityChoice::Auto.to_preset(), None);
     }
 
+    // --- Producer side of the chunk_stream preset-sync chain -------------
+    //
+    // `chunk_stream::sync_config_from_preset` reads the shared
+    // `QualitySettings` resource; these tests prove the menu producers
+    // mutate that same resource (not a copy/local). Driving a real
+    // click headless would need `spawn_menu` (Assets<Image>, the
+    // UiButton/picking plugins and a PrimaryWindow), so instead we
+    // enqueue the exact `PendingAction` a click/keypress produces and
+    // run the real `handle_menu_action` system `install` registers:
+    // mouse clicks set it in `observe_action` (wired to
+    // `MenuAction::Quality(1)` by `setting_row` for the Quality row)
+    // and keyboard Enter/Right/Left set it in `menu_keyboard` via
+    // `action_for(Settings, 0, dir)`; `handle_menu_action` consumes it.
+    #[test]
+    fn menu_quality_action_mutates_shared_quality_settings_to_high() {
+        let dir = std::env::temp_dir().join(format!(
+            "br-menu-preset-test-{}-quality-high",
+            std::process::id()
+        ));
+        let path = dir.join("settings.ron");
+
+        let mut app = App::new();
+        // Exactly what render::install inserts (Medium default, probe
+        // unresolved) - the same resource sync_config_from_preset reads.
+        app.insert_resource(QualitySettings::default());
+        app.insert_resource(MenuState {
+            screen: MenuScreen::Settings,
+            ..Default::default()
+        });
+        app.insert_resource(UserSettings {
+            persisted: PersistedSettings {
+                quality: QualityChoice::Medium,
+                ..Default::default()
+            },
+            path,
+        });
+        // Medium.cycle(1) == High: the +1 step a Quality-row click enqueues.
+        app.insert_resource(PendingAction(Some(MenuAction::Quality(1))));
+        app.insert_resource(RuntimeSync::default());
+        app.add_systems(Update, handle_menu_action);
+
+        let before = app
+            .world()
+            .get_resource::<QualitySettings>()
+            .expect("QualitySettings inserted");
+        assert_eq!(before.preset, QualityPreset::Medium);
+        assert_eq!(before.view_distance(), 250.0);
+
+        app.update();
+
+        let q = app
+            .world()
+            .get_resource::<QualitySettings>()
+            .expect("QualitySettings inserted")
+            .clone();
+        assert_eq!(q.preset, QualityPreset::High);
+        assert_eq!(q.view_distance(), 400.0);
+        assert_eq!(
+            q.view_distance(),
+            shared::quality_preset(QualityPreset::High).view_distance_m
+        );
+        // Explicit choice pins the adapter probe off and resets AA/scale
+        // to the High defaults (handle_menu_action Quality arm).
+        assert!(q.adapter_resolved);
+        assert_eq!(
+            q.aa_mode,
+            crate::render::default_aa_for_preset(QualityPreset::High)
+        );
+        assert_eq!(
+            q.render_scale,
+            shared::quality_preset(QualityPreset::High).render_scale
+        );
+
+        let user = app
+            .world()
+            .get_resource::<UserSettings>()
+            .expect("UserSettings inserted");
+        assert_eq!(user.persisted.quality, QualityChoice::High);
+        assert_eq!(
+            app.world().get_resource::<PendingAction>().unwrap().0,
+            None,
+            "action must be consumed"
+        );
+        let sync = app
+            .world()
+            .get_resource::<RuntimeSync>()
+            .expect("RuntimeSync inserted");
+        assert_eq!(sync.snapshot, Some(quality_snapshot(&q)));
+        assert!(!sync.settle_pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_high_quality_choice_applies_to_shared_quality_settings() {
+        // The startup producer: menu::install loads UserSettings and
+        // applies it via get_resource_mut::<QualitySettings>() +
+        // apply_quality_choice. Reproduce that exact call against the
+        // world resource render::install inserted.
+        let mut app = App::new();
+        app.insert_resource(QualitySettings::default());
+        let persisted = PersistedSettings {
+            quality: QualityChoice::High,
+            ..Default::default()
+        };
+        if let Some(mut q) = app.world_mut().get_resource_mut::<QualitySettings>() {
+            apply_quality_choice(&mut q, &persisted);
+        }
+        let q = app
+            .world()
+            .get_resource::<QualitySettings>()
+            .expect("QualitySettings inserted");
+        assert_eq!(q.preset, QualityPreset::High);
+        assert_eq!(q.view_distance(), 400.0);
+        assert_eq!(
+            q.view_distance(),
+            shared::quality_preset(QualityPreset::High).view_distance_m
+        );
+        // Pinned so render's adapter probe cannot overwrite it.
+        assert!(q.adapter_resolved);
+    }
+
     #[test]
     fn aa_choice_cycle_matches_aamode_next() {
         for c in [
