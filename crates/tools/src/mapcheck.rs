@@ -17,6 +17,7 @@
 //! (with a warning) above [`MAX_REACHABILITY_VOXELS`] cells.
 
 use glam::{IVec3, Vec3};
+use shared::WorldQuery as _;
 use shared::VoxelGrid;
 use shared::map_format::{MAP_MAGIC, MapData, MapFormatError};
 
@@ -78,7 +79,8 @@ pub struct MapValidationConfig {
     /// Default 25.0 (plan grapple range). No line-of-sight modelling.
     pub grapple_range_m: f32,
     /// Warn per spawn when fewer than this many exposed, grappleable
-    /// solid voxels lie within `grapple_range_m` of the spawn feet cell.
+    /// solid voxels within `grapple_range_m` are raycast-reachable from
+    /// eye height (feet + 1.62 m).
     /// Default 100 — far below what open terrain provides (thousands),
     /// so this only fires in genuine anchor deserts (e.g. a spawn sealed
     /// in no-grapple material). 0 disables the check.
@@ -323,11 +325,13 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
 
     // -- grapple anchor coverage -------------------------------------------
     // Per spawn: count exposed solids that are grappleable (not tagged
-    // no-grapple) within grapple range. "Exposed" = at least one of the 6
-    // neighbours is non-solid or outside the grid (outside counts as open,
-    // matching the headroom/border rules; the implicit y<0 floor is not
-    // modelled). Heuristic only: no raycast/LOS reachability, so anchors
-    // behind walls count too.
+    // no-grapple) within grapple range AND reachable by a straight DDA
+    // raycast from eye height (feet + 1.62 m, matching PlayerState
+    // eye_pos) to the anchor cell centre — the first voxel the ray hits
+    // must be the anchor itself (within one voxel of slack for the
+    // centre-vs-face offset). Counting stops at the configured minimum,
+    // so healthy spawns only pay for ~min raycasts. Grapple arcs and
+    // mantle are not modelled. "Exposed" = [`VoxelGrid::is_exposed`].
     if !spawns.is_empty()
         && cfg.min_grapple_anchors_per_spawn > 0
         && cfg.grapple_range_m.is_finite()
@@ -354,26 +358,52 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
             if !in_bounds(grid, cell) {
                 continue; // already reported as SpawnOutOfBounds
             }
-            let count = anchors
-                .iter()
-                .filter(|a| {
-                    let d = **a - cell;
-                    d.x.abs() <= range_vox
-                        && d.y.abs() <= range_vox
-                        && d.z.abs() <= range_vox
-                        && (d.x as i64 * d.x as i64 + d.y as i64 * d.y as i64 + d.z as i64 * d.z as i64)
-                            <= range2
-                })
-                .count();
+            let eye = *spawn + Vec3::new(0.0, 1.62, 0.0);
+            let mut count = 0usize;
+            for a in &anchors {
+                if count >= cfg.min_grapple_anchors_per_spawn {
+                    break;
+                }
+                let d = *a - cell;
+                let in_range = d.x.abs() <= range_vox
+                    && d.y.abs() <= range_vox
+                    && d.z.abs() <= range_vox
+                    && (d.x as i64 * d.x as i64
+                        + d.y as i64 * d.y as i64
+                        + d.z as i64 * d.z as i64)
+                        <= range2;
+                if !in_range {
+                    continue;
+                }
+                let target = Vec3::new(
+                    (*a).x as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                    (*a).y as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                    (*a).z as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                );
+                let to = target - eye;
+                let dist = to.length();
+                if dist == 0.0 || dist > cfg.grapple_range_m {
+                    continue;
+                }
+                let reachable = match grid.raycast(eye, to, dist) {
+                    Some(hit) => {
+                        hit.voxel == *a || hit.dist >= dist - shared::voxel::VOXEL_SIZE
+                    }
+                    None => false,
+                };
+                if reachable {
+                    count += 1;
+                }
+            }
             if count < cfg.min_grapple_anchors_per_spawn {
                 issues.push(MapIssue {
                     severity: Severity::Warning,
                     kind: MapIssueKind::SparseGrappleAnchors,
                     voxel: Some(cell),
                     message: format!(
-                        "spawn {i} at {spawn:?} (cell {cell:?}) has only {count} exposed grappleable \
-                         solids within {:.0} m (min {}); grapple anchors need reachable \
-                         non-NoGrapple surfaces",
+                        "spawn {i} at {spawn:?} (cell {cell:?}) has only {count} reachable exposed \
+                         grappleable solids within {:.0} m (min {}); grapple anchors need \
+                         raycast-reachable non-NoGrapple surfaces",
                         cfg.grapple_range_m, cfg.min_grapple_anchors_per_spawn
                     ),
                 });
@@ -1209,6 +1239,37 @@ mod tests {
             .iter()
             .find(|i| i.kind == MapIssueKind::SparseGrappleAnchors)
             .expect("expected SparseGrappleAnchors");
+        assert_eq!(sparse.severity, Severity::Warning);
+        assert_eq!(sparse.voxel, Some(IVec3::new(8, 1, 8)));
+    }
+
+    #[test]
+    fn anchors_behind_no_grapple_ring_are_unreachable() {
+        // Spawn sealed inside a full-height no-grapple ring (radius 3,
+        // spawn column left empty): anchors exist beyond the ring, but
+        // every raycast from the eye hits the ring first.
+        let mut g = arena();
+        for dz in -3..=3 {
+            for dx in -3..=3 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                for y in 0..g.dims.y {
+                    let v = IVec3::new(8 + dx, y, 8 + dz);
+                    g.set(v, 1);
+                    g.set_no_grapple(v, true);
+                }
+            }
+        }
+        let issues = validate_map(
+            &g,
+            &[spawn_at(IVec3::new(8, 1, 8))],
+            &MapValidationConfig::default(),
+        );
+        let sparse = issues
+            .iter()
+            .find(|i| i.kind == MapIssueKind::SparseGrappleAnchors)
+            .expect("expected SparseGrappleAnchors behind the ring");
         assert_eq!(sparse.severity, Severity::Warning);
         assert_eq!(sparse.voxel, Some(IVec3::new(8, 1, 8)));
     }

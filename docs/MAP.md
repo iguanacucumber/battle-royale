@@ -71,7 +71,7 @@ Defaults: `spawn_headroom_voxels = 8`, `max_no_grapple_ratio = 0.5`,
 | `SpawnLowHeadroom` | Error | Solid within the first 8 voxels (2 m; capsule is 1.8 m) from the feet cell upward; cells above the grid top are open sky |
 | `BorderOpen` | Error | Every perimeter column solid for all `y in [0, min(8, dims.y))` — continuous 2 m wall stack from `y=0`; one summarised issue |
 | `ExcessNoGrapple` | Warning | No-grapple solids / all solids > 0.5 (global ratio only) |
-| `SparseGrappleAnchors` | Warning | Per spawn: exposed grappleable solids (non-solid or out-of-grid neighbour) within `grapple_range_m` (default 25 m) of the feet cell < `min_grapple_anchors_per_spawn` (default 100). Heuristic — anchors behind walls count; no raycast/LOS reachability modelled, and the check is skipped for non-positive/non-finite range or a zero minimum |
+| `SparseGrappleAnchors` | Warning | Per spawn: exposed grappleable solids within `grapple_range_m` (default 25 m) of the feet cell that are raycast-reachable from eye height (feet + 1.62 m; first DDA hit must be the anchor) < `min_grapple_anchors_per_spawn` (default 100, counting stops there). Grapple arcs/mantle not modelled; skipped for non-positive/non-finite range or a zero minimum |
 | `UnreachableVoid` | Warning | Non-solid cells reached by neither the 6-neighbourhood BFS from the first spawn nor a BFS from boundary cells (fully enclosed air); one summarised issue. Skipped with a warning above 64M cells |
 | `FloatingVoxel` | Warning | Columns whose lowest solid is above `y=0`; one summarised issue (heuristic — intended floating platforms false-positive) |
 
@@ -144,10 +144,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    `mapgen::spawn_points`); unifying them behind the active-map seam is
    in flight, since spawn #0 must stay identical on server and client in
    both modes.
-3. **Grapple coverage is a count, not reachability**: the per-spawn
-   anchor-density warning above landed, but whether those anchors are
-   actually reachable by a grapple ray (line of sight within 25 m of
-   each spawn) is still not modelled.
+3. **Grapple coverage is straight-line reachability only**: the
+   per-spawn warning now counts raycast-reachable anchors from eye
+   height, but grapple arcs, pull dynamics and mantle are not modelled.
 4. **Border rule vs. test-map-style maps**: retune `BORDER_WALL_VOXELS`
    or disable per-map if a future map intentionally relies on zone-only
    containment.
