@@ -315,6 +315,15 @@ impl MapData {
 /// will be rejected by [`decode_map`]. Encoding is canonical (maximal RLE
 /// runs, zero no-grapple padding as stored, cm-quantized points), so
 /// `encode_map(&decode_map(x)?) == x` for valid canonical `x`.
+/// Validating encode: [`MapData::validate`] first, then [`encode_map`].
+/// For callers holding bytes who would rather get a typed error than
+/// write a file `decode_map` will later reject (`save_map` already
+/// validates before writing).
+pub fn try_encode_map(data: &MapData) -> Result<Vec<u8>, MapFormatError> {
+    data.validate()?;
+    Ok(encode_map(data))
+}
+
 pub fn encode_map(data: &MapData) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&MAP_MAGIC);
@@ -886,6 +895,26 @@ mod tests {
         // Stored count (3) disagrees with the dims product (2).
         let bytes = raw_map_bytes([2, 1, 1], 3, &[(3, 1)], &[0b11]);
         assert_eq!(decode_map(&bytes), Err(MapFormatError::InvalidLength));
+    }
+
+    #[test]
+    fn try_encode_map_validates_first() {
+        let mut bad = sample_map();
+        bad.palette = vec![[1, 2, 3, 4]; 257];
+        assert_eq!(
+            try_encode_map(&bad),
+            Err(MapFormatError::PaletteTooLarge(257))
+        );
+        let mut bad = sample_map();
+        bad.spawn_points = vec![[f32::INFINITY, 0.0, 0.0]];
+        assert_eq!(try_encode_map(&bad), Err(MapFormatError::NonFinitePoint));
+        // Valid data encodes exactly like encode_map and round-trips
+        // (cm-exact spawns so quantization is lossless).
+        let mut good = sample_map();
+        good.spawn_points = vec![[0.0, 0.25, -1.23]];
+        let bytes = try_encode_map(&good).unwrap();
+        assert_eq!(bytes, encode_map(&good));
+        assert_eq!(decode_map(&bytes).unwrap(), good);
     }
 
     #[test]
