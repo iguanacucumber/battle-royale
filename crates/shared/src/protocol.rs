@@ -1394,6 +1394,21 @@ mod tests {
     }
 
     #[test]
+    fn weapon_state_empty_exact_bytes() {
+        // Reliable(WeaponState): server tag + Reliable variant (4) +
+        // WeaponState variant (13) + empty equipped len + empty
+        // previous len + empty slots vec len = [2, 4, 13, 0, 0, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::WeaponState {
+            equipped: String::new(),
+            previous: String::new(),
+            slots: vec![],
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 13, 0, 0, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
