@@ -46,6 +46,16 @@
 //!   chunk streaming load/unload/LOD state machine (see the stream-sim
 //!   section below; tools cannot import the client crate, so the
 //!   `chunk_stream.rs` formulas are mirrored by hand with citations).
+//!   The positional sim needs only grid dims, so explicit kinds
+//!   (`fixed`/`procedural`/`large400`, and `all`) run dims-only via
+//!   [`sim_dims_for_kind`] — no grid is built (large400 avoids its
+//!   ~246 MB / seconds-long generation just to learn its chunk grid).
+//!   Positional results are identical to the grid path (same dims give
+//!   the same chunk grid); the grid path's nonempty-chunk ground truth
+//!   is therefore absent there and reported as null/skipped (see
+//!   [`StreamSimGridReport`]). Only `active` builds its grid in
+//!   stream-sim mode (env/BRMP selection has no dims const) and so
+//!   reports ground truth.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -53,7 +63,9 @@ use std::time::{Duration, Instant};
 use glam::{IVec3, Vec3};
 use shared::map_format::{MapData, encode_map};
 use shared::voxel::{ActiveMapKind, build_map_for_kind};
-use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid, build_active_map, procedural_map_enabled};
+use shared::{
+    CHUNK_SIZE, TEST_MAP_DIMS, VOXEL_SIZE, VoxelGrid, build_active_map, procedural_map_enabled,
+};
 
 /// Map name used for the BRMP size estimate (fixed so sizes are
 /// comparable across maps; see module docs).
@@ -67,7 +79,10 @@ usage: tools mapbench [--json] [--chunks|--stream-sim] [active|fixed|procedural|
   --stream-sim headless positional simulation of the client chunk
               streamer (load/unload hysteresis + LOD bands) along a
               centre-row camera path; combinable with `--json`, not
-              with `--chunks`; `all` runs fixed+procedural sequentially
+              with `--chunks`; `all` runs fixed+procedural sequentially.
+              Explicit kinds (fixed/procedural/large400/`all`) are
+              dims-only (no grid built; nonempty ground truth reported
+              as null/skipped); `active` builds its grid
   active      shared::build_active_map() (default; honors BR_MAP_FILE, \
 then BR_MAP=large400/procedural, else the fixed test map)
   fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
@@ -596,7 +611,11 @@ pub fn render_json_array(objects: &[String]) -> String {
 //   category (client lines 603-615, 725-736), so positional
 //   managed/decimated counts are upper bounds on spawned entities;
 //   [`stream_sim_for_grid`] reports the nonempty-chunk ground truth
-//   (the count `per_chunk_stats` keeps) alongside for comparison.
+//   (the count `per_chunk_stats` keeps) alongside for comparison. The
+//   dims-only path ([`stream_sim_for_dims`], used for explicit kinds)
+//   cannot know it without building the grid, so it reports it as
+//   null/skipped (`None`); positional counts are unaffected because
+//   they depend only on the chunk grid derived from the same dims.
 // - Category changes are counted (`category_changes`) but do not fold
 //   into spawn/despawn churn: the client despawn+respawn in the same
 //   pass (lines 597-628) keeps the chunk managed, so load/unload
@@ -972,35 +991,98 @@ pub fn stream_sim_camera_path(grid_dims: IVec3) -> Vec<IVec3> {
     (0..chunks.x).map(|x| IVec3::new(x, y, z)).collect()
 }
 
-/// Stream-sim over one real grid: positional sim along
+/// Grid dims for stream-simming `kind` without building its grid.
+/// The positional sim needs only the chunk grid derived from these
+/// dims, so explicit kinds answer from the same shared constants
+/// [`build_map_for_kind`] generates from:
+///
+/// - `Fixed` -> [`TEST_MAP_DIMS`] (`build_test_map`),
+/// - `Procedural` -> `shared::mapgen::MAP_DIMS` (`generate_test_map`),
+/// - `Large400` -> `shared::mapgen::LARGE_MAP_DIMS`
+///   (`generate_large_map`).
+///
+/// `Active` returns `None`: its grid is selected by env (`BR_MAP_FILE`
+/// / `BR_MAP`) at build time and has no dims const, so stream-sim on
+/// `active` must build the grid via [`build_map`] (and can therefore
+/// report nonempty ground truth). Pure: no env reads, no allocation
+/// beyond the returned dims.
+pub fn sim_dims_for_kind(kind: MapKind) -> Option<IVec3> {
+    match kind {
+        MapKind::Fixed => Some(TEST_MAP_DIMS),
+        MapKind::Procedural => Some(shared::mapgen::MAP_DIMS),
+        MapKind::Large400 => Some(shared::mapgen::LARGE_MAP_DIMS),
+        MapKind::Active => None,
+    }
+}
+
+/// Report-header source label for the dims-only stream-sim path of
+/// `kind` (`None` for `Active`, which builds its grid instead). Names
+/// the dims const the sim sized itself from, so the report never
+/// claims a grid was built when none was.
+pub fn sim_dims_source_label(kind: MapKind) -> Option<&'static str> {
+    match kind {
+        MapKind::Fixed => Some("shared::TEST_MAP_DIMS (dims-only; no grid built)"),
+        MapKind::Procedural => Some("shared::mapgen::MAP_DIMS (dims-only; no grid built)"),
+        MapKind::Large400 => Some("shared::mapgen::LARGE_MAP_DIMS (dims-only; no grid built)"),
+        MapKind::Active => None,
+    }
+}
+
+/// Stream-sim over one grid's dims: positional sim along
 /// [`stream_sim_camera_path`], plus ground-truth chunk totals.
-/// `nonempty_chunks` is `nonempty_chunk_count`, which keeps exactly
-/// the chunks `per_chunk_stats` keeps (see `compute_stats`) without
-/// per-chunk face counting, so large400 stays cheap.
+/// `nonempty_chunks` is `Some(nonempty_chunk_count(grid))` — the count
+/// `per_chunk_stats` keeps (see `compute_stats`), without per-chunk
+/// face counting. See [`stream_sim_for_dims`] for the grid-free
+/// variant; both share one core, so positional results for the same
+/// dims are identical and only the ground-truth field differs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSimGridReport {
     pub chunks_dims: IVec3,
     pub total_chunks: u64,
-    pub nonempty_chunks: u64,
+    /// Nonempty-chunk ground truth from a built grid
+    /// ([`stream_sim_for_grid`]), or `None` on the dims-only path
+    /// ([`stream_sim_for_dims`]), where knowing it would require
+    /// building the grid the path exists to avoid. Rendered as
+    /// `null`/skipped; every other field is present on both paths.
+    pub nonempty_chunks: Option<u64>,
     pub path: Vec<IVec3>,
     pub result: StreamSimResult,
 }
 
-/// Build the [`StreamSimGridReport`] for `grid` under `cfg`.
-pub fn stream_sim_for_grid(grid: &VoxelGrid, cfg: &StreamSimConfig) -> StreamSimGridReport {
-    let chunks_dims = VoxelGrid::chunks_for_dims(grid.dims);
+fn stream_sim_report_for_dims(
+    grid_dims: IVec3,
+    cfg: &StreamSimConfig,
+    nonempty_chunks: Option<u64>,
+) -> StreamSimGridReport {
+    let chunks_dims = VoxelGrid::chunks_for_dims(grid_dims);
     let total_chunks = (chunks_dims.x.max(0) as u64)
         * (chunks_dims.y.max(0) as u64)
         * (chunks_dims.z.max(0) as u64);
-    let path = stream_sim_camera_path(grid.dims);
+    let path = stream_sim_camera_path(grid_dims);
     let result = simulate_stream_path(&path, chunks_dims, cfg);
     StreamSimGridReport {
         chunks_dims,
         total_chunks,
-        nonempty_chunks: nonempty_chunk_count(grid),
+        nonempty_chunks,
         path,
         result,
     }
+}
+
+/// Build the [`StreamSimGridReport`] for `grid` under `cfg` (grid
+/// path: reports nonempty ground truth).
+pub fn stream_sim_for_grid(grid: &VoxelGrid, cfg: &StreamSimConfig) -> StreamSimGridReport {
+    stream_sim_report_for_dims(grid.dims, cfg, Some(nonempty_chunk_count(grid)))
+}
+
+/// Build the [`StreamSimGridReport`] for raw `grid_dims` under `cfg`
+/// without any grid existing (dims-only path, used for explicit kinds
+/// via [`sim_dims_for_kind`]): the positional sim is identical to
+/// [`stream_sim_for_grid`] on a grid of the same dims, but
+/// `nonempty_chunks` is `None` (null/skipped in reports) because the
+/// ground truth cannot be known without building the grid.
+pub fn stream_sim_for_dims(grid_dims: IVec3, cfg: &StreamSimConfig) -> StreamSimGridReport {
+    stream_sim_report_for_dims(grid_dims, cfg, None)
 }
 
 fn stream_sim_lod_list(cfg: &StreamSimConfig) -> String {
@@ -1044,13 +1126,15 @@ pub fn render_stream_sim_text(
         }
         _ => out.push_str("path: empty (no chunks)\n"),
     }
+    // Ground truth exists only on the grid path; dims-only explicit
+    // kinds report null/skipped (see StreamSimGridReport).
+    let nonempty = match report.nonempty_chunks {
+        Some(n) => format!("{n} (ground truth)"),
+        None => "null (skipped: dims-only, no grid built)".to_string(),
+    };
     out.push_str(&format!(
-        "chunks_dims: {} x {} x {} total_chunks={} nonempty_chunks={} (ground truth)\n",
-        report.chunks_dims.x,
-        report.chunks_dims.y,
-        report.chunks_dims.z,
-        report.total_chunks,
-        report.nonempty_chunks,
+        "chunks_dims: {} x {} x {} total_chunks={} nonempty_chunks={nonempty}\n",
+        report.chunks_dims.x, report.chunks_dims.y, report.chunks_dims.z, report.total_chunks,
     ));
     for (i, s) in r.steps.iter().enumerate() {
         out.push_str(&format!(
@@ -1100,6 +1184,9 @@ pub fn render_stream_sim_text(
 
 /// Render one stream-sim report as a JSON object (see `--json`):
 /// config, per-step array, and summary aggregates. Pure (no I/O).
+/// `nonempty_chunks` is a number on the grid path (`active`) and
+/// `null` on the dims-only path (explicit kinds) — the key is always
+/// present, so the schema is unchanged apart from that nullable field.
 pub fn render_stream_sim_json(
     kind: MapKind,
     source: &str,
@@ -1132,6 +1219,11 @@ pub fn render_stream_sim_json(
         })
         .collect::<Vec<_>>()
         .join(",\n");
+    // Nullable ground truth: number on the grid path, null dims-only.
+    let nonempty_chunks = match report.nonempty_chunks {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
     format!(
         "{{\n\
          \x20 \"map\": \"{}\",\n\
@@ -1157,7 +1249,7 @@ pub fn render_stream_sim_json(
         report.chunks_dims.y,
         report.chunks_dims.z,
         report.total_chunks,
-        report.nonempty_chunks,
+        nonempty_chunks,
         cfg.lod_distances_m[2],
         cfg.load_radius_chunks,
         cfg.unload_radius_chunks,
@@ -1183,6 +1275,28 @@ pub fn render_stream_sim_json(
         r.final_beyond,
         r.final_visible,
     )
+}
+
+/// `(source, report)` for stream-sim on `kind`: explicit kinds run
+/// dims-only via [`sim_dims_for_kind`] (no grid built, ground truth
+/// null/skipped, source labels the dims const); `Active` builds its
+/// grid via [`build_map`] (env selection has no dims const) and reports
+/// ground truth. Positional results are identical either way (shared
+/// core in [`stream_sim_report_for_dims`]).
+fn stream_sim_source_and_report(
+    kind: MapKind,
+    cfg: &StreamSimConfig,
+) -> (String, StreamSimGridReport) {
+    if let Some(dims) = sim_dims_for_kind(kind) {
+        let source = sim_dims_source_label(kind)
+            .expect("explicit kinds have a dims source label")
+            .to_string();
+        (source, stream_sim_for_dims(dims, cfg))
+    } else {
+        let built = build_map(kind);
+        let report = stream_sim_for_grid(&built.grid, cfg);
+        (built.source, report)
+    }
 }
 
 /// `mapbench` subcommand entry point. `args` excludes the `mapbench`
@@ -1221,25 +1335,22 @@ pub fn run_cli(args: &[String]) -> i32 {
         if stream_sim_mode {
             // `all` loops fixed+procedural sequentially (like the
             // totals report); `--chunks` is the only single-kind mode.
+            // Both kinds are explicit, so each runs dims-only (no grid
+            // built; ground truth null/skipped).
             let cfg = StreamSimConfig::default();
             if json {
                 let parts: Vec<String> = kinds
                     .iter()
                     .map(|&k| {
-                        let built = build_map(k);
-                        let report = stream_sim_for_grid(&built.grid, &cfg);
-                        render_stream_sim_json(k, &built.source, &report, &cfg)
+                        let (source, report) = stream_sim_source_and_report(k, &cfg);
+                        render_stream_sim_json(k, &source, &report, &cfg)
                     })
                     .collect();
                 println!("{}", render_json_array(&parts));
             } else {
                 for &k in &kinds {
-                    let built = build_map(k);
-                    let report = stream_sim_for_grid(&built.grid, &cfg);
-                    println!(
-                        "{}\n",
-                        render_stream_sim_text(k, &built.source, &report, &cfg)
-                    );
+                    let (source, report) = stream_sim_source_and_report(k, &cfg);
+                    println!("{}\n", render_stream_sim_text(k, &source, &report, &cfg));
                 }
             }
             return 0;
@@ -1274,23 +1385,20 @@ pub fn run_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let built = build_map(kind);
     if stream_sim_mode {
+        // Explicit kinds are dims-only (helper decides; `active`
+        // builds). Checked before build_map so no grid is built just
+        // to learn its dims.
         let cfg = StreamSimConfig::default();
-        let report = stream_sim_for_grid(&built.grid, &cfg);
+        let (source, report) = stream_sim_source_and_report(kind, &cfg);
         if json {
-            println!(
-                "{}",
-                render_stream_sim_json(kind, &built.source, &report, &cfg)
-            );
+            println!("{}", render_stream_sim_json(kind, &source, &report, &cfg));
         } else {
-            println!(
-                "{}",
-                render_stream_sim_text(kind, &built.source, &report, &cfg)
-            );
+            println!("{}", render_stream_sim_text(kind, &source, &report, &cfg));
         }
         return 0;
     }
+    let built = build_map(kind);
     if chunks_mode {
         let chunks = per_chunk_stats(&built.grid);
         if json {
@@ -1796,14 +1904,16 @@ mod tests {
         assert_eq!(r.peak_decimated, 0);
         assert_eq!(r.final_visible, r.final_managed);
         // Ground truth: same nonempty count per_chunk_stats reports,
-        // and positional managed is an upper bound over it.
-        assert_eq!(
-            report.nonempty_chunks,
-            per_chunk_stats(&built.grid).len() as u64
-        );
-        assert!(report.nonempty_chunks > 0);
-        assert!(report.nonempty_chunks <= report.total_chunks);
-        assert!(report.nonempty_chunks <= r.final_managed as u64);
+        // and positional managed is an upper bound over it. The grid
+        // path reports it as Some(..); dims-only reports None (tested
+        // in stream_sim_dims_only_matches_grid_positional_results).
+        let truth = report
+            .nonempty_chunks
+            .expect("grid path reports ground truth");
+        assert_eq!(truth, per_chunk_stats(&built.grid).len() as u64);
+        assert!(truth > 0);
+        assert!(truth <= report.total_chunks);
+        assert!(truth <= r.final_managed as u64);
     }
 
     #[test]
@@ -1815,7 +1925,8 @@ mod tests {
         let cfg = StreamSimConfig::default();
         let report = stream_sim_for_grid(&g, &cfg);
         assert_eq!(report.chunks_dims, IVec3::new(2, 1, 1));
-        assert_eq!(report.nonempty_chunks, 2);
+        // Grid path: ground truth present as a number in both shapes.
+        assert_eq!(report.nonempty_chunks, Some(2));
         assert_eq!(report.result.steps.len(), 2);
         let text = render_stream_sim_text(MapKind::Fixed, "src", &report, &cfg);
         assert!(text.contains("mapbench stream-sim: fixed (src)"), "{text}");
@@ -1860,5 +1971,104 @@ mod tests {
             USAGE.contains("cannot combine with `all` or `--stream-sim`"),
             "{USAGE}"
         );
+    }
+
+    #[test]
+    fn sim_dims_for_kind_matches_built_and_const_dims() {
+        // Explicit kinds answer from the shared dims consts generation
+        // uses; `active` has none (env/BRMP selection) and must build.
+        assert_eq!(sim_dims_for_kind(MapKind::Active), None);
+        assert_eq!(sim_dims_for_kind(MapKind::Fixed), Some(TEST_MAP_DIMS));
+        assert_eq!(
+            sim_dims_for_kind(MapKind::Procedural),
+            Some(shared::mapgen::MAP_DIMS)
+        );
+        assert_eq!(
+            sim_dims_for_kind(MapKind::Large400),
+            Some(shared::mapgen::LARGE_MAP_DIMS)
+        );
+        assert_eq!(shared::mapgen::LARGE_MAP_DIMS, IVec3::new(1600, 48, 1600));
+        assert_eq!(sim_dims_source_label(MapKind::Active), None);
+        assert!(
+            sim_dims_source_label(MapKind::Large400)
+                .expect("explicit kind")
+                .contains("LARGE_MAP_DIMS")
+        );
+        // The consts agree with the grids actually built (small grids
+        // only; large400 is deliberately NOT built in this test — its
+        // ~246 MB grid is exactly what the dims-only path avoids).
+        assert_eq!(
+            sim_dims_for_kind(MapKind::Fixed),
+            Some(build_map(MapKind::Fixed).grid.dims)
+        );
+        assert_eq!(
+            sim_dims_for_kind(MapKind::Procedural),
+            Some(build_map(MapKind::Procedural).grid.dims)
+        );
+    }
+
+    #[test]
+    fn stream_sim_dims_only_matches_grid_positional_results() {
+        let cfg = StreamSimConfig::default();
+        for kind in [MapKind::Fixed, MapKind::Procedural] {
+            let built = build_map(kind);
+            let grid_report = stream_sim_for_grid(&built.grid, &cfg);
+            let dims_report =
+                stream_sim_for_dims(sim_dims_for_kind(kind).expect("explicit kind"), &cfg);
+            // Positional sim identical: shared core, same dims.
+            assert_eq!(dims_report.chunks_dims, grid_report.chunks_dims, "{kind:?}");
+            assert_eq!(
+                dims_report.total_chunks, grid_report.total_chunks,
+                "{kind:?}"
+            );
+            assert_eq!(dims_report.path, grid_report.path, "{kind:?}");
+            assert_eq!(dims_report.result, grid_report.result, "{kind:?}");
+            // Only the ground-truth field differs: grid path counts it,
+            // dims-only honestly reports None (null/skipped).
+            assert_eq!(
+                grid_report.nonempty_chunks,
+                Some(nonempty_chunk_count(&built.grid)),
+                "{kind:?}"
+            );
+            assert_eq!(dims_report.nonempty_chunks, None, "{kind:?}");
+            let text = render_stream_sim_text(
+                kind,
+                sim_dims_source_label(kind).expect("explicit kind"),
+                &dims_report,
+                &cfg,
+            );
+            assert!(
+                text.contains("nonempty_chunks=null (skipped: dims-only, no grid built)"),
+                "{text}"
+            );
+            assert!(text.contains("dims-only; no grid built"), "{text}");
+            let json = render_stream_sim_json(
+                kind,
+                sim_dims_source_label(kind).expect("explicit kind"),
+                &dims_report,
+                &cfg,
+            );
+            assert!(json.contains("\"nonempty_chunks\": null"), "{json}");
+        }
+        // large400 dims-only, without building the large grid: 50x2x50
+        // chunk grid, 50-step centre-row walk at (y=0, z=25).
+        let large_dims = sim_dims_for_kind(MapKind::Large400).expect("explicit kind");
+        let large = stream_sim_for_dims(large_dims, &cfg);
+        assert_eq!(large.chunks_dims, IVec3::new(50, 2, 50));
+        assert_eq!(large.total_chunks, 5000);
+        assert_eq!(large.nonempty_chunks, None);
+        assert_eq!(large.path.len(), 50);
+        assert_eq!(large.path[0], IVec3::new(0, 0, 25));
+        assert_eq!(large.path[49], IVec3::new(49, 0, 25));
+        assert_eq!(large.result.steps.len(), 50);
+        // Headline adoption numbers (dims-only made this reachable
+        // without building the ~246 MB large grid first): steady
+        // state holds 2474 managed / 1496 decimated mid-walk.
+        assert_eq!(large.result.peak_managed, 2474);
+        assert_eq!(large.result.peak_managed_columns, 1237);
+        assert_eq!(large.result.peak_decimated, 1496);
+        assert_eq!(large.result.peak_visible, 2202);
+        assert_eq!(large.result.churn, 6416);
+        assert_eq!(large.result.final_managed, 1384);
     }
 }
