@@ -2462,6 +2462,44 @@ mod tests {
     }
 
     #[test]
+    fn step_attach_denied_when_out_of_range_or_cooling_down() {
+        // step() attach block requires Ready phase + validate Ok:
+        // aiming at sky stays Ready with zero anchor, and a
+        // Cooldown-phase player aiming at a wall never attaches
+        // (anchor sentinel untouched, timer just ticks down).
+        let cfg = Config::default();
+        let dt = cfg.tick_dt();
+
+        let w = flat_world();
+        let s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::Y;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(out.grapple.anchor, Vec3::ZERO);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.vel, Vec3::ZERO);
+
+        let mut w2 = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w2.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w2.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let mut s2 = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s2.grapple.phase = GrapplePhase::Cooldown;
+        s2.grapple.cooldown_timer = 1.0;
+        s2.grapple.anchor = Vec3::new(1.0, 2.0, 3.0);
+        let mut inp2 = PlayerInput::neutral(1);
+        inp2.aim_dir = Vec3::NEG_Z;
+        inp2.grapple_held = true;
+        let out2 = step(&s2, &inp2, dt, &w2, &cfg);
+        assert_eq!(out2.grapple.phase, GrapplePhase::Cooldown);
+        assert!((out2.grapple.cooldown_timer - (1.0 - dt)).abs() < 1e-6);
+        assert_eq!(out2.grapple.anchor, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(out2.vel, Vec3::ZERO);
+        assert!(out2.grounded);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
