@@ -133,9 +133,9 @@ face count (client `mesh_chunk` is the truth); draw calls here are
 spawned-chunk counts before any culling/streaming, so per-frame
 counts at spawn view will be lower. The large400 row is the actual
 400 m budget map: spawn-everything would need 2,759 draw calls,
-over the <1500 budget below — chunk streaming/LOD/culling (in flight
-in the client) is what brings per-frame calls down, and that remains
-to be measured on target hardware.
+over the <1500 budget below — chunk streaming/LOD/culling landed in
+PR #76, but per-frame calls with it remain to be measured on target
+hardware.
 
 Generation/memory cost (large400 smoke, PR #33, debug dev machine):
 4,005.9 ms construction (excludes stats/BRMP encode) and a

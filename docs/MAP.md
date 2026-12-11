@@ -1,7 +1,7 @@
 # Map validation & pipeline gaps (milestone 0B)
 
-Scope: what this PR adds on top of current `main`, and the map-pipeline
-gaps that remain. Other tools subcommands (fake lag, `replay`, `credits`,
+Scope: the validator, the map pipeline around it, and the gaps that
+remain. Other tools subcommands (fake lag, `replay`, `credits`,
 asset scripts) are documented in `docs/TOOLS.md` and are not duplicated
 here. Performance claims live in `docs/PERF.md`; nothing here claims the
 0B 400 m / 60 FPS / <1500-draw-call test has been measured.
@@ -16,10 +16,12 @@ the large400 kind), PR #26 (BRMP support in `mapcheck` + procedural
 outcome pinned clean), PR #28 (per-spawn grapple-anchor coverage),
 PR #29 (`BR_MAP_FILE` loading in the active-map seam), PR #30
 (`mapcheck --json`), PR #32 (`vox` BRMP output), PR #34 (finite
-spawn/loot validation). Still in flight on review branches: chunk
-streaming/LOD for the client mesher and spawn unification across
-server/client/mapgen. Nothing below claims those have landed — check
-the PR list.
+spawn/loot validation). PR #66 unified spawns across
+shared/server/client, PR #76 landed camera chunk streaming/LOD, and
+PRs #27–#81 added the mapbench/mapcheck/vox JSON, atomic-write and
+shared-counter series. Still in flight: BRMP embedded spawns in the
+shared seam and streaming config following the quality preset. Nothing
+below claims those have landed — check the PR list.
 
 ## What already exists on main (not changed here, except where noted)
 
@@ -177,13 +179,14 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    gating meshing/client loading on errors for shipped maps (dev maps
    intentionally fail `BorderOpen`, hence warn-only today).
 2. Decide the spawnfile format (or drop the CLI argument and require
-   in-process spawns). `mapgen::spawn_points` now exists in-process;
-   the text spawnfile format above remains an interim CLI convenience.
+   in-process spawns). Shared spawn unification landed in PR #66 and
+   tools `--active` delegates to it (PR #69); the text spawnfile format
+   above remains an interim CLI convenience.
 3. Replace the interim dump reader with BRMP (landed in PR #13); keep
    exact-length validation so format drift fails loudly.
-4. Close the streaming gap: the client mesher spawns every in-range
-   chunk once at startup (one draw call per chunk, no `VisibilityRange`
-   LOD yet). Chunk streaming/LOD around the camera is in flight; until
-   it lands, draw-call counts come from `RenderStats`, not culling.
+4. ~~Close the streaming gap~~ landed in PR #76 (camera-relative
+   spawn/despawn + `VisibilityRange` LOD bands in `chunk_stream.rs`).
+   Remaining: streaming config following the quality preset (in
+   flight) and downsampled far-LOD meshes (bands cull only today).
 5. Decide whether `build_test_map` should grow a validator-closed border
    or stay a dev arena with the border check off.
