@@ -364,6 +364,17 @@ mod tests {
     }
 
     #[test]
+    fn damage_at_iteration_guard_stage_is_exact() {
+        // At the 100k-stage guard cap, damage is still exact
+        // linear: 5 * (1 + 100000) = 500005 (f32 integer-exact).
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        z.update(1e9, &cfg);
+        assert_eq!(z.stage, 100_000);
+        assert_eq!(z.damage_per_second(&cfg), 500_005.0);
+    }
+
+    #[test]
     fn nan_position_is_not_outside() {
         // NaN XZ distance compares false against the radius, so a
         // non-finite position reads as inside (no zone damage);
