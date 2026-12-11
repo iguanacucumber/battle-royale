@@ -1150,6 +1150,23 @@ mod tests {
         assert_eq!(run(), run());
     }
 
+    #[test]
+    fn step_dt_is_clamped_to_zero_through_tenth() {
+        // step() clamps dt into [0, 0.1] (hitch cap): negative and
+        // -inf dt behave exactly as 0, oversized and +inf dt exactly
+        // as the 0.1 cap, for the same starting state and input.
+        let cfg = Config::default();
+        let w = flat_world();
+        let s0 = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        let inp = PlayerInput::neutral(0);
+        let at_zero = step(&s0, &inp, 0.0, &w, &cfg);
+        assert_eq!(step(&s0, &inp, -5.0, &w, &cfg), at_zero);
+        assert_eq!(step(&s0, &inp, f32::NEG_INFINITY, &w, &cfg), at_zero);
+        let at_cap = step(&s0, &inp, 0.1, &w, &cfg);
+        assert_eq!(step(&s0, &inp, 99.0, &w, &cfg), at_cap);
+        assert_eq!(step(&s0, &inp, f32::INFINITY, &w, &cfg), at_cap);
+    }
+
     fn fake_input(i: u32, _cfg: &Config) -> PlayerInput {
         PlayerInput {
             seq: i,
