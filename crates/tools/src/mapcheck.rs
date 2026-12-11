@@ -380,9 +380,9 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
                     continue;
                 }
                 let target = Vec3::new(
-                    (*a).x as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
-                    (*a).y as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
-                    (*a).z as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                    a.x as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                    a.y as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
+                    a.z as f32 * shared::voxel::VOXEL_SIZE + 0.5 * shared::voxel::VOXEL_SIZE,
                 );
                 let to = target - eye;
                 let dist = to.length();
@@ -419,12 +419,12 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
     let mut first_floating: Option<IVec3> = None;
     for z in 0..dims.z {
         for x in 0..dims.x {
-            if let Some(y) = (0..dims.y).find(|&y| is_solid(grid, IVec3::new(x, y, z))) {
-                if y > 0 {
-                    floating_count += 1;
-                    if first_floating.is_none() {
-                        first_floating = Some(IVec3::new(x, y, z));
-                    }
+            if let Some(y) = (0..dims.y).find(|&y| is_solid(grid, IVec3::new(x, y, z)))
+                && y > 0
+            {
+                floating_count += 1;
+                if first_floating.is_none() {
+                    first_floating = Some(IVec3::new(x, y, z));
                 }
             }
         }
