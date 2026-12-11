@@ -1471,6 +1471,38 @@ mod tests {
     }
 
     #[test]
+    fn slide_start_gate_at_eighty_percent_of_sprint() {
+        // Slide start requires attained horizontal speed >= 80% of
+        // sprint speed: just below the gate no slide starts, just
+        // above it the slide triggers (timer running, boost applied).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let threshold = cfg.sprint_speed * 0.8;
+        let run = |speed: f32| {
+            let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+            s.vel = Vec3::new(0.0, 0.0, -speed);
+            let mut inp = PlayerInput::neutral(1);
+            inp.sprint = true;
+            inp.move_vec = Vec2::new(0.0, 1.0);
+            inp.slide = true;
+            step(&s, &inp, dt, &w, &cfg)
+        };
+        let below = run(threshold - 0.05);
+        assert_eq!(below.slide_timer, 0.0);
+        assert_ne!(below.move_state, MoveState::Sliding);
+
+        let above = run(threshold + 0.05);
+        assert!(above.slide_timer > 0.0, "slide should start above gate");
+        assert_eq!(above.move_state, MoveState::Sliding);
+        assert!(
+            hs(&above) > threshold + 0.05,
+            "boost applied, hs={}",
+            hs(&above)
+        );
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
