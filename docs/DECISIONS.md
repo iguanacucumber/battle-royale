@@ -99,9 +99,9 @@
   unavailable in this toolchain); shared/tools/server were cleared
   earlier (PRs #73–#75, #135). The test-inclusive `--all-targets`
   pass is likewise clean on shared (#173), tools (#172) and server
-  (#174); the client `--all-targets` pass is clean outside
-  chunk_stream (#203), with its chunk_stream subset being cleared
-  separately. Formatting is likewise canonical: `cargo fmt --all
+  (#174); the client `--all-targets` pass is clean everywhere
+  (#203 outside chunk_stream, #244 within it). Formatting is
+  likewise canonical: `cargo fmt --all
   -- --check` exits clean workspace-wide (PR #215). New warnings
   in these crates should be fixed in the introducing PR, not
   suppressed wholesale.
