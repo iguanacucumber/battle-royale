@@ -299,6 +299,72 @@ mod tests {
     }
 
     #[test]
+    fn stage4_mid_shrink_settles_to_target_then_holds() {
+        // Stage-4 midpoint, settle, and hold (cf. stage-2/3 tests):
+        // stage 4 starts at 360 s (4 * 90 s interval), target is
+        // max(200 * 0.75^4, 5) = 63.28125, prev_radius is
+        // 200 * 0.75^(4-1) = 84.375, and the shrink window is
+        // interval * 0.5 = 45 s (2700 ticks at dt = 1/60, each adding
+        // dt/45 to progress, clamped by `.min(1.0)`), so halfway at
+        // 360 + 22.5 = 382.5 s progress is 0.5 and current is the
+        // linear midpoint (84.375 + 63.28125) / 2 = 73.828125, while
+        // at 360 + 45 = 405 s progress has clamped at 1.0 and
+        // current = 84.375 + (63.28125 - 84.375) * 1.0 = 63.28125.
+        // `run` ticks `(secs / dt) as u64` times: 382.5 s is 22950
+        // ticks, the next 22.5 s adds 1350 (24300 total to t=405),
+        // and a further 30 s (1800 ticks) reaches t=435, before
+        // stage 5 at 450 s. The 0.01 progress / 0.05 m bounds only
+        // cover f32 accumulation over those 24300 ticks (one tick
+        // short of the clamp would be 2699/2700 ~= 0.9996 progress,
+        // ~(84.375 - 63.28125) / 2700 ~= 0.008 m off target),
+        // mirroring the stage-2/3 tolerance rationale.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 382.5);
+        assert_eq!(z.stage, 4);
+        assert!(
+            (z.target_radius - 63.28125).abs() < 0.01,
+            "target {} want ~63.28125",
+            z.target_radius
+        );
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 73.828125).abs() < 0.05,
+            "current {} want ~73.828125",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 25.0); // 5 * (1 + 4)
+
+        run(&mut z, &cfg, 22.5); // t=405, end of the shrink window
+        assert_eq!(z.stage, 4);
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 63.28125).abs() < 0.05,
+            "current {} want ~63.28125",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+
+        run(&mut z, &cfg, 30.0); // t=435, before stage 5 at 450 s
+        assert_eq!(z.stage, 4);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 25.0); // 5 * (1 + 4)
+    }
+
+    #[test]
     fn large_dt_advances_multiple_stages() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
