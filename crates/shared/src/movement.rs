@@ -2236,6 +2236,80 @@ mod tests {
     }
 
     #[test]
+    fn grounded_walk_steps_onto_one_voxel_step_without_mantling() {
+        let cfg = Config::default();
+        let mut w = flat_world();
+        // One-voxel step: layer y=4 (top 1.25 m, 0.25 m above the 1.0 m
+        // floor), face at z=10.0 m, slab extending to z=5.0 m.
+        w.fill_box(IVec3::new(36, 4, 20), IVec3::new(43, 4, 39), 4);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 12.0), 0.0, &cfg);
+        let mut saw_mantling = false;
+        for i in 0..60u32 {
+            let mut inp = PlayerInput::neutral(i);
+            inp.move_vec = Vec2::new(0.0, 1.0);
+            s = step(&s, &inp, dt, &w, &cfg);
+            if s.move_state == MoveState::Mantling {
+                saw_mantling = true;
+            }
+        }
+        assert!(
+            !saw_mantling,
+            "0.25 m rise is within step_height, no mantle"
+        );
+        assert!(
+            (s.pos.y - 1.25).abs() < 1e-4,
+            "must stand on the step top, y={}",
+            s.pos.y
+        );
+        assert!(s.grounded);
+        assert!(
+            s.pos.z < 10.0 && s.pos.z > 5.0,
+            "centre past the face, still on the slab, z={}",
+            s.pos.z
+        );
+        assert_eq!(s.move_state, MoveState::Walk);
+    }
+
+    #[test]
+    fn jump_tick_into_one_voxel_step_gets_no_step_assist() {
+        let cfg = Config::default();
+        let mut w = flat_world();
+        // Same one-voxel step as above: top 1.25 m, face at z=10.0 m.
+        w.fill_box(IVec3::new(36, 4, 20), IVec3::new(43, 4, 39), 4);
+        let dt = cfg.tick_dt();
+        // Sprint-speed approach, capsule front 0.10 m from the face: this
+        // tick's -Z move (7.0 * dt = 0.117 m) would penetrate the step
+        // voxel, so step-assist would engage were it allowed.
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.5), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -cfg.sprint_speed);
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        inp.sprint = true;
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        // just_jumped denies step-assist: Z clamps to face + radius and
+        // horizontal velocity is zeroed; Y is one jump tick of rise, not
+        // a snap onto the 1.25 m step top.
+        let want_y = 1.0 + (cfg.jump_speed() - cfg.gravity * dt) * dt;
+        assert!(
+            (out.pos.z - (10.0 + cfg.capsule_radius)).abs() < 1e-3,
+            "blocked at the face, z={}",
+            out.pos.z
+        );
+        assert_eq!(out.vel.z, 0.0);
+        assert!(
+            (out.pos.y - want_y).abs() < 1e-4,
+            "pos.y {} want {want_y} (one jump tick, no snap to 1.25)",
+            out.pos.y
+        );
+        assert!(out.pos.y < 1.25);
+        assert!(out.vel.y > 0.0);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn mantle_onto_ledge_above_step_height() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 20, 80));
