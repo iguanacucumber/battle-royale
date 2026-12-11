@@ -42,23 +42,32 @@
 //!   [`VoxelGrid`].
 //! - *Generation time* is `std::time::Instant` around grid construction
 //!   only (tools code, not sim). It excludes stats and BRMP encoding.
+//! - `--stream-sim` is a headless positional mirror of the client's
+//!   chunk streaming load/unload/LOD state machine (see the stream-sim
+//!   section below; tools cannot import the client crate, so the
+//!   `chunk_stream.rs` formulas are mirrored by hand with citations).
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use glam::IVec3;
+use glam::{IVec3, Vec3};
 use shared::map_format::{MapData, encode_map};
 use shared::voxel::{ActiveMapKind, build_map_for_kind};
-use shared::{CHUNK_SIZE, VoxelGrid, build_active_map, procedural_map_enabled};
+use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid, build_active_map, procedural_map_enabled};
 
 /// Map name used for the BRMP size estimate (fixed so sizes are
 /// comparable across maps; see module docs).
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [--json] [--chunks] [active|fixed|procedural|large400|all]
+usage: tools mapbench [--json] [--chunks|--stream-sim] [active|fixed|procedural|large400|all]
   --chunks    list per-chunk stats (coord, nonempty voxels, exposed
               faces) for one map kind instead of the totals report;
-              cannot combine with `all`
+              cannot combine with `all` or `--stream-sim`
+  --stream-sim headless positional simulation of the client chunk
+              streamer (load/unload hysteresis + LOD bands) along a
+              centre-row camera path; combinable with `--json`, not
+              with `--chunks`; `all` runs fixed+procedural sequentially
   active      shared::build_active_map() (default; honors BR_MAP_FILE, \
 then BR_MAP=large400/procedural, else the fixed test map)
   fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
@@ -536,14 +545,655 @@ pub fn render_json_array(objects: &[String]) -> String {
     format!("[\n{}\n]", objects.join(",\n"))
 }
 
+// ---------------------------------------------------------------------------
+// Headless stream-sim: documented mirror of the client chunk streamer
+// ---------------------------------------------------------------------------
+//
+// Tools cannot import the client binary crate, so every formula below is
+// mirrored by hand from `crates/client/src/chunk_stream.rs`. Client
+// locations cited are for the mainline the mirror was written against:
+//
+// - Config derivation `config_for_view_distance` (client lines 168-182,
+//   defaults 184-189): load = `ceil(view / CHUNK_WORLD_SIZE)` (min 1),
+//   unload = load + 2 hysteresis chunks, LOD =
+//   `[round(view/3), round(2*view/3), view]`, hysteresis 16 m, check
+//   0.25 s; non-finite/zero/negative view falls back to Low 150 m
+//   (`LOW_VIEW_DISTANCE_M`, client line 144). At 150 m: load 19,
+//   unload 21, LOD [50, 100, 150].
+// - `chunk_coord_of` (client lines 291-298): floor division by the
+//   8 m chunk world size (`CHUNK_WORLD_SIZE`, lines 98-99:
+//   `CHUNK_SIZE * VOXEL_SIZE` = 32 * 0.25 m).
+// - `desired_chunks` (client lines 304-316): XZ-only disc
+//   `dx*dx + dz*dz <= r*r` (radius clamped at 0) at `y = center.y`;
+//   r=0 -> 1, r=1 -> 5, r=2 -> 13. Streaming is column-based, so Y
+//   never enters the disc or the distance (`chunk_distance_xz`,
+//   lines 320-324).
+// - Load/unload predicates (client lines 261-279): load is inclusive
+//   (`dist <= load`), unload is strict (`dist > unload`), and between
+//   them (exclusive of load, inclusive of unload) neither fires: the
+//   hysteresis band. Distances are XZ chunk units (f32).
+// - LOD bands `lod_for_distance` (client lines 237-248): boundaries
+//   inclusive at the low edge of each band: `d < a` Near,
+//   `a <= d < b` Mid, `b <= d < c` Far, `d >= c` Beyond. So 50 -> Mid,
+//   100 -> Far, 150 -> Beyond under [50, 100, 150].
+//   `LodBand::uses_decimated_mesh` (lines 217-219): Far and Beyond
+//   share the decimated category; Near/Mid are full-res. Beyond is
+//   kept spawned inside the unload radius but culled by its empty
+//   `VisibilityRange` `[view, view)` (lines 200-207, 228, 437-445).
+// - Streaming pass order (client `stream_chunks`, lines 585-749):
+//   (1) managed chunks beyond the unload radius despawn, otherwise a
+//   full<->decimated category change despawns+respawns and a plain
+//   band change just refreshes the visibility range; (3) missing
+//   desired columns spawn for every Y layer in bounds. The pass is
+//   throttled to `check_interval_s` (0.25 s, lines 547-569).
+//   Chunk centres for band distances come from `chunk_center_world`
+//   (lines 327-329) against the continuous camera position.
+//
+// Deliberate sim divergences (documented, counts unaffected or noted):
+// - Positional managed set: every in-bounds Y layer of a desired
+//   column counts as managed, mesh-empty or not. The client spawns
+//   only mesh-nonempty chunks and caches mesh-empty ones per mesh
+//   category (client lines 603-615, 725-736), so positional
+//   managed/decimated counts are upper bounds on spawned entities;
+//   [`stream_sim_for_grid`] reports the nonempty-chunk ground truth
+//   (the count `per_chunk_stats` keeps) alongside for comparison.
+// - Category changes are counted (`category_changes`) but do not fold
+//   into spawn/despawn churn: the client despawn+respawn in the same
+//   pass (lines 597-628) keeps the chunk managed, so load/unload
+//   churn stays apples-to-apples with the hysteresis state machine.
+//   Add `category_changes` for total render-event churn.
+// - No upstream Startup adoption pass (client lines 639-693): the sim
+//   managed set starts empty and only step 3 spawns.
+// - One path entry = one throttled pass (no wall clock), and the
+//   camera position is the centre of the camera chunk (reproducible;
+//   the client uses its continuous camera position for band
+//   distances). Band distance per chunk is then measured from that
+//   centre to the chunk centre, exactly as the client measures to
+//   its camera position.
+
+/// World size of one chunk edge in metres. Mirrors
+/// `CHUNK_WORLD_SIZE` (`chunk_stream.rs:98-99`).
+pub const STREAM_SIM_CHUNK_WORLD_SIZE: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE;
+
+/// Low preset view distance (m). Mirrors `LOW_VIEW_DISTANCE_M`
+/// (`chunk_stream.rs:144`).
+pub const STREAM_SIM_LOW_VIEW_DISTANCE_M: f32 = 150.0;
+
+/// Load-to-unload hysteresis in chunks. Mirrors `HYSTERESIS_CHUNKS`
+/// (`chunk_stream.rs:147`).
+const STREAM_SIM_HYSTERESIS_CHUNKS: i32 = 2;
+
+/// Mirrored streaming configuration. Field-for-field the client's
+/// `ChunkStreamConfig` (`chunk_stream.rs:118-138`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamSimConfig {
+    /// Spawn columns within this XZ radius (chunk units).
+    pub load_radius_chunks: i32,
+    /// Despawn managed chunks strictly beyond this XZ radius.
+    pub unload_radius_chunks: i32,
+    /// LOD boundaries `[near_end, mid_end, far_end]` in metres.
+    pub lod_distances_m: [f32; 3],
+    /// Hysteresis in metres (informational; radii are authoritative).
+    pub hysteresis_m: f32,
+    /// Seconds between client streaming checks (throttle).
+    pub check_interval_s: f32,
+}
+
+impl StreamSimConfig {
+    /// Mirrors `config_for_view_distance` (`chunk_stream.rs:168-182`).
+    pub fn for_view_distance(view_distance_m: f32) -> Self {
+        let view = if view_distance_m.is_finite() && view_distance_m > 0.0 {
+            view_distance_m
+        } else {
+            STREAM_SIM_LOW_VIEW_DISTANCE_M
+        };
+        let load_radius_chunks = ((view / STREAM_SIM_CHUNK_WORLD_SIZE).ceil() as i32).max(1);
+        StreamSimConfig {
+            load_radius_chunks,
+            unload_radius_chunks: load_radius_chunks + STREAM_SIM_HYSTERESIS_CHUNKS,
+            lod_distances_m: [(view / 3.0).round(), (2.0 * view / 3.0).round(), view],
+            hysteresis_m: STREAM_SIM_HYSTERESIS_CHUNKS as f32 * STREAM_SIM_CHUNK_WORLD_SIZE,
+            check_interval_s: 0.25,
+        }
+    }
+
+    /// LOD band for a camera distance (metres) under this config.
+    pub fn lod_for_distance(&self, distance_m: f32) -> StreamSimLodBand {
+        stream_sim_lod_for_distance(distance_m, self.lod_distances_m)
+    }
+
+    /// Mirrors `should_load` (`chunk_stream.rs:261-263`): inclusive.
+    pub fn should_load(&self, dist_chunks: f32) -> bool {
+        dist_chunks <= self.load_radius_chunks as f32
+    }
+
+    /// Mirrors `should_unload` (`chunk_stream.rs:270-272`): strict.
+    pub fn should_unload(&self, dist_chunks: f32) -> bool {
+        dist_chunks > self.unload_radius_chunks as f32
+    }
+
+    /// Mirrors `in_hysteresis_band` (`chunk_stream.rs:277-279`).
+    pub fn in_hysteresis_band(&self, dist_chunks: f32) -> bool {
+        !self.should_load(dist_chunks) && !self.should_unload(dist_chunks)
+    }
+}
+
+impl Default for StreamSimConfig {
+    /// Low-preset defaults via the 150 m derivation, exactly as the
+    /// client's `ChunkStreamConfig::default` (lines 184-189).
+    fn default() -> Self {
+        Self::for_view_distance(STREAM_SIM_LOW_VIEW_DISTANCE_M)
+    }
+}
+
+/// Mirrored LOD band. Mirrors `LodBand` (`chunk_stream.rs:193-208`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamSimLodBand {
+    Near,
+    Mid,
+    Far,
+    Beyond,
+}
+
+impl StreamSimLodBand {
+    /// Mirrors `uses_decimated_mesh` (`chunk_stream.rs:217-219`):
+    /// Far and Beyond are the decimated category.
+    pub fn uses_decimated_mesh(self) -> bool {
+        matches!(self, StreamSimLodBand::Far | StreamSimLodBand::Beyond)
+    }
+
+    /// Mirrors `range_m` (`chunk_stream.rs:222-230`); Beyond is the
+    /// empty range `(far_end, far_end)`.
+    pub fn range_m(self, lod_distances_m: [f32; 3]) -> (f32, f32) {
+        let [a, b, c] = lod_distances_m;
+        match self {
+            StreamSimLodBand::Near => (0.0, a),
+            StreamSimLodBand::Mid => (a, b),
+            StreamSimLodBand::Far => (b, c),
+            StreamSimLodBand::Beyond => (c, c),
+        }
+    }
+}
+
+/// Mirrors `lod_for_distance` (`chunk_stream.rs:237-248`): boundaries
+/// inclusive at the low edge of each band.
+pub fn stream_sim_lod_for_distance(distance_m: f32, lod_distances_m: [f32; 3]) -> StreamSimLodBand {
+    let [a, b, c] = lod_distances_m;
+    if distance_m < a {
+        StreamSimLodBand::Near
+    } else if distance_m < b {
+        StreamSimLodBand::Mid
+    } else if distance_m < c {
+        StreamSimLodBand::Far
+    } else {
+        StreamSimLodBand::Beyond
+    }
+}
+
+/// Mirrors `chunk_coord_of` (`chunk_stream.rs:291-298`): floor
+/// division by the chunk world size, so negatives are correct.
+pub fn stream_sim_chunk_coord_of(world_pos: Vec3) -> IVec3 {
+    let cell = STREAM_SIM_CHUNK_WORLD_SIZE;
+    IVec3::new(
+        (world_pos.x / cell).floor() as i32,
+        (world_pos.y / cell).floor() as i32,
+        (world_pos.z / cell).floor() as i32,
+    )
+}
+
+/// Mirrors `desired_chunks` (`chunk_stream.rs:304-316`): XZ disc
+/// around `center` at `y = center.y`, radius clamped at 0,
+/// deterministic z-outer/x-inner ascending order.
+pub fn stream_sim_desired_chunks(center: IVec3, radius_chunks: i32) -> Vec<IVec3> {
+    let r = radius_chunks.max(0);
+    let r2 = r * r;
+    let mut out = Vec::new();
+    for dz in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dz * dz <= r2 {
+                out.push(IVec3::new(center.x + dx, center.y, center.z + dz));
+            }
+        }
+    }
+    out
+}
+
+/// Mirrors `chunk_distance_xz` (`chunk_stream.rs:320-324`): Y ignored.
+pub fn stream_sim_chunk_distance_xz(a: IVec3, b: IVec3) -> f32 {
+    let dx = (a.x - b.x) as f32;
+    let dz = (a.z - b.z) as f32;
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// Mirrors `chunk_center_world` (`chunk_stream.rs:327-329`).
+pub fn stream_sim_chunk_center_world(coord: IVec3) -> Vec3 {
+    (coord.as_vec3() * CHUNK_SIZE as f32 + Vec3::splat(CHUNK_SIZE as f32 * 0.5)) * VOXEL_SIZE
+}
+
+/// One simulated streaming pass (one camera chunk = one throttled
+/// client pass). `managed`/`decimated` are positional entity counts
+/// (all Y layers; see module divergences), `visible` excludes Beyond
+/// chunks (culled by the empty visibility range), and `spawned` /
+/// `despawned` are load/unload events only (category changes are
+/// counted separately and keep the chunk managed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamSimStep {
+    /// Camera chunk for this pass.
+    pub chunk: IVec3,
+    /// Managed chunk entities after this pass.
+    pub managed: usize,
+    /// Distinct XZ columns covered by the managed entities.
+    pub managed_columns: usize,
+    /// Managed chunks in the decimated category (Far + Beyond).
+    pub decimated: usize,
+    pub far: usize,
+    pub beyond: usize,
+    /// Managed chunks not culled as Beyond (`managed - beyond`).
+    pub visible: usize,
+    /// Load (spawn) events this pass.
+    pub spawned_this_step: usize,
+    /// Unload (despawn) events this pass.
+    pub despawned_this_step: usize,
+    /// Full<->decimated category changes this pass (client
+    /// despawn+respawns in place; chunk stays managed).
+    pub category_changes: usize,
+}
+
+/// Aggregates over a simulated path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSimResult {
+    pub steps: Vec<StreamSimStep>,
+    pub peak_managed: usize,
+    pub peak_managed_columns: usize,
+    pub peak_decimated: usize,
+    pub peak_far: usize,
+    pub peak_beyond: usize,
+    pub peak_visible: usize,
+    pub total_spawned: usize,
+    pub total_despawned: usize,
+    /// `total_spawned + total_despawned` (load/unload churn).
+    pub churn: usize,
+    pub total_category_changes: usize,
+    pub final_managed: usize,
+    pub final_managed_columns: usize,
+    pub final_decimated: usize,
+    pub final_far: usize,
+    pub final_beyond: usize,
+    pub final_visible: usize,
+}
+
+impl StreamSimResult {
+    fn empty() -> Self {
+        StreamSimResult {
+            steps: Vec::new(),
+            peak_managed: 0,
+            peak_managed_columns: 0,
+            peak_decimated: 0,
+            peak_far: 0,
+            peak_beyond: 0,
+            peak_visible: 0,
+            total_spawned: 0,
+            total_despawned: 0,
+            churn: 0,
+            total_category_changes: 0,
+            final_managed: 0,
+            final_managed_columns: 0,
+            final_decimated: 0,
+            final_far: 0,
+            final_beyond: 0,
+            final_visible: 0,
+        }
+    }
+}
+
+/// Run the positional hysteresis state machine over a camera-chunk
+/// path. The managed set starts empty; each path entry is one
+/// throttled pass: despawn managed chunks beyond the unload radius,
+/// refresh bands of the rest (counting category changes), then load
+/// every in-bounds Y layer of the desired XZ disc columns not
+/// already managed. `chunks_dims` clips loads to the grid (the
+/// client's `0 <= coord < n_chunks` check); distances are XZ-only.
+pub fn simulate_stream_path(
+    path: &[IVec3],
+    chunks_dims: IVec3,
+    cfg: &StreamSimConfig,
+) -> StreamSimResult {
+    let chunks_dims = chunks_dims.max(IVec3::ZERO);
+    let mut result = StreamSimResult::empty();
+    let mut managed: HashMap<IVec3, StreamSimLodBand> = HashMap::new();
+    for &camera_chunk in path {
+        let camera_pos = stream_sim_chunk_center_world(camera_chunk);
+        let mut spawned = 0usize;
+        let mut despawned = 0usize;
+        let mut category_changes = 0usize;
+        // Pass step 1 (client lines 585-637): unload first, then band
+        // refresh / category-change accounting for the survivors.
+        let existing: Vec<IVec3> = managed.keys().copied().collect();
+        for coord in existing {
+            let dist_chunks = stream_sim_chunk_distance_xz(coord, camera_chunk);
+            if cfg.should_unload(dist_chunks) {
+                managed.remove(&coord);
+                despawned += 1;
+                continue;
+            }
+            let dist_m = (stream_sim_chunk_center_world(coord) - camera_pos).length();
+            let band = cfg.lod_for_distance(dist_m);
+            let old = managed[&coord];
+            if band.uses_decimated_mesh() != old.uses_decimated_mesh() {
+                category_changes += 1;
+            }
+            managed.insert(coord, band);
+        }
+        // Pass step 3 (client lines 704-749): spawn missing desired
+        // columns, every Y layer in bounds. Positional: no mesh-empty
+        // suppression (see divergences above).
+        for column in stream_sim_desired_chunks(camera_chunk, cfg.load_radius_chunks) {
+            if column.x < 0
+                || column.z < 0
+                || column.x >= chunks_dims.x
+                || column.z >= chunks_dims.z
+            {
+                continue;
+            }
+            for cy in 0..chunks_dims.y {
+                let coord = IVec3::new(column.x, cy, column.z);
+                if managed.contains_key(&coord) {
+                    continue;
+                }
+                let dist_m = (stream_sim_chunk_center_world(coord) - camera_pos).length();
+                managed.insert(coord, cfg.lod_for_distance(dist_m));
+                spawned += 1;
+            }
+        }
+        let mut far = 0usize;
+        let mut beyond = 0usize;
+        let mut columns: HashSet<(i32, i32)> = HashSet::new();
+        for (coord, band) in &managed {
+            columns.insert((coord.x, coord.z));
+            match band {
+                StreamSimLodBand::Far => far += 1,
+                StreamSimLodBand::Beyond => beyond += 1,
+                _ => {}
+            }
+        }
+        let decimated = far + beyond;
+        let visible = managed.len() - beyond;
+        let step = StreamSimStep {
+            chunk: camera_chunk,
+            managed: managed.len(),
+            managed_columns: columns.len(),
+            decimated,
+            far,
+            beyond,
+            visible,
+            spawned_this_step: spawned,
+            despawned_this_step: despawned,
+            category_changes,
+        };
+        result.peak_managed = result.peak_managed.max(step.managed);
+        result.peak_managed_columns = result.peak_managed_columns.max(step.managed_columns);
+        result.peak_decimated = result.peak_decimated.max(step.decimated);
+        result.peak_far = result.peak_far.max(step.far);
+        result.peak_beyond = result.peak_beyond.max(step.beyond);
+        result.peak_visible = result.peak_visible.max(step.visible);
+        result.total_spawned += spawned;
+        result.total_despawned += despawned;
+        result.total_category_changes += category_changes;
+        result.final_managed = step.managed;
+        result.final_managed_columns = step.managed_columns;
+        result.final_decimated = step.decimated;
+        result.final_far = step.far;
+        result.final_beyond = step.beyond;
+        result.final_visible = step.visible;
+        result.steps.push(step);
+    }
+    result.churn = result.total_spawned + result.total_despawned;
+    result
+}
+
+/// Camera-chunk path for a grid: chunk x = `0..chunks_x` in 1-chunk
+/// steps along +x, at the map centre in y/z. Centre y/z is the chunk
+/// containing the world centre of the grid (`chunk_coord_of` of
+/// `dims * VOXEL_SIZE / 2`), matching how the client derives the
+/// camera chunk from a world position. Empty for non-positive dims.
+pub fn stream_sim_camera_path(grid_dims: IVec3) -> Vec<IVec3> {
+    let chunks = VoxelGrid::chunks_for_dims(grid_dims);
+    if chunks.x <= 0 || chunks.y <= 0 || chunks.z <= 0 {
+        return Vec::new();
+    }
+    let centre_world = Vec3::new(
+        grid_dims.x.max(0) as f32 * VOXEL_SIZE * 0.5,
+        grid_dims.y.max(0) as f32 * VOXEL_SIZE * 0.5,
+        grid_dims.z.max(0) as f32 * VOXEL_SIZE * 0.5,
+    );
+    let centre_chunk = stream_sim_chunk_coord_of(centre_world);
+    let y = centre_chunk.y.clamp(0, chunks.y - 1);
+    let z = centre_chunk.z.clamp(0, chunks.z - 1);
+    (0..chunks.x).map(|x| IVec3::new(x, y, z)).collect()
+}
+
+/// Stream-sim over one real grid: positional sim along
+/// [`stream_sim_camera_path`], plus ground-truth chunk totals.
+/// `nonempty_chunks` is `nonempty_chunk_count`, which keeps exactly
+/// the chunks `per_chunk_stats` keeps (see `compute_stats`) without
+/// per-chunk face counting, so large400 stays cheap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamSimGridReport {
+    pub chunks_dims: IVec3,
+    pub total_chunks: u64,
+    pub nonempty_chunks: u64,
+    pub path: Vec<IVec3>,
+    pub result: StreamSimResult,
+}
+
+/// Build the [`StreamSimGridReport`] for `grid` under `cfg`.
+pub fn stream_sim_for_grid(grid: &VoxelGrid, cfg: &StreamSimConfig) -> StreamSimGridReport {
+    let chunks_dims = VoxelGrid::chunks_for_dims(grid.dims);
+    let total_chunks = (chunks_dims.x.max(0) as u64)
+        * (chunks_dims.y.max(0) as u64)
+        * (chunks_dims.z.max(0) as u64);
+    let path = stream_sim_camera_path(grid.dims);
+    let result = simulate_stream_path(&path, chunks_dims, cfg);
+    StreamSimGridReport {
+        chunks_dims,
+        total_chunks,
+        nonempty_chunks: nonempty_chunk_count(grid),
+        path,
+        result,
+    }
+}
+
+fn stream_sim_lod_list(cfg: &StreamSimConfig) -> String {
+    cfg.lod_distances_m
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Render the plain-text stream-sim report: header, one line per
+/// step, then an aggregate footer (mirroring `--chunks` style).
+/// Pure (no I/O), so tests can assert on the content.
+pub fn render_stream_sim_text(
+    kind: MapKind,
+    source: &str,
+    report: &StreamSimGridReport,
+    cfg: &StreamSimConfig,
+) -> String {
+    let r = &report.result;
+    let mut out = format!(
+        "mapbench stream-sim: {} ({source})\n\
+         config (mirrored chunk_stream Low 150 m): load_radius_chunks={} \
+         unload_radius_chunks={} lod_distances_m=[{}] hysteresis_m={} \
+         check_interval_s={} chunk_world_size_m={}\n",
+        kind.label(),
+        cfg.load_radius_chunks,
+        cfg.unload_radius_chunks,
+        stream_sim_lod_list(cfg),
+        cfg.hysteresis_m,
+        cfg.check_interval_s,
+        STREAM_SIM_CHUNK_WORLD_SIZE,
+    );
+    match (report.path.first(), report.path.last()) {
+        (Some(first), Some(last)) => {
+            out.push_str(&format!(
+                "path: camera chunk x={}..={} step 1 chunk along +x at centre (y={}, z={}); \
+                 camera pos = camera chunk centre\n",
+                first.x, last.x, first.y, first.z
+            ));
+        }
+        _ => out.push_str("path: empty (no chunks)\n"),
+    }
+    out.push_str(&format!(
+        "chunks_dims: {} x {} x {} total_chunks={} nonempty_chunks={} (ground truth)\n",
+        report.chunks_dims.x,
+        report.chunks_dims.y,
+        report.chunks_dims.z,
+        report.total_chunks,
+        report.nonempty_chunks,
+    ));
+    for (i, s) in r.steps.iter().enumerate() {
+        out.push_str(&format!(
+            "step {i}: chunk ({},{},{}) managed={} managed_columns={} decimated={} \
+             far={} beyond={} visible={} spawned_this_step={} despawned_this_step={} \
+             category_changes={}\n",
+            s.chunk.x,
+            s.chunk.y,
+            s.chunk.z,
+            s.managed,
+            s.managed_columns,
+            s.decimated,
+            s.far,
+            s.beyond,
+            s.visible,
+            s.spawned_this_step,
+            s.despawned_this_step,
+            s.category_changes,
+        ));
+    }
+    out.push_str(&format!(
+        "stream-sim steps: {} peak managed: {} peak managed_columns: {} \
+         peak decimated: {} peak visible: {} total spawned: {} total despawned: {} \
+         churn (spawn+despawn): {} category changes: {} final managed: {} \
+         final decimated: {} final visible: {}\n",
+        r.steps.len(),
+        r.peak_managed,
+        r.peak_managed_columns,
+        r.peak_decimated,
+        r.peak_visible,
+        r.total_spawned,
+        r.total_despawned,
+        r.churn,
+        r.total_category_changes,
+        r.final_managed,
+        r.final_decimated,
+        r.final_visible,
+    ));
+    out.push_str(
+        "note: managed/decimated are positional upper bounds (all Y layers, mesh-empty \
+         chunks included; the client spawns only mesh-nonempty chunks). decimated = Far+Beyond \
+         (uses_decimated_mesh); visible excludes Beyond (empty VisibilityRange culled). \
+         category_changes are client full<->decimated in-place respawns, not load/unload churn",
+    );
+    out
+}
+
+/// Render one stream-sim report as a JSON object (see `--json`):
+/// config, per-step array, and summary aggregates. Pure (no I/O).
+pub fn render_stream_sim_json(
+    kind: MapKind,
+    source: &str,
+    report: &StreamSimGridReport,
+    cfg: &StreamSimConfig,
+) -> String {
+    let r = &report.result;
+    let steps = r
+        .steps
+        .iter()
+        .map(|s| {
+            format!(
+                "    {{\"chunk\": [{}, {}, {}], \"managed\": {}, \"managed_columns\": {}, \
+                 \"decimated\": {}, \"far\": {}, \"beyond\": {}, \"visible\": {}, \
+                 \"spawned_this_step\": {}, \"despawned_this_step\": {}, \
+                 \"category_changes\": {}}}",
+                s.chunk.x,
+                s.chunk.y,
+                s.chunk.z,
+                s.managed,
+                s.managed_columns,
+                s.decimated,
+                s.far,
+                s.beyond,
+                s.visible,
+                s.spawned_this_step,
+                s.despawned_this_step,
+                s.category_changes,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    format!(
+        "{{\n\
+         \x20 \"map\": \"{}\",\n\
+         \x20 \"source\": \"{}\",\n\
+         \x20 \"mode\": \"stream-sim\",\n\
+         \x20 \"chunks_dims\": [{}, {}, {}],\n\
+         \x20 \"total_chunks\": {},\n\
+         \x20 \"nonempty_chunks\": {},\n\
+         \x20 \"config\": {{\"view_distance_m\": {}, \"load_radius_chunks\": {}, \
+         \"unload_radius_chunks\": {}, \"lod_distances_m\": [{}], \"hysteresis_m\": {}, \
+         \"check_interval_s\": {}}},\n\
+         \x20 \"steps\": [\n{}\n\x20 ],\n\
+         \x20 \"summary\": {{\"steps\": {}, \"peak_managed\": {}, \"peak_managed_columns\": {}, \
+         \"peak_decimated\": {}, \"peak_far\": {}, \"peak_beyond\": {}, \"peak_visible\": {}, \
+         \"total_spawned\": {}, \"total_despawned\": {}, \"churn\": {}, \
+         \"category_changes\": {}, \"final_managed\": {}, \"final_managed_columns\": {}, \
+         \"final_decimated\": {}, \"final_far\": {}, \"final_beyond\": {}, \
+         \"final_visible\": {}}}\n\
+         }}",
+        kind.label(),
+        json_escape(source),
+        report.chunks_dims.x,
+        report.chunks_dims.y,
+        report.chunks_dims.z,
+        report.total_chunks,
+        report.nonempty_chunks,
+        cfg.lod_distances_m[2],
+        cfg.load_radius_chunks,
+        cfg.unload_radius_chunks,
+        stream_sim_lod_list(cfg),
+        cfg.hysteresis_m,
+        cfg.check_interval_s,
+        steps,
+        r.steps.len(),
+        r.peak_managed,
+        r.peak_managed_columns,
+        r.peak_decimated,
+        r.peak_far,
+        r.peak_beyond,
+        r.peak_visible,
+        r.total_spawned,
+        r.total_despawned,
+        r.churn,
+        r.total_category_changes,
+        r.final_managed,
+        r.final_managed_columns,
+        r.final_decimated,
+        r.final_far,
+        r.final_beyond,
+        r.final_visible,
+    )
+}
+
 /// `mapbench` subcommand entry point. `args` excludes the `mapbench`
 /// word. Returns the process exit code (0 ok, 2 usage).
 pub fn run_cli(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let chunks_mode = args.iter().any(|a| a == "--chunks");
+    let stream_sim_mode = args.iter().any(|a| a == "--stream-sim");
     let filtered: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--json" && *a != "--chunks")
+        .filter(|a| *a != "--json" && *a != "--chunks" && *a != "--stream-sim")
         .cloned()
         .collect();
     let args: &[String] = &filtered;
@@ -558,12 +1208,42 @@ pub fn run_cli(args: &[String]) -> i32 {
         eprintln!("mapbench: too many arguments\n{USAGE}");
         return 2;
     }
+    if chunks_mode && stream_sim_mode {
+        eprintln!("mapbench: --chunks cannot combine with --stream-sim\n{USAGE}");
+        return 2;
+    }
     if chunks_mode && matches!(args.first().map(|s| s.as_str()), Some("all")) {
         eprintln!("mapbench: --chunks takes a single map kind, not `all`\n{USAGE}");
         return 2;
     }
     if matches!(args.first().map(|s| s.as_str()), Some("all")) {
         let kinds = bench_all_kinds();
+        if stream_sim_mode {
+            // `all` loops fixed+procedural sequentially (like the
+            // totals report); `--chunks` is the only single-kind mode.
+            let cfg = StreamSimConfig::default();
+            if json {
+                let parts: Vec<String> = kinds
+                    .iter()
+                    .map(|&k| {
+                        let built = build_map(k);
+                        let report = stream_sim_for_grid(&built.grid, &cfg);
+                        render_stream_sim_json(k, &built.source, &report, &cfg)
+                    })
+                    .collect();
+                println!("{}", render_json_array(&parts));
+            } else {
+                for &k in &kinds {
+                    let built = build_map(k);
+                    let report = stream_sim_for_grid(&built.grid, &cfg);
+                    println!(
+                        "{}\n",
+                        render_stream_sim_text(k, &built.source, &report, &cfg)
+                    );
+                }
+            }
+            return 0;
+        }
         if json {
             let parts: Vec<String> = kinds
                 .iter()
@@ -595,6 +1275,22 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     let built = build_map(kind);
+    if stream_sim_mode {
+        let cfg = StreamSimConfig::default();
+        let report = stream_sim_for_grid(&built.grid, &cfg);
+        if json {
+            println!(
+                "{}",
+                render_stream_sim_json(kind, &built.source, &report, &cfg)
+            );
+        } else {
+            println!(
+                "{}",
+                render_stream_sim_text(kind, &built.source, &report, &cfg)
+            );
+        }
+        return 0;
+    }
     if chunks_mode {
         let chunks = per_chunk_stats(&built.grid);
         if json {
@@ -908,5 +1604,261 @@ mod tests {
             "{json}"
         );
         assert!(json.contains("\"generation_ms\": 12.0"), "{json}");
+    }
+
+    #[test]
+    fn stream_sim_disc_lod_and_config_mirror_client() {
+        // Disc: XZ-only, y pinned to the centre's y (client lines 304-316).
+        let c = IVec3::new(10, 3, -5);
+        assert_eq!(stream_sim_desired_chunks(c, 0), vec![c]);
+        assert_eq!(stream_sim_desired_chunks(c, 1).len(), 5);
+        assert_eq!(stream_sim_desired_chunks(c, 2).len(), 13);
+        assert_eq!(stream_sim_desired_chunks(c, -3), vec![c]);
+        assert!(stream_sim_desired_chunks(c, 2).iter().all(|v| v.y == 3));
+        assert!(stream_sim_desired_chunks(c, 1).contains(&IVec3::new(11, 3, -5)));
+        assert!(!stream_sim_desired_chunks(c, 1).contains(&IVec3::new(11, 3, -6)));
+        // XZ distance ignores Y (client lines 320-324).
+        assert_eq!(
+            stream_sim_chunk_distance_xz(IVec3::new(0, 0, 0), IVec3::new(3, 99, 4)),
+            5.0
+        );
+        // Floor division for chunk coords (client lines 291-298).
+        assert_eq!(
+            stream_sim_chunk_coord_of(Vec3::new(-0.1, 8.0, -8.1)),
+            IVec3::new(-1, 1, -2)
+        );
+        assert_eq!(
+            stream_sim_chunk_coord_of(Vec3::new(7.99, 0.0, 0.0)),
+            IVec3::ZERO
+        );
+        // Chunk centre round-trips (client lines 327-329).
+        assert_eq!(
+            stream_sim_chunk_center_world(IVec3::ZERO),
+            Vec3::new(4.0, 4.0, 4.0)
+        );
+        assert_eq!(
+            stream_sim_chunk_coord_of(stream_sim_chunk_center_world(IVec3::new(-2, 1, 3))),
+            IVec3::new(-2, 1, 3)
+        );
+        // LOD boundaries inclusive at the low edge (client: 50->Mid,
+        // 100->Far, 150->Beyond under [50, 100, 150]).
+        let d = [50.0, 100.0, 150.0];
+        assert_eq!(stream_sim_lod_for_distance(0.0, d), StreamSimLodBand::Near);
+        assert_eq!(
+            stream_sim_lod_for_distance(49.99, d),
+            StreamSimLodBand::Near
+        );
+        assert_eq!(stream_sim_lod_for_distance(50.0, d), StreamSimLodBand::Mid);
+        assert_eq!(stream_sim_lod_for_distance(99.99, d), StreamSimLodBand::Mid);
+        assert_eq!(stream_sim_lod_for_distance(100.0, d), StreamSimLodBand::Far);
+        assert_eq!(
+            stream_sim_lod_for_distance(149.99, d),
+            StreamSimLodBand::Far
+        );
+        assert_eq!(
+            stream_sim_lod_for_distance(150.0, d),
+            StreamSimLodBand::Beyond
+        );
+        assert_eq!(
+            stream_sim_lod_for_distance(10_000.0, d),
+            StreamSimLodBand::Beyond
+        );
+        // Far+Beyond share the decimated category; Beyond range empty.
+        assert!(!StreamSimLodBand::Near.uses_decimated_mesh());
+        assert!(!StreamSimLodBand::Mid.uses_decimated_mesh());
+        assert!(StreamSimLodBand::Far.uses_decimated_mesh());
+        assert!(StreamSimLodBand::Beyond.uses_decimated_mesh());
+        assert_eq!(StreamSimLodBand::Beyond.range_m(d), (150.0, 150.0));
+        assert_eq!(StreamSimLodBand::Near.range_m(d), (0.0, 50.0));
+        // Config derivation at 150 m reproduces the Low defaults.
+        let cfg = StreamSimConfig::default();
+        assert_eq!(cfg, StreamSimConfig::for_view_distance(150.0));
+        assert_eq!(cfg.load_radius_chunks, 19);
+        assert_eq!(cfg.unload_radius_chunks, 21);
+        assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
+        assert_eq!(cfg.hysteresis_m, 16.0);
+        assert_eq!(cfg.check_interval_s, 0.25);
+        assert_eq!(StreamSimConfig::for_view_distance(f32::NAN), cfg);
+        assert_eq!(StreamSimConfig::for_view_distance(-5.0), cfg);
+        let med = StreamSimConfig::for_view_distance(250.0);
+        assert_eq!((med.load_radius_chunks, med.unload_radius_chunks), (32, 34));
+        assert_eq!(med.lod_distances_m, [83.0, 167.0, 250.0]);
+        // Hysteresis predicates: load inclusive, unload strict.
+        assert!(cfg.should_load(19.0));
+        assert!(!cfg.should_load(20.0));
+        assert!(!cfg.should_unload(21.0));
+        assert!(cfg.should_unload(21.01));
+        assert!(cfg.in_hysteresis_band(20.0));
+        assert!(cfg.in_hysteresis_band(21.0));
+        assert!(!cfg.in_hysteresis_band(19.0));
+    }
+
+    #[test]
+    fn stream_sim_hysteresis_oscillation_never_despawns() {
+        // Small synthetic grid/config so the test stays fast. Camera
+        // oscillates 11 <-> 10 (z=15): column x=13 is at distance 2
+        // (loads) from 11 and 3 (hysteresis band) from 10.
+        let cfg = StreamSimConfig {
+            load_radius_chunks: 2,
+            unload_radius_chunks: 4,
+            lod_distances_m: [1000.0, 2000.0, 3000.0],
+            hysteresis_m: 16.0,
+            check_interval_s: 0.25,
+        };
+        assert!(cfg.in_hysteresis_band(3.0));
+        assert!(!cfg.should_load(3.0));
+        let path: Vec<IVec3> = [11, 10, 11, 10, 11, 10]
+            .iter()
+            .map(|&x| IVec3::new(x, 0, 15))
+            .collect();
+        let result = simulate_stream_path(&path, IVec3::new(30, 1, 30), &cfg);
+        assert_eq!(result.steps.len(), 6);
+        // Warm-up loads the r=2 disc (13 cells at ny=1); after that no
+        // step may despawn, so the step-0 disc (incl. column 13, in
+        // the hysteresis band on even steps) is retained throughout.
+        assert_eq!(result.steps[0].managed, 13);
+        assert_eq!(result.steps[0].spawned_this_step, 13);
+        assert!(
+            result.steps[1..].iter().all(|s| s.despawned_this_step == 0),
+            "hysteresis must prevent load/unload flicker: {:?}",
+            result.steps
+        );
+        assert_eq!(result.total_despawned, 0);
+        assert!(result.final_managed >= 13);
+    }
+
+    #[test]
+    fn stream_sim_decimated_includes_beyond_visible_excludes_it() {
+        // 1-D row (ny=nz=1): distance from the camera-chunk centre to
+        // a chunk dx away is exactly dx*8 m.
+        let cfg = StreamSimConfig {
+            load_radius_chunks: 5,
+            unload_radius_chunks: 7,
+            lod_distances_m: [16.0, 24.0, 32.0],
+            hysteresis_m: 16.0,
+            check_interval_s: 0.25,
+        };
+        let dims = IVec3::new(30, 1, 1);
+        let one = simulate_stream_path(&[IVec3::new(15, 0, 0)], dims, &cfg);
+        let s0 = one.steps[0];
+        // dx 0,1 Near; 2 Mid; 3 Far (24 m); 4,5 Beyond (>=32 m), both sides.
+        assert_eq!(s0.managed, 11);
+        assert_eq!(s0.far, 2);
+        assert_eq!(s0.beyond, 4);
+        assert_eq!(s0.decimated, 6, "decimated = Far+Beyond");
+        assert_eq!(s0.visible, 7, "visible excludes Beyond");
+        assert_eq!(one.peak_decimated, 6);
+        // Move 5 chunks west: 3 unloads (dx>7), 5 loads, and all 8
+        // survivors cross the full<->decimated category.
+        let two = simulate_stream_path(&[IVec3::new(15, 0, 0), IVec3::new(10, 0, 0)], dims, &cfg);
+        let s1 = two.steps[1];
+        assert_eq!(s1.despawned_this_step, 3);
+        assert_eq!(s1.spawned_this_step, 5);
+        assert_eq!(s1.managed, 13);
+        assert_eq!(s1.category_changes, 8);
+        assert_eq!(s1.far, 2);
+        assert_eq!(s1.beyond, 6);
+        assert_eq!(s1.decimated, 8);
+        assert_eq!(
+            s1.visible, 7,
+            "visible = managed-beyond (Far stays visible)"
+        );
+        assert_eq!(two.total_spawned, 16);
+        assert_eq!(two.total_despawned, 3);
+        assert_eq!(two.churn, 19);
+        assert_eq!(two.final_managed, 13);
+    }
+
+    #[test]
+    fn stream_sim_fixed_map_counts_are_sane() {
+        let cfg = StreamSimConfig::default();
+        let built = build_map(MapKind::Fixed);
+        let report = stream_sim_for_grid(&built.grid, &cfg);
+        assert_eq!(report.chunks_dims, IVec3::new(8, 2, 8));
+        assert_eq!(report.total_chunks, 128);
+        // Centre-row path: world centre (32, 5, 32) m -> chunk (4,0,4).
+        assert_eq!(report.path.len(), 8);
+        assert_eq!(report.path[0], IVec3::new(0, 0, 4));
+        assert_eq!(report.path[7], IVec3::new(7, 0, 4));
+        let r = &report.result;
+        // The 64 m map fits inside one load disc from every step, so
+        // step 0 loads all 128 positional chunks and nothing unloads.
+        assert_eq!(r.peak_managed, 128);
+        assert_eq!(r.final_managed, 128);
+        assert_eq!(r.total_spawned, 128);
+        assert_eq!(r.total_despawned, 0);
+        assert_eq!(r.churn, 128);
+        // Peak managed columns fit a single unload disc (XZ invariant).
+        let disc_unload = stream_sim_desired_chunks(IVec3::ZERO, cfg.unload_radius_chunks).len();
+        assert!(r.peak_managed_columns <= disc_unload);
+        assert!(r.peak_managed <= disc_unload);
+        // 64 m across: no chunk centre is 100 m from any path camera.
+        assert_eq!(r.peak_decimated, 0);
+        assert_eq!(r.final_visible, r.final_managed);
+        // Ground truth: same nonempty count per_chunk_stats reports,
+        // and positional managed is an upper bound over it.
+        assert_eq!(
+            report.nonempty_chunks,
+            per_chunk_stats(&built.grid).len() as u64
+        );
+        assert!(report.nonempty_chunks > 0);
+        assert!(report.nonempty_chunks <= report.total_chunks);
+        assert!(report.nonempty_chunks <= r.final_managed as u64);
+    }
+
+    #[test]
+    fn stream_sim_renderers_and_cli_rejection() {
+        let g = grid_with(
+            IVec3::new(64, 32, 32),
+            &[IVec3::new(0, 0, 0), IVec3::new(63, 0, 0)],
+        );
+        let cfg = StreamSimConfig::default();
+        let report = stream_sim_for_grid(&g, &cfg);
+        assert_eq!(report.chunks_dims, IVec3::new(2, 1, 1));
+        assert_eq!(report.nonempty_chunks, 2);
+        assert_eq!(report.result.steps.len(), 2);
+        let text = render_stream_sim_text(MapKind::Fixed, "src", &report, &cfg);
+        assert!(text.contains("mapbench stream-sim: fixed (src)"), "{text}");
+        assert!(text.contains("load_radius_chunks=19"), "{text}");
+        assert!(text.contains("step 0: chunk (0,0,0) managed=2"), "{text}");
+        assert!(text.contains("spawned_this_step=2"), "{text}");
+        assert!(text.contains("despawned_this_step=0"), "{text}");
+        assert!(text.contains("stream-sim steps: 2"), "{text}");
+        assert!(text.contains("churn (spawn+despawn): 2"), "{text}");
+        assert!(text.contains("decimated = Far+Beyond"), "{text}");
+        let json = render_stream_sim_json(MapKind::Fixed, "src", &report, &cfg);
+        assert!(json.contains("\"mode\": \"stream-sim\""), "{json}");
+        assert!(json.contains("\"load_radius_chunks\": 19"), "{json}");
+        assert!(
+            json.contains("\"lod_distances_m\": [50, 100, 150]"),
+            "{json}"
+        );
+        assert!(json.contains("\"chunk\": [0, 0, 0]"), "{json}");
+        assert!(json.contains("\"spawned_this_step\": 2"), "{json}");
+        assert!(json.contains("\"churn\": 2"), "{json}");
+        assert!(json.contains("\"nonempty_chunks\": 2"), "{json}");
+        // --chunks + --stream-sim is a usage error in either order,
+        // before any map is built; unknown kinds still exit 2.
+        assert_eq!(
+            run_cli(&[
+                "--chunks".to_string(),
+                "--stream-sim".to_string(),
+                "fixed".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&["--stream-sim".to_string(), "--chunks".to_string()]),
+            2
+        );
+        assert_eq!(
+            run_cli(&["--stream-sim".to_string(), "bogus".to_string()]),
+            2
+        );
+        assert!(USAGE.contains("--stream-sim"), "{USAGE}");
+        assert!(
+            USAGE.contains("cannot combine with `all` or `--stream-sim`"),
+            "{USAGE}"
+        );
     }
 }
