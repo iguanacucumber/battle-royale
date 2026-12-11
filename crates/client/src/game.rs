@@ -529,14 +529,22 @@ fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
     });
 }
 
-/// Warn-only startup map validation, mirroring the server's
+/// Startup map validation, mirroring the server's
 /// `log_startup_map_validation` (server `sim.rs`, PR #38): validate the
 /// active grid with just the client's own snapped local spawn under the
 /// default `tools::mapcheck` config and log via the shared
 /// `summarize_map_issues` summarizer plus per-issue lines in the server
-/// format. Never aborts startup: dev maps intentionally fail
-/// `BorderOpen` (jumpable lip, zone containment), so that error on the
-/// default map is expected noise — see `docs/MAP.md`.
+/// format. Warn-only by default — never aborts startup: dev maps
+/// intentionally fail `BorderOpen` (jumpable lip, zone containment), so
+/// that error on the default map is expected noise — see `docs/MAP.md`.
+/// Opt-in strict mode for shipped maps: `BR_MAP_STRICT` (truthy
+/// `1`/`true`/`yes`/`on` case-insensitively; see
+/// `tools::mapcheck::strict_enabled_for`) is read here — inside this
+/// log helper, the single seam, mirroring the server. In strict mode
+/// every issue is still logged, then an error-severity verdict panics
+/// `'[client] strict map validation failed: {summary}'` so a shipped
+/// client refuses to load an invalid map instead of meshing it.
+/// Non-strict logging is unchanged.
 fn log_startup_map_validation(grid: &VoxelGrid, local_spawn: Vec3) {
     let issues = tools::mapcheck::validate_map(
         grid,
@@ -544,19 +552,31 @@ fn log_startup_map_validation(grid: &VoxelGrid, local_spawn: Vec3) {
         &tools::mapcheck::MapValidationConfig::default(),
     );
     let summary = tools::mapcheck::summarize_map_issues(&issues);
+    let strict = tools::mapcheck::strict_validation_enabled();
+    let fail = tools::mapcheck::strict_should_fail(&issues, strict);
     if issues.is_empty() {
         eprintln!("[client] map validation: {summary}");
     } else {
-        eprintln!(
-            "[client] map validation: {summary} (warn-only, continuing; \
-             BorderOpen on dev maps is expected noise — see docs/MAP.md)"
-        );
+        if fail {
+            eprintln!(
+                "[client] map validation: {summary} (BR_MAP_STRICT=1 strict mode; \
+                 see docs/MAP.md)"
+            );
+        } else {
+            eprintln!(
+                "[client] map validation: {summary} (warn-only, continuing; \
+                 BorderOpen on dev maps is expected noise — see docs/MAP.md)"
+            );
+        }
         for issue in &issues {
             eprintln!(
                 "[client] mapcheck {:?} voxel {:?}: {}",
                 issue.kind, issue.voxel, issue.message
             );
         }
+    }
+    if fail {
+        panic!("[client] strict map validation failed: {summary}");
     }
 }
 
@@ -598,8 +618,9 @@ pub fn install(app: &mut App) {
     // centre, as before. Same derivation as the server's, so a lone
     // client's first Ack reconciles with ~zero error.
     let spawn_pos = local_spawn_on_grid(&grid, &embedded_spawns);
-    // Once-per-startup warn-only map validation (mirrors the server):
-    // grid + local spawn now exist; startup continues regardless.
+    // Once-per-startup map validation (mirrors the server): warn-only
+    // by default; under opt-in BR_MAP_STRICT the helper panics on
+    // errors so a shipped client refuses an invalid map at load.
     log_startup_map_validation(&grid, spawn_pos);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 

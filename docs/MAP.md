@@ -205,18 +205,32 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 ## Integrator checklist
 
 1. Wire `validate_map` into map loading: server startup logs
-   warn-only validation over the active map + snapped spawns (the
-   BRMP embedded set in `BR_MAP_FILE` mode, else 20 derived spawns);
-   client startup now does the same warn-only check at install
+   validation over the active map + snapped spawns (the BRMP embedded
+   set in `BR_MAP_FILE` mode, else `cfg.max_players` derived spawns);
+   client startup does the same check at install
    (`crates/client/src/game.rs`: active grid + just the client's own
    snapped local spawn, default config), logging the shared
    `tools::mapcheck::summarize_map_issues` one-liner plus per-issue
    lines mirroring the server format, and `mapcheck --active` covers
-   the same check from tools. Both sides continue regardless — never
-   abort: dev maps intentionally fail `BorderOpen`, so that error on
-   the default map is expected noise in the log. Still open: gating
-   meshing/client loading on errors for shipped maps (hence warn-only
-   today).
+   the same check from tools. **Warn-only by default**: both sides
+   continue regardless — dev maps intentionally fail `BorderOpen`, so
+   that error on the default map is expected noise in the log.
+   **Strict opt-in shipped gating done**: set `BR_MAP_STRICT=1`
+   (truthy set exactly `1`/`true`/`yes`/`on`, ASCII case-insensitive,
+   no trimming; everything else including unset/empty is false — pure
+   helpers `strict_enabled_for` / `strict_validation_enabled` /
+   `strict_should_fail` in `tools::mapcheck`) and both startup log
+   fns — the env var is read inside the log fn/helper, the single
+   seam, so `validate_startup_map` itself stays non-panicking — log
+   every issue, then panic `[server] strict map validation failed:
+   {summary}` / `[client] strict map validation failed: {summary}`
+   if any error-severity issue is present (warnings alone never
+   fail; non-strict logging is unchanged). That gates server boot
+   and client install-time loading on errors for shipped maps when
+   opted in (the default dev map's `BorderOpen` panics under strict
+   by design — do not enable strict against dev maps). Still open:
+   mesher-side gating beyond startup (refusing to mesh/stream chunks
+   of an invalid map after load).
 2. Decide the spawnfile format (or drop the CLI argument and require
    in-process spawns). Shared spawn unification landed in PR #66 and
    tools `--active` delegates to it (PR #69); the text spawnfile format
