@@ -18,7 +18,7 @@ battle-royale tools
   vox [--json] <file.vox> [out.dump|.brmp] import a MagicaVoxel .vox model, print stats (+ optional dump/BRMP output)
   mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
   mapbench [active|fixed|procedural] headless map stats: dims/faces/draw-call est/BRMP size (default active, honors BR_MAP)
-  replay --selftest    run the built-in replay scenario, print its digest
+  replay [--json] --selftest run the built-in replay scenario, print its digest
   credits [--json] [MANIFEST] print credits grouped by license (default assets/MANIFEST.csv)
   bots                 headless server+bots harness (server crate, see crates/server)
   help                 this text";
@@ -149,22 +149,33 @@ fn cmd_vox(args: &[String]) -> ExitCode {
     }
 }
 
+/// JSON rendering of the replay selftest result (digest as hex string,
+/// matching the text `0x{digest:016x}` format).
+fn replay_selftest_json(inputs: usize, digest: u64, final_pos: glam::Vec3) -> String {
+    format!(
+        "{{\n  \"inputs\": {inputs},\n  \"digest\": \"0x{digest:016x}\",\n  \"final_pos\": [{}, {}, {}]\n}}",
+        final_pos.x, final_pos.y, final_pos.z
+    )
+}
+
 fn cmd_replay(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "--selftest") {
         let (inputs, world, cfg, spawn) = builtin_replay_scenario();
         let digest = replay_digest(&inputs, &world, &cfg, &spawn);
-        println!("replay selftest: {} inputs", inputs.len());
-        println!("digest: 0x{digest:016x}");
-        println!("final pos: {:?}", {
-            let mut st = spawn;
-            for inp in &inputs {
-                st = shared::step(&st, inp, cfg.tick_dt(), &world, &cfg);
-            }
-            st.pos
-        });
+        let mut st = spawn;
+        for inp in &inputs {
+            st = shared::step(&st, inp, cfg.tick_dt(), &world, &cfg);
+        }
+        if args.iter().any(|a| a == "--json") {
+            println!("{}", replay_selftest_json(inputs.len(), digest, st.pos));
+        } else {
+            println!("replay selftest: {} inputs", inputs.len());
+            println!("digest: 0x{digest:016x}");
+            println!("final pos: {:?}", st.pos);
+        }
         ExitCode::SUCCESS
     } else {
-        eprintln!("usage: tools replay --selftest");
+        eprintln!("usage: tools replay [--json] --selftest");
         ExitCode::from(2)
     }
 }
@@ -411,6 +422,14 @@ mod tests {
             render_credit_entry(&sample_row()),
             "- `a.ogg` (id `x1`) — Ann \"A\" — **attribution required**; modified: yes"
         );
+    }
+
+    #[test]
+    fn replay_selftest_json_shape() {
+        let json = replay_selftest_json(600, 0xabc, glam::Vec3::new(1.5, 2.25, -3.0));
+        assert!(json.contains("\"inputs\": 600"), "{json}");
+        assert!(json.contains("\"digest\": \"0x0000000000000abc\""), "{json}");
+        assert!(json.contains("\"final_pos\": [1.5, 2.25, -3]"), "{json}");
     }
 
     #[test]
