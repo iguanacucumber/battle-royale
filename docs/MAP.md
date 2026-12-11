@@ -93,6 +93,14 @@ and a unit test pins it: default config → exactly `[BorderOpen]`;
 maps should either accept that one error or disable the border check
 consciously; battle-royale maps must close the border.
 
+The 400 m map (`generate_large_map`, `BR_MAP=large400`) validates
+**structure-only PASS (0 errors, 0 warnings)** via
+`mapcheck --active large400` (smoke-run 2026-12-11; not a unit test —
+123M cells is too heavy for the suite, and reachability is skipped
+above 64M cells regardless). Its border/no-grapple/floating scans are
+clean; spawn-list validation for large400 is still pending the shared
+spawn unification (server-side large400 spawns).
+
 ## CLI
 
 ```
