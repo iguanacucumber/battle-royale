@@ -343,17 +343,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
                     if !is_solid(grid, v) || grid.no_grapple[idx(dims, x, y, z)] {
                         continue;
                     }
-                    let exposed = [
-                        IVec3::new(x - 1, y, z),
-                        IVec3::new(x + 1, y, z),
-                        IVec3::new(x, y - 1, z),
-                        IVec3::new(x, y + 1, z),
-                        IVec3::new(x, y, z - 1),
-                        IVec3::new(x, y, z + 1),
-                    ]
-                    .iter()
-                    .any(|&n| !in_bounds(grid, n) || !is_solid(grid, n));
-                    if exposed {
+                    if grid.is_exposed(v) {
                         anchors.push(v);
                     }
                 }

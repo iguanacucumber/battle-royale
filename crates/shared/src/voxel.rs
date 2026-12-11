@@ -99,6 +99,28 @@ impl VoxelGrid {
             self.voxels[i] = palette;
         }
     }
+    /// True when `v` is solid and at least one face neighbour is empty
+    /// or outside the grid (outside counts as exposed on every side,
+    /// matching [`VoxelGrid::get`] returning 0 out of bounds — note this
+    /// deliberately differs from [`WorldQuery::is_solid`]'s implicit
+    /// solid floor at `y < 0`: exposedness is a grid-geometry question,
+    /// not a physics one). Empty/out-of-bounds `v` is never exposed.
+    pub fn is_exposed(&self, v: IVec3) -> bool {
+        if self.get(v) == 0 {
+            return false;
+        }
+        [
+            IVec3::new(1, 0, 0),
+            IVec3::new(-1, 0, 0),
+            IVec3::new(0, 1, 0),
+            IVec3::new(0, -1, 0),
+            IVec3::new(0, 0, 1),
+            IVec3::new(0, 0, -1),
+        ]
+        .iter()
+        .any(|&d| self.get(v + d) == 0)
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -615,6 +637,24 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn is_exposed_cases() {
+        // Single solid voxel: exposed on all sides.
+        let mut g = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        assert!(!g.is_exposed(IVec3::new(1, 1, 1))); // empty cell
+        g.set(IVec3::new(1, 1, 1), 1);
+        assert!(g.is_exposed(IVec3::new(1, 1, 1)));
+        // Solid 3x3x3 block: centre buried, face centre exposed,
+        // corner exposed via out-of-grid neighbours.
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(2, 2, 2), 1);
+        assert!(!g.is_exposed(IVec3::new(1, 1, 1)));
+        assert!(g.is_exposed(IVec3::new(1, 1, 0)));
+        assert!(g.is_exposed(IVec3::new(0, 0, 0)));
+        // Out-of-bounds query is never exposed.
+        assert!(!g.is_exposed(IVec3::new(-1, 0, 0)));
+        assert!(!g.is_exposed(IVec3::new(3, 1, 1)));
     }
 
     #[test]
