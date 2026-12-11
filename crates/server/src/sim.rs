@@ -19,8 +19,9 @@ use shared::data::Store as _;
 use shared::movement::{GrapplePhase, MoveState, PlayerInput, PlayerState, step, validate_grapple};
 use shared::netcode::LagCompHistory;
 use shared::protocol::{
-    AckState, ClientMsg, ReliableClientEvent, ReliableServerEvent, ServerMsg, SnapshotPlayer,
-    encode_server, grapple_phase_id, quantize_cm, quantize_vel, quantize_yaw,
+    AckState, ClientMsg, LOOT_PICKUP_RANGE_M, LootItem, MAX_OWNED_WEAPONS, ReliableClientEvent,
+    ReliableServerEvent, ServerMsg, SnapshotPlayer, WeaponSlotState, encode_server,
+    grapple_phase_id, quantize_cm, quantize_vel, quantize_yaw,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -52,6 +53,85 @@ pub const MATCH_STATE_ENDED: u8 = 3;
 pub const COUNTDOWN_TICKS: u64 = 180;
 /// Deterministic match seed sent in `MatchStart`.
 pub const MATCH_SEED: u32 = 1337;
+/// Weapon-switch cooldown: 15 ticks = 0.25 s at 60 Hz (server `tick_count`).
+pub const SWITCH_COOLDOWN_TICKS: u64 = 15;
+/// Loot-pickup cooldown: 30 ticks = 0.5 s at 60 Hz, set only on success.
+pub const PICKUP_COOLDOWN_TICKS: u64 = 30;
+
+// ---------------------------------------------------------------------------
+// Floor loot (weapon pickups)
+// ---------------------------------------------------------------------------
+//
+// Deterministic loot table derived from the shared test map's fixed
+// structures (`shared::voxel::build_test_map`): every point sits in a
+// `reserved` footprint where the seeded cover scatter is excluded, on a
+// known surface (floor top y=1.0, staircase platform y=4.0, tower-B
+// platform y=6.25, ramp platform y=5.0), so points are reachable and
+// never buried in cover for any map seed. Weapon assignment cycles the
+// catalog minus the starter weapon (index 0), so with the shipped
+// table the points grant shotgun, sniper, smg, shotgun, sniper, smg
+// (lmg joins the cycle when `data/weapons.ron` is loaded). Loot spawns
+// with a full magazine and is one-time per match: a successful pickup
+// despawns it for everyone; all points respawn on match reset
+// (`reset_players_to_spawns`). No death-drop loot in this slice.
+//
+// Ammo inheritance rules (server-authoritative, applied in
+// `handle_pickup`):
+// - New weapon, free slot: appended to the inventory with the loot's
+//   magazine (full) and auto-equipped (previous = old equipped).
+// - New weapon, full inventory (3): rejected, loot stays (no swap).
+// - Duplicate of an owned weapon: no new slot; its magazine becomes
+//   `max(current, loot ammo)` clamped to mag size and any running
+//   reload is cancelled; the weapon is auto-equipped.
+// - Switching never cancels a reload: per-weapon reload timers keep
+//   running in the background and refill that weapon's magazine.
+/// One floor-loot entity on the server map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootEntity {
+    pub loot_id: u32,
+    pub weapon_id: String,
+    pub pos: Vec3,
+    pub ammo_left: u32,
+    pub taken: bool,
+}
+
+/// Fixed loot positions (see derivation above), in loot_id order (1-based).
+pub fn loot_points() -> Vec<Vec3> {
+    vec![
+        Vec3::new(28.0, 1.0, 28.0), // spawn plateau NW corner
+        Vec3::new(23.5, 4.0, 15.5), // staircase-A platform top
+        Vec3::new(53.0, 6.25, 52.0), // tower-B platform top (GRAPPLE_TOWER_B)
+        Vec3::new(41.5, 5.0, 49.5), // ramp-B platform top
+        Vec3::new(6.5, 1.0, 9.0),   // floor west of tower-A column
+        Vec3::new(36.0, 1.0, 36.0), // spawn plateau SE corner
+    ]
+}
+
+/// Build the full loot set for a weapon catalog (empty catalog = no loot).
+pub fn build_loot(weapons: &[WeaponDef]) -> Vec<LootEntity> {
+    if weapons.is_empty() {
+        return Vec::new();
+    }
+    let cycle: &[WeaponDef] = if weapons.len() > 1 {
+        &weapons[1..]
+    } else {
+        weapons
+    };
+    loot_points()
+        .into_iter()
+        .enumerate()
+        .map(|(i, pos)| {
+            let w = &cycle[i % cycle.len()];
+            LootEntity {
+                loot_id: (i + 1) as u32,
+                weapon_id: w.id.clone(),
+                pos,
+                ammo_left: w.mag_size,
+                taken: false,
+            }
+        })
+        .collect()
+}
 /// Env var naming the SQLite file for the production (UDP) sim.
 pub const DB_ENV: &str = "BR_DB";
 /// Default SQLite file when [`DB_ENV`] is unset.
@@ -373,9 +453,19 @@ pub struct PlayerEntry {
     pub spawn_index: usize,
     /// Lobby ready flag (meaningful in Lobby/Ended states).
     pub ready: bool,
-    /// Last weapon fired (or the default first weapon); manual `Reload`
-    /// targets this weapon.
+    /// Equipped weapon (must be in `owned_weapons`); manual `Reload`
+    /// targets this weapon and `Fire` is only accepted for it.
     pub current_weapon: String,
+    /// Owned weapon ids in slot order (slot 1 first, max
+    /// `MAX_OWNED_WEAPONS`). Starts with the first catalog weapon.
+    pub owned_weapons: Vec<String>,
+    /// Weapon equipped before `current_weapon` (empty = none yet);
+    /// target of `SwitchWeaponPrevious` (Q).
+    pub previous_weapon: String,
+    /// Tick of the last accepted switch (switch-cooldown gate).
+    pub last_switch_tick: Option<u64>,
+    /// Tick of the last successful pickup (pickup-cooldown gate).
+    pub last_pickup_tick: Option<u64>,
     /// Per-weapon magazine state, keyed by weapon id.
     pub ammo: HashMap<String, WeaponAmmo>,
 }
@@ -397,6 +487,7 @@ impl PlayerEntry {
             .first()
             .map(|w| w.id.clone())
             .unwrap_or_else(|| "rifle".to_string());
+        let owned_weapons = vec![current_weapon.clone()];
         Self {
             id,
             name,
@@ -424,6 +515,10 @@ impl PlayerEntry {
             spawn_index,
             ready: false,
             current_weapon,
+            owned_weapons,
+            previous_weapon: String::new(),
+            last_switch_tick: None,
+            last_pickup_tick: None,
             ammo,
         }
     }
@@ -444,6 +539,8 @@ pub struct ServerSim {
     pub tick_count: u64,
     pub history: LagCompHistory,
     pub weapons: Vec<WeaponDef>,
+    /// Floor-loot entities for this match (see [`build_loot`]).
+    pub loot: Vec<LootEntity>,
     pub skins: Vec<SkinDef>,
     /// Wallet/inventory persistence (shared `Store` trait, SQLite impl).
     /// Player key is the decimal player id, as in the former stub wallet.
@@ -530,6 +627,7 @@ impl ServerSim {
         // the zone meaningful here; remove when the real map lands.
         cfg.zone_start_radius = 40.0;
         let zone = ZoneState::new(&cfg, WORLD_CENTER);
+        let loot = build_loot(&weapons);
         Self {
             cfg,
             world: build_server_world(),
@@ -538,6 +636,7 @@ impl ServerSim {
             tick_count: 0,
             history: LagCompHistory::default(),
             weapons,
+            loot,
             skins,
             store: std::sync::Mutex::new(store),
             match_ended: false,
@@ -605,6 +704,14 @@ impl ServerSim {
         }
         let update = self.lobby_broadcast();
         self.pending_out.extend(update);
+        // Late joiner into a Live match: sync inventory + remaining loot.
+        if self.match_state == MATCH_STATE_LIVE {
+            if let Some(entry) = self.players.get(&id) {
+                self.pending_out.push(Self::weapon_state_out(entry));
+            }
+            self.pending_out
+                .push(Outgoing::new(id, self.loot_spawn_msg()));
+        }
         Some(id)
     }
 
@@ -687,8 +794,15 @@ impl ServerSim {
                 .first()
                 .map(|w| w.id.clone())
                 .unwrap_or_else(|| "rifle".to_string());
+            // Fresh match inventory: starter weapon only, no previous,
+            // cooldowns cleared. Loot respawns below for everyone.
+            entry.owned_weapons = vec![entry.current_weapon.clone()];
+            entry.previous_weapon = String::new();
+            entry.last_switch_tick = None;
+            entry.last_pickup_tick = None;
             entry.input_queue.clear();
         }
+        self.loot = build_loot(&weapons);
     }
 
     /// Countdown -> Live: fresh zone, players reset to spawns, ready
@@ -706,6 +820,14 @@ impl ServerSim {
                 pid,
                 ServerMsg::Reliable(ReliableServerEvent::MatchStart { seed: MATCH_SEED }),
             ));
+        }
+        // Fresh inventories + full loot table at match start.
+        for entry in self.players.values() {
+            out.push(Self::weapon_state_out(entry));
+        }
+        let loot_msg = self.loot_spawn_msg();
+        for &pid in self.players.keys() {
+            out.push(Outgoing::new(pid, loot_msg.clone()));
         }
         out
     }
@@ -740,6 +862,225 @@ impl ServerSim {
         }
         ammo.reloading_until_tick = Some(tick + duration);
         true
+    }
+
+    /// Authoritative inventory snapshot for one player (their own
+    /// `WeaponState`): owned slots in order with per-weapon ammo.
+    fn weapon_state_out(entry: &PlayerEntry) -> Outgoing {
+        let slots = entry
+            .owned_weapons
+            .iter()
+            .map(|wid| {
+                let (ammo_left, reloading) = entry
+                    .ammo
+                    .get(wid)
+                    .map(|a| (a.ammo_left, a.reloading_until_tick.is_some()))
+                    .unwrap_or((0, false));
+                WeaponSlotState {
+                    weapon_id: wid.clone(),
+                    ammo_left,
+                    reloading,
+                }
+            })
+            .collect();
+        Outgoing::new(
+            entry.id,
+            ServerMsg::Reliable(ReliableServerEvent::WeaponState {
+                equipped: entry.current_weapon.clone(),
+                previous: entry.previous_weapon.clone(),
+                slots,
+            }),
+        )
+    }
+
+    fn weapon_state_for(&self, id: u16) -> Vec<Outgoing> {
+        self.players
+            .get(&id)
+            .map(|e| vec![Self::weapon_state_out(e)])
+            .unwrap_or_default()
+    }
+
+    /// Current (untaken) loot as a `LootSpawn` wire message.
+    fn loot_spawn_msg(&self) -> ServerMsg {
+        ServerMsg::Reliable(ReliableServerEvent::LootSpawn {
+            items: self
+                .loot
+                .iter()
+                .filter(|l| !l.taken)
+                .map(|l| LootItem {
+                    loot_id: l.loot_id,
+                    weapon_id: l.weapon_id.clone(),
+                    pos_cm: [
+                        quantize_cm(l.pos.x),
+                        quantize_cm(l.pos.y),
+                        quantize_cm(l.pos.z),
+                    ],
+                    ammo_left: l.ammo_left,
+                })
+                .collect(),
+        })
+    }
+
+    /// Weapon switch (slot key or Q/previous). Accepted only when the
+    /// match is Live, the player is alive, the target is owned, and the
+    /// switch cooldown has elapsed; every outcome resyncs the owner
+    /// with `WeaponState` so the client fire path can follow the
+    /// server. Switching does not cancel any running reload.
+    fn handle_switch(&mut self, id: u16, target: Option<&str>) -> Vec<Outgoing> {
+        let Some(entry) = self.players.get(&id) else {
+            return Vec::new();
+        };
+        let (current, previous, alive, owned, last_switch) = (
+            entry.current_weapon.clone(),
+            entry.previous_weapon.clone(),
+            entry.state.alive,
+            entry.owned_weapons.clone(),
+            entry.last_switch_tick,
+        );
+        if self.match_state != MATCH_STATE_LIVE || !alive {
+            return self.weapon_state_for(id);
+        }
+        let target_id = match target {
+            Some(t) => t.to_string(),
+            None => {
+                if previous.is_empty() {
+                    return self.weapon_state_for(id);
+                }
+                previous
+            }
+        };
+        if target_id == current {
+            return self.weapon_state_for(id);
+        }
+        if !owned.contains(&target_id) {
+            if let Some(e) = self.players.get_mut(&id) {
+                e.violations += 1;
+            }
+            eprintln!("[server] player {id} switch to unowned weapon {target_id:?} rejected");
+            return self.weapon_state_for(id);
+        }
+        let tick = self.tick_count;
+        if last_switch.is_some_and(|t| tick.saturating_sub(t) < SWITCH_COOLDOWN_TICKS) {
+            return self.weapon_state_for(id);
+        }
+        let entry = self.players.get_mut(&id).expect("checked above");
+        entry.previous_weapon = current;
+        entry.current_weapon = target_id;
+        entry.last_switch_tick = Some(tick);
+        self.weapon_state_for(id)
+    }
+
+    /// Floor-loot pickup. Validated server-side: Live + alive + pickup
+    /// cooldown + loot exists/untaken + 3D range
+    /// ([`LOOT_PICKUP_RANGE_M`]) + line of sight from the eye to the
+    /// loot point (static-world raycast). Ammo/inventory rules are
+    /// documented at [`LootEntity`]. On success: `LootPickupResult`
+    /// ok + `WeaponState` to the picker, `LootDespawn` to everyone.
+    fn handle_pickup(&mut self, id: u16, loot_id: u32) -> Vec<Outgoing> {
+        let result = |ok: bool, reason: &str| {
+            vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::LootPickupResult {
+                    loot_id,
+                    ok,
+                    reason: reason.to_string(),
+                }),
+            )]
+        };
+        // Read-only validation phase (copies out everything needed).
+        let (loot_pos, weapon_id, loot_ammo, eye, owned_new, inventory_full) = {
+            let Some(entry) = self.players.get(&id) else {
+                return result(false, "unknown player");
+            };
+            if self.match_state != MATCH_STATE_LIVE {
+                return result(false, "match not live");
+            }
+            if !entry.state.alive {
+                return result(false, "dead");
+            }
+            if entry
+                .last_pickup_tick
+                .is_some_and(|t| self.tick_count.saturating_sub(t) < PICKUP_COOLDOWN_TICKS)
+            {
+                return result(false, "pickup cooldown");
+            }
+            let Some(loot) = self.loot.iter().find(|l| l.loot_id == loot_id) else {
+                return result(false, "unknown loot");
+            };
+            if loot.taken {
+                return result(false, "already taken");
+            }
+            if entry.state.pos.distance(loot.pos) > LOOT_PICKUP_RANGE_M {
+                return result(false, "out of range");
+            }
+            // LOS: eye -> loot point (slightly above the floor surface)
+            // must not be blocked by static world before the point.
+            let target = loot.pos + Vec3::new(0.0, 0.3, 0.0);
+            let eye = entry.state.eye_pos();
+            let to = target - eye;
+            let dist = to.length();
+            if dist > 1e-4
+                && let Some(hit) = self.world.raycast(eye, to / dist, dist)
+                && hit.dist < dist - 0.25
+            {
+                return result(false, "no line of sight");
+            }
+            let owned_new = !entry.owned_weapons.contains(&loot.weapon_id);
+            let inventory_full =
+                owned_new && entry.owned_weapons.len() >= MAX_OWNED_WEAPONS;
+            (
+                loot.pos,
+                loot.weapon_id.clone(),
+                loot.ammo_left,
+                eye,
+                owned_new,
+                inventory_full,
+            )
+        };
+        let _ = (loot_pos, eye); // range/LOS already validated above
+        if inventory_full {
+            return result(false, "inventory full");
+        }
+        let Some(weapon) = self.weapons.iter().find(|w| w.id == weapon_id).cloned() else {
+            return result(false, "unknown weapon");
+        };
+        // Apply (ammo rules per LootEntity docs), then equip.
+        let tick = self.tick_count;
+        let state_out = {
+            let entry = self.players.get_mut(&id).expect("checked above");
+            let ammo = entry
+                .ammo
+                .entry(weapon_id.clone())
+                .or_insert_with(|| WeaponAmmo::full(weapon.mag_size));
+            if owned_new {
+                ammo.ammo_left = loot_ammo.clamp(1, weapon.mag_size.max(1));
+            } else {
+                ammo.ammo_left = ammo.ammo_left.max(loot_ammo).min(weapon.mag_size);
+            }
+            ammo.reloading_until_tick = None;
+            if owned_new {
+                entry.owned_weapons.push(weapon_id.clone());
+            }
+            if entry.current_weapon != weapon_id {
+                entry.previous_weapon = entry.current_weapon.clone();
+                entry.current_weapon = weapon_id.clone();
+            }
+            entry.last_pickup_tick = Some(tick);
+            Self::weapon_state_out(entry)
+        };
+        if let Some(loot) = self.loot.iter_mut().find(|l| l.loot_id == loot_id) {
+            loot.taken = true;
+        }
+        let mut out = result(true, "ok");
+        out.push(state_out);
+        let pids: Vec<u16> = self.players.keys().copied().collect();
+        for pid in pids {
+            out.push(Outgoing::new(
+                pid,
+                ServerMsg::Reliable(ReliableServerEvent::LootDespawn { loot_id }),
+            ));
+        }
+        out
     }
 
     #[allow(dead_code)]
@@ -841,6 +1182,11 @@ impl ServerSim {
             }
             ReliableClientEvent::Ready => self.handle_ready(id),
             ReliableClientEvent::Reload => self.handle_reload(id),
+            ReliableClientEvent::SwitchWeapon { weapon_id } => {
+                self.handle_switch(id, Some(weapon_id))
+            }
+            ReliableClientEvent::SwitchWeaponPrevious => self.handle_switch(id, None),
+            ReliableClientEvent::PickupLoot { loot_id } => self.handle_pickup(id, *loot_id),
             ReliableClientEvent::ShopPurchase { skin_id } => {
                 // Server-authoritative purchase via the shared store: the
                 // `Store::purchase` contract atomically validates the skin
@@ -910,8 +1256,7 @@ impl ServerSim {
         }
     }
 
-    /// Manual reload of the player's current weapon (last weapon fired,
-    /// default the first catalog weapon). No-op when the magazine is full
+    /// Manual reload of the player's equipped weapon. No-op when the magazine is full
     /// or a reload is already running; on acceptance the owner gets
     /// `AmmoUpdate { reloading: true }`.
     fn handle_reload(&mut self, id: u16) -> Vec<Outgoing> {
@@ -1032,6 +1377,25 @@ impl ServerSim {
                 ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
             )];
         }
+        // Equipped-weapon gate: clients may only fire the weapon the
+        // server inventory has equipped (switch first, then fire).
+        // Firing an owned-but-holstered or unowned weapon retracts.
+        if !self
+            .players
+            .get(&id)
+            .is_some_and(|p| p.current_weapon == weapon.id)
+        {
+            if let Some(p) = self.players.get_mut(&id) {
+                p.violations += 1;
+            }
+            eprintln!(
+                "[server] player {id} fire with non-equipped weapon {weapon_id:?} rejected"
+            );
+            return vec![Outgoing::new(
+                id,
+                ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
+            )];
+        }
         if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-6 {
             return vec![Outgoing::new(
                 id,
@@ -1060,7 +1424,6 @@ impl ServerSim {
             let tick = self.tick_count;
             let duration = self.reload_ticks(&weapon);
             let p = self.players.get_mut(&id).expect("shooter exists");
-            p.current_weapon = weapon.id.clone();
             let ammo = p
                 .ammo
                 .entry(weapon.id.clone())
@@ -2794,6 +3157,257 @@ mod tests {
         let _ = ready(&mut sim, winner);
         let _ = ready(&mut sim, loser);
         assert_eq!(sim.match_state, MATCH_STATE_COUNTDOWN);
+    }
+
+    // -- weapon switching / floor loot ----------------------------------------
+
+    fn switch_msg(weapon: &str) -> ClientMsg {
+        ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+            weapon_id: weapon.to_string(),
+        })
+    }
+
+    fn pickup_msg(loot_id: u32) -> ClientMsg {
+        ClientMsg::Reliable(ReliableClientEvent::PickupLoot { loot_id })
+    }
+
+    fn teleport(sim: &mut ServerSim, id: u16, pos: Vec3) {
+        sim.players.get_mut(&id).unwrap().state.pos = pos;
+    }
+
+    fn pickup_to(sim: &mut ServerSim, id: u16, loot_idx: usize) -> Vec<Outgoing> {
+        let (lid, pos) = {
+            let l = &sim.loot[loot_idx];
+            (l.loot_id, l.pos)
+        };
+        teleport(sim, id, pos);
+        sim.handle_client_msg(id, &pickup_msg(lid))
+    }
+
+    fn pickup_result(outs: &[Outgoing], id: u16) -> Option<(bool, String)> {
+        outs.iter().find_map(|o| match (&o.msg, o.to == id) {
+            (
+                ServerMsg::Reliable(ReliableServerEvent::LootPickupResult { ok, reason, .. }),
+                true,
+            ) => Some((*ok, reason.clone())),
+            _ => None,
+        })
+    }
+
+    fn weapon_state(
+        outs: &[Outgoing],
+        id: u16,
+    ) -> Option<(String, String, Vec<(String, u32, bool)>)> {
+        outs.iter().rev().find_map(|o| match (&o.msg, o.to == id) {
+            (
+                ServerMsg::Reliable(ReliableServerEvent::WeaponState {
+                    equipped,
+                    previous,
+                    slots,
+                }),
+                true,
+            ) => Some((
+                equipped.clone(),
+                previous.clone(),
+                slots
+                    .iter()
+                    .map(|s| (s.weapon_id.clone(), s.ammo_left, s.reloading))
+                    .collect(),
+            )),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn switch_requires_ownership_then_previous_and_cooldown() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Default catalog: loot point 0 is the shotgun (catalog minus starter).
+        assert_eq!(sim.loot[0].weapon_id, "shotgun");
+        // Unowned switch: rejected, equipped/resync unchanged, violation counted.
+        let outs = sim.handle_client_msg(id, &switch_msg("shotgun"));
+        assert_eq!(weapon_state(&outs, id).unwrap().0, "rifle");
+        assert_eq!(sim.player(id).unwrap().owned_weapons, vec!["rifle"]);
+        assert!(sim.player(id).unwrap().violations >= 1);
+        // Pickup grants + equips the shotgun, previous = rifle.
+        let outs = pickup_to(&mut sim, id, 0);
+        assert_eq!(pickup_result(&outs, id), Some((true, "ok".to_string())));
+        assert_eq!(sim.player(id).unwrap().current_weapon, "shotgun");
+        assert_eq!(sim.player(id).unwrap().previous_weapon, "rifle");
+        assert_eq!(
+            sim.player(id).unwrap().owned_weapons,
+            vec!["rifle", "shotgun"]
+        );
+        // Switch back to the rifle, then Q is cooldown-rejected...
+        let outs = sim.handle_client_msg(id, &switch_msg("rifle"));
+        assert_eq!(weapon_state(&outs, id).unwrap().0, "rifle");
+        let outs = sim.handle_client_msg(
+            id,
+            &ClientMsg::Reliable(ReliableClientEvent::SwitchWeaponPrevious),
+        );
+        assert_eq!(
+            weapon_state(&outs, id).unwrap().0,
+            "rifle",
+            "immediate Q must be cooldown-rejected"
+        );
+        // ...and accepted after the cooldown elapses.
+        let _ = tick_collect(&mut sim, SWITCH_COOLDOWN_TICKS);
+        let outs = sim.handle_client_msg(
+            id,
+            &ClientMsg::Reliable(ReliableClientEvent::SwitchWeaponPrevious),
+        );
+        let (equipped, previous, _) = weapon_state(&outs, id).unwrap();
+        assert_eq!((equipped.as_str(), previous.as_str()), ("shotgun", "rifle"));
+        assert_eq!(sim.player(id).unwrap().current_weapon, "shotgun");
+    }
+
+    #[test]
+    fn pickup_range_and_los_rejections_then_success() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Spawn (32,1,32) is >3 m from loot 1 (28,1,28): out of range.
+        let lid = sim.loot[0].loot_id;
+        let outs = sim.handle_client_msg(id, &pickup_msg(lid));
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason.contains("range"), "got {reason}");
+        assert!(!sim.loot[0].taken);
+        // Within range of loot 5 (6.5,1,9) but tower A's column blocks LOS.
+        assert_eq!(sim.loot[4].weapon_id, "sniper");
+        teleport(&mut sim, id, Vec3::new(9.2, 1.0, 7.8));
+        assert!(
+            sim.player(id)
+                .unwrap()
+                .state
+                .pos
+                .distance(sim.loot[4].pos)
+                <= shared::protocol::LOOT_PICKUP_RANGE_M,
+            "LOS test must start inside pickup range"
+        );
+        let lid5 = sim.loot[4].loot_id;
+        let outs = sim.handle_client_msg(id, &pickup_msg(lid5));
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason.contains("line of sight"), "got {reason}");
+        assert!(!sim.loot[4].taken);
+        assert_eq!(sim.player(id).unwrap().owned_weapons, vec!["rifle"]);
+        // In range with clear LOS on the open plateau: success + despawn.
+        let outs = pickup_to(&mut sim, id, 0);
+        assert_eq!(pickup_result(&outs, id), Some((true, "ok".to_string())));
+        assert!(sim.loot[0].taken);
+        assert!(outs.iter().any(|o| matches!(
+            &o.msg,
+            ServerMsg::Reliable(ReliableServerEvent::LootDespawn { loot_id: 1 })
+        )));
+        // Second attempt on the taken item: already taken.
+        let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
+        let loot0_pos = sim.loot[0].pos;
+        teleport(&mut sim, id, loot0_pos);
+        let outs = sim.handle_client_msg(id, &pickup_msg(1));
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason.contains("already taken"), "got {reason}");
+    }
+
+    #[test]
+    fn duplicate_pickup_refills_no_slot_and_full_inventory_rejects() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Loot cycle with default_weapons: shotgun, sniper, smg, shotgun, ...
+        let outs = pickup_to(&mut sim, id, 0); // shotgun
+        assert_eq!(pickup_result(&outs, id).unwrap().0, true);
+        assert_eq!(ammo_of(&sim, id, "shotgun"), (6, false));
+        // Drain the shotgun magazine, then pick up the duplicate shotgun.
+        sim.players
+            .get_mut(&id)
+            .unwrap()
+            .ammo
+            .get_mut("shotgun")
+            .unwrap()
+            .ammo_left = 1;
+        let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
+        assert_eq!(sim.loot[3].weapon_id, "shotgun");
+        let outs = pickup_to(&mut sim, id, 3);
+        assert_eq!(pickup_result(&outs, id), Some((true, "ok".to_string())));
+        assert_eq!(
+            sim.player(id).unwrap().owned_weapons,
+            vec!["rifle", "shotgun"],
+            "duplicate must not add a slot"
+        );
+        assert_eq!(ammo_of(&sim, id, "shotgun"), (6, false), "duplicate refills");
+        assert_eq!(sim.player(id).unwrap().current_weapon, "shotgun");
+        // Third slot: sniper. Fourth distinct weapon (smg): inventory full.
+        let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
+        let outs = pickup_to(&mut sim, id, 1); // sniper
+        assert_eq!(pickup_result(&outs, id).unwrap().0, true);
+        assert_eq!(sim.player(id).unwrap().owned_weapons.len(), 3);
+        assert_eq!(sim.player(id).unwrap().current_weapon, "sniper");
+        let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
+        assert_eq!(sim.loot[2].weapon_id, "smg");
+        let outs = pickup_to(&mut sim, id, 2); // smg, inventory full
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason.contains("inventory full"), "got {reason}");
+        assert!(!sim.loot[2].taken, "rejected pickup leaves loot on the map");
+        assert_eq!(sim.player(id).unwrap().current_weapon, "sniper");
+        assert!(!sim.player(id).unwrap().owned_weapons.iter().any(|w| w == "smg"));
+    }
+
+    #[test]
+    fn fire_requires_equipped_weapon() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        // Unowned + unequipped weapon: retracted, no shot consumed.
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 1, "shotgun"));
+        assert!(has_retract(&outs, id, 1));
+        assert_eq!(sim.player(id).unwrap().shots_fired, 0);
+        // After pickup the shotgun is equipped and fires (mag -1).
+        let _ = pickup_to(&mut sim, id, 0);
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 2, "shotgun"));
+        assert!(!has_retract(&outs, id, 2), "equipped shot retracted: {outs:?}");
+        assert_eq!(ammo_of(&sim, id, "shotgun"), (5, false));
+        assert_eq!(sim.player(id).unwrap().shots_fired, 1);
+        // The holstered rifle now retracts and keeps its full magazine.
+        let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 3, "rifle"));
+        assert!(has_retract(&outs, id, 3));
+        assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+        assert_eq!(sim.player(id).unwrap().shots_fired, 1);
+    }
+
+    #[test]
+    fn switch_and_pickup_rejected_when_dead_or_not_live() {
+        // Lobby: pickup and switch are inert (state resync only).
+        let (mut sim, ids) = lobby_sim(1);
+        let id = ids[0];
+        let outs = pickup_to(&mut sim, id, 0);
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason.contains("not live"), "got {reason}");
+        let outs = sim.handle_client_msg(id, &switch_msg("shotgun"));
+        assert_eq!(weapon_state(&outs, id).unwrap().0, "rifle");
+        assert_eq!(sim.player(id).unwrap().owned_weapons, vec!["rifle"]);
+        assert!(!sim.loot[0].taken);
+        // Dead (Live): same gates by aliveness.
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        sim.players.get_mut(&id).unwrap().state.alive = false;
+        let outs = pickup_to(&mut sim, id, 0);
+        let (ok, reason) = pickup_result(&outs, id).unwrap();
+        assert!(!ok && reason == "dead", "got {reason}");
+        let outs = sim.handle_client_msg(id, &switch_msg("shotgun"));
+        assert_eq!(weapon_state(&outs, id).unwrap().0, "rifle");
+        assert_eq!(sim.player(id).unwrap().owned_weapons, vec!["rifle"]);
+    }
+
+    #[test]
+    fn loot_and_inventory_reset_on_match_reset() {
+        let (mut sim, ids) = sim_with(1);
+        let id = ids[0];
+        let _ = pickup_to(&mut sim, id, 0);
+        assert_eq!(sim.player(id).unwrap().owned_weapons.len(), 2);
+        assert!(sim.loot[0].taken);
+        sim.reset_players_to_spawns();
+        assert_eq!(sim.player(id).unwrap().owned_weapons, vec!["rifle"]);
+        assert_eq!(sim.player(id).unwrap().current_weapon, "rifle");
+        assert_eq!(sim.player(id).unwrap().previous_weapon, "");
+        assert!(sim.loot.iter().all(|l| !l.taken), "loot respawns");
+        assert_eq!(sim.loot.len(), loot_points().len());
+        assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
     }
 
     #[test]

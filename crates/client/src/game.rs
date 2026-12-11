@@ -30,8 +30,9 @@ use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
 use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
 use shared::protocol::{
-    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
-    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
+    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, LOOT_PICKUP_RANGE_M,
+    LootItem, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
+    WeaponSlotState,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -157,7 +158,108 @@ pub struct LocalPlayer {
     pub prev_grounded: bool,
     pub prev_vy: f32,
     pub prev_move_state: shared::movement::MoveState,
+    /// Equipped weapon def (drives the fire path + HUD). Updated
+    /// optimistically on switch keys and corrected by the server's
+    /// `WeaponState`, which is authoritative.
     pub weapon: WeaponDef,
+    /// Full weapon catalog (`data/weapons.ron` when readable, else the
+    /// built-in table mirroring it) for id -> def lookups.
+    pub weapon_catalog: Vec<WeaponDef>,
+    /// Owned weapons in slot order (slot 1 first), server-synced.
+    pub owned_weapons: Vec<WeaponDef>,
+    /// Previously equipped weapon id (Q target; server-synced).
+    pub previous_weapon_id: String,
+    /// Last server/predicted magazine per weapon id.
+    pub ammo_by_weapon: HashMap<String, u32>,
+    /// Floor loot currently known to be on the map (LootSpawn/Despawn).
+    pub loot_items: Vec<LootItem>,
+    /// HUD interact prompt line ("" = none), recomputed each tick.
+    pub interact_prompt: String,
+}
+
+impl LocalPlayer {
+    fn weapon_def(&self, id: &str) -> WeaponDef {
+        self.weapon_catalog
+            .iter()
+            .find(|w| w.id == id)
+            .cloned()
+            .unwrap_or_else(WeaponDef::default)
+    }
+
+    /// Apply the server's authoritative inventory (`WeaponState`):
+    /// owned slots, equipped weapon + its ammo/reload, previous weapon.
+    fn apply_weapon_state(
+        &mut self,
+        equipped: &str,
+        previous: &str,
+        slots: &[WeaponSlotState],
+    ) {
+        self.owned_weapons =
+            slots.iter().map(|s| self.weapon_def(&s.weapon_id)).collect();
+        self.ammo_by_weapon = slots
+            .iter()
+            .map(|s| (s.weapon_id.clone(), s.ammo_left))
+            .collect();
+        self.previous_weapon_id = previous.to_string();
+        self.weapon = self.weapon_def(equipped);
+        if let Some(slot) = slots.iter().find(|s| s.weapon_id == equipped) {
+            self.ammo = slot.ammo_left;
+            if slot.reloading {
+                if self.reloading <= 0.0 {
+                    self.reloading = self.weapon.reload_s;
+                }
+            } else {
+                self.reloading = 0.0;
+            }
+        }
+    }
+}
+
+/// Weapon catalog for the client fire path: `data/weapons.ron` when a
+/// candidate path is readable (same convention as the server), else a
+/// built-in table mirroring that file exactly, so stats never diverge
+/// from the server's authoritative rows in the common case.
+pub fn weapon_catalog() -> Vec<WeaponDef> {
+    for p in [
+        "data/weapons.ron",
+        "../../data/weapons.ron",
+        "../data/weapons.ron",
+    ] {
+        if let Ok(s) = std::fs::read_to_string(p)
+            && let Ok(v) = shared::data::load_weapons_ron(&s)
+            && !v.is_empty()
+        {
+            return v;
+        }
+    }
+    let mk = |id: &str,
+              name: &str,
+              damage: f32,
+              hs: f32,
+              interval: f32,
+              mag: u32,
+              reload: f32,
+              range: f32,
+              pellets: u32,
+              auto: bool| WeaponDef {
+        id: id.into(),
+        name: name.into(),
+        damage,
+        headshot_mult: hs,
+        fire_interval_s: interval,
+        mag_size: mag,
+        reload_s: reload,
+        range_m: range,
+        pellets,
+        automatic: auto,
+    };
+    vec![
+        mk("rifle", "Rifle", 25.0, 2.0, 0.12, 30, 1.6, 200.0, 1, true),
+        mk("shotgun", "Scattergun", 9.0, 1.5, 0.9, 6, 2.2, 60.0, 8, false),
+        mk("sniper", "Longshot", 95.0, 2.0, 1.4, 5, 2.8, 400.0, 1, false),
+        mk("smg", "Ripper SMG", 14.0, 1.8, 0.07, 40, 1.8, 120.0, 1, true),
+        mk("lmg", "Bulkhead LMG", 18.0, 1.8, 0.09, 75, 3.5, 180.0, 1, true),
+    ]
 }
 
 #[derive(Resource, Clone, Copy)]
@@ -321,8 +423,12 @@ pub fn install(app: &mut App) {
             None
         }
     };
-    let weapon = WeaponDef::default();
+    let catalog = weapon_catalog();
+    let weapon = catalog.first().cloned().unwrap_or_else(WeaponDef::default);
     let ammo = weapon.mag_size;
+    let starter_id = weapon.id.clone();
+    let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
+    ammo_by_weapon.insert(starter_id.clone(), ammo);
     let state = PlayerState::spawn(LOCAL_SPAWN, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -361,7 +467,13 @@ pub fn install(app: &mut App) {
             prev_grounded: false,
             prev_vy: 0.0,
             prev_move_state: shared::movement::MoveState::Walk,
+            owned_weapons: vec![weapon.clone()],
+            previous_weapon_id: String::new(),
+            ammo_by_weapon,
+            loot_items: Vec::new(),
+            interact_prompt: String::new(),
             weapon,
+            weapon_catalog: catalog,
         })
         .insert_resource(CameraState::default())
         .insert_resource(NetClient {
@@ -670,6 +782,85 @@ fn fixed_tick(
         net.send(&ClientMsg::Reliable(ReliableClientEvent::Reload));
     }
 
+    // Weapon switching (1/2/3 slots, Q = previous) and floor-loot
+    // pickup (E). These are requests only: the server validates
+    // (owned/alive/Live/cooldown, loot range+LOS) and replies with
+    // WeaponState / LootPickupResult. The local equip below is an
+    // optimistic prediction corrected by that reply; the prompt uses
+    // the shared LOOT_PICKUP_RANGE_M so it agrees with the server gate.
+    {
+        let mut nearest_loot: Option<(u32, String, f32)> = None;
+        for item in &local.loot_items {
+            let pos = Vec3::new(
+                dequantize_cm(item.pos_cm[0]),
+                dequantize_cm(item.pos_cm[1]),
+                dequantize_cm(item.pos_cm[2]),
+            );
+            let d = local.state.pos.distance(pos);
+            if nearest_loot.as_ref().is_none_or(|(_, _, bd)| d < *bd) {
+                nearest_loot = Some((item.loot_id, item.weapon_id.clone(), d));
+            }
+        }
+        let can_interact = !menu_open && local.state.alive;
+        local.interact_prompt = if can_interact {
+            match &nearest_loot {
+                Some((_, wid, d)) if *d <= LOOT_PICKUP_RANGE_M => {
+                    format!("[E] Pick up {}", local.weapon_def(wid).name)
+                }
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        if can_interact {
+            let slot_keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3];
+            for (i, key) in slot_keys.into_iter().enumerate() {
+                if keys.just_pressed(key)
+                    && let Some(target) = local.owned_weapons.get(i).cloned()
+                    && target.id != local.weapon.id
+                {
+                    local.previous_weapon_id = local.weapon.id.clone();
+                    local.weapon = target.clone();
+                    local.ammo = *local
+                        .ammo_by_weapon
+                        .get(&target.id)
+                        .unwrap_or(&target.mag_size);
+                    local.reloading = 0.0;
+                    net.send(&ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+                        weapon_id: target.id,
+                    }));
+                }
+            }
+            if keys.just_pressed(KeyCode::KeyQ)
+                && let Some(target) = local
+                    .owned_weapons
+                    .iter()
+                    .find(|w| w.id == local.previous_weapon_id)
+                    .cloned()
+                && target.id != local.weapon.id
+            {
+                local.previous_weapon_id = local.weapon.id.clone();
+                local.weapon = target.clone();
+                local.ammo = *local
+                    .ammo_by_weapon
+                    .get(&target.id)
+                    .unwrap_or(&target.mag_size);
+                local.reloading = 0.0;
+                net.send(&ClientMsg::Reliable(
+                    ReliableClientEvent::SwitchWeaponPrevious,
+                ));
+            }
+            if keys.just_pressed(KeyCode::KeyE)
+                && let Some((loot_id, _, d)) = nearest_loot
+                && d <= LOOT_PICKUP_RANGE_M
+            {
+                net.send(&ClientMsg::Reliable(ReliableClientEvent::PickupLoot {
+                    loot_id,
+                }));
+            }
+        }
+    }
+
     // Sample input.
     let mut mv = Vec2::new(
         (keys.pressed(bindings.right) as i32 - keys.pressed(bindings.left) as i32) as f32,
@@ -779,10 +970,12 @@ fn fixed_tick(
     local.prev_vy = predicted.vel.y;
     local.prev_move_state = predicted.move_state;
 
-    // Fire: click edge (mouse left / gamepad RT), fire-interval + ammo gated.
-    // NOTE: edge-only per spec even though WeaponDef::rifle is automatic;
-    // holding the trigger does not stream shots locally (limitation).
-    let want_fire = mouse.just_pressed(MouseButton::Left) || pad_fire_edge;
+    // Fire: click edge (mouse left / gamepad RT); automatic weapons also
+    // fire while held. All stats (interval/ammo/range) come from the
+    // equipped `local.weapon` def, synced by the server's WeaponState.
+    let want_fire = mouse.just_pressed(MouseButton::Left)
+        || pad_fire_edge
+        || (local.weapon.automatic && mouse.pressed(MouseButton::Left));
     if want_fire
         && cam.locked
         && local.state.alive
@@ -791,6 +984,9 @@ fn fixed_tick(
         && local.ammo > 0
     {
         local.ammo -= 1;
+        let wid = local.weapon.id.clone();
+        let ammo_now = local.ammo;
+        local.ammo_by_weapon.insert(wid, ammo_now);
         local.fire_cooldown = local.weapon.fire_interval_s;
         local.recoil = 1.0;
         local.muzzle_timer = 0.08;
@@ -845,7 +1041,7 @@ fn fixed_tick(
         }
         local.pending_tracers.push((origin + dir * 0.6, end));
         audio_q.push_event(SfxEvent::WeaponFire {
-            weapon: WeaponKind::Rifle,
+            weapon: WeaponKind::from_weapon_id(&local.weapon.id),
             far: false,
         });
         if world_end.is_some() {
@@ -857,7 +1053,7 @@ fn fixed_tick(
             server_time_estimate: server_t_est,
             origin,
             dir,
-            weapon_id: "rifle".into(),
+            weapon_id: local.weapon.id.clone(),
         });
     }
 
@@ -1039,6 +1235,8 @@ fn net_recv(
                     local.hitmarker_timer = HITMARKER_S;
                     local.tentative_hitmarker = false;
                     local.ammo = ammo_left;
+                    let wid = local.weapon.id.clone();
+                    local.ammo_by_weapon.insert(wid, ammo_left);
                     audio_q.push_event(if killed {
                         SfxEvent::KillConfirm
                     } else {
@@ -1071,6 +1269,8 @@ fn net_recv(
                     reloading,
                 } => {
                     local.ammo = ammo_left;
+                    let wid = local.weapon.id.clone();
+                    local.ammo_by_weapon.insert(wid, ammo_left);
                     if reloading {
                         if local.reloading <= 0.0 {
                             local.reloading = local.weapon.reload_s;
@@ -1135,6 +1335,32 @@ fn net_recv(
                         SfxEvent::PurchaseFail
                     });
                     eprintln!("client: ShopResult {skin_id} ok={ok} ({reason})");
+                }
+                ReliableServerEvent::WeaponState {
+                    equipped,
+                    previous,
+                    slots,
+                } => {
+                    // Authoritative inventory: overrides optimistic switch.
+                    local.apply_weapon_state(&equipped, &previous, &slots);
+                    eprintln!(
+                        "client: WeaponState equipped={equipped} previous={previous} slots={}",
+                        slots.len()
+                    );
+                }
+                ReliableServerEvent::LootSpawn { items } => {
+                    local.loot_items = items;
+                    eprintln!("client: LootSpawn {} items", local.loot_items.len());
+                }
+                ReliableServerEvent::LootDespawn { loot_id } => {
+                    local.loot_items.retain(|i| i.loot_id != loot_id);
+                }
+                ReliableServerEvent::LootPickupResult {
+                    loot_id,
+                    ok,
+                    reason,
+                } => {
+                    eprintln!("client: LootPickupResult loot={loot_id} ok={ok} ({reason})");
                 }
                 // === INTEGRATOR PATCH POINT (one place, post-merge) ===
                 // The shared protocol gains LobbyUpdate / MatchStart /

@@ -26,6 +26,14 @@ pub const MAX_ID_LEN: usize = 32;
 /// 60 matches the server seq-jump limit in `netcode::InputQueue`, so a
 /// larger batch is treated as flooding rather than redundancy.
 pub const MAX_INPUT_BATCH_LEN: usize = 60;
+/// Max weapons a player can own at once (slots 1..=3). Server-enforced:
+/// a pickup of a new weapon with a full inventory is rejected (no
+/// drop/swap in this slice; duplicates still refill).
+pub const MAX_OWNED_WEAPONS: usize = 3;
+/// Max 3D distance (m) from player origin to a floor-loot point for a
+/// legal pickup. Shared so the client's interact prompt and the server's
+/// range check agree; the server additionally requires line of sight.
+pub const LOOT_PICKUP_RANGE_M: f32 = 3.0;
 
 /// Version gate checked at connect (and on every `Hello`).
 pub fn check_version(version: u16) -> bool {
@@ -59,9 +67,25 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ReliableClientEvent {
     RequestResync,
-    ShopPurchase { skin_id: String },
+    ShopPurchase {
+        skin_id: String,
+    },
     Ready,
     Reload,
+    /// Request to equip an owned weapon (by catalog id). Server-validated
+    /// (owned, alive, Live, switch cooldown); the verdict is authoritative
+    /// via `ReliableServerEvent::WeaponState`.
+    SwitchWeapon {
+        weapon_id: String,
+    },
+    /// Request to equip the previously equipped weapon (Q key).
+    SwitchWeaponPrevious,
+    /// Request to pick up the floor-loot item `loot_id`. Server-validated
+    /// (distance + LOS + cooldown + alive + Live); verdict via
+    /// `LootPickupResult` (+ `WeaponState`/`LootDespawn` on success).
+    PickupLoot {
+        loot_id: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +141,27 @@ pub enum ServerMsg {
     Reliable(ReliableServerEvent),
 }
 
+/// One owned weapon slot as synced to its owner (inventory order =
+/// slot order, slot 1 first). `reloading` mirrors the server magazine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponSlotState {
+    pub weapon_id: String,
+    pub ammo_left: u32,
+    pub reloading: bool,
+}
+
+/// One floor-loot weapon pickup on the map. `pos_cm` is quantized like
+/// snapshot positions; `ammo_left` is the magazine the loot carries
+/// (spawned full; a duplicate pickup applies the ammo rule documented
+/// in the server sim).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LootItem {
+    pub loot_id: u32,
+    pub weapon_id: String,
+    pub pos_cm: [i32; 3],
+    pub ammo_left: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ReliableServerEvent {
     GrappleConfirm {
@@ -162,6 +207,32 @@ pub enum ReliableServerEvent {
     AmmoUpdate {
         ammo_left: u32,
         reloading: bool,
+    },
+    /// Authoritative weapon inventory for this recipient only: owned
+    /// slots (in slot order), the equipped weapon, and the weapon
+    /// equipped before it (empty = none yet). Sent on join, match
+    /// start, every accepted/rejected switch, and every pickup, so a
+    /// client can treat it as the resync point for its fire path.
+    WeaponState {
+        equipped: String,
+        previous: String,
+        slots: Vec<WeaponSlotState>,
+    },
+    /// Floor-loot currently (re)spawned on the map. Broadcast on match
+    /// start and to late joiners; `LootDespawn` removes picked items.
+    LootSpawn {
+        items: Vec<LootItem>,
+    },
+    /// One loot item was picked up and removed from the map.
+    LootDespawn {
+        loot_id: u32,
+    },
+    /// Verdict for a `PickupLoot` request. On success it is followed by
+    /// `WeaponState` for the picker and `LootDespawn` for everyone.
+    LootPickupResult {
+        loot_id: u32,
+        ok: bool,
+        reason: String,
     },
 }
 
@@ -321,9 +392,14 @@ pub fn validate_client_msg(msg: &ClientMsg) -> Result<(), String> {
         ClientMsg::Reliable(event) => match event {
             ReliableClientEvent::RequestResync
             | ReliableClientEvent::Ready
-            | ReliableClientEvent::Reload => Ok(()),
+            | ReliableClientEvent::Reload
+            | ReliableClientEvent::SwitchWeaponPrevious
+            | ReliableClientEvent::PickupLoot { .. } => Ok(()),
             ReliableClientEvent::ShopPurchase { skin_id } => {
                 check_id(skin_id, "skin_id", MAX_ID_LEN)
+            }
+            ReliableClientEvent::SwitchWeapon { weapon_id } => {
+                check_id(weapon_id, "weapon_id", MAX_ID_LEN)
             }
         },
     }
@@ -528,28 +604,22 @@ mod tests {
         // Non-finite / zero aim data is rejected outright.
         let mut nan_aim = good_input(1);
         nan_aim.aim_dir = Vec3::new(f32::NAN, 0.0, 0.0);
-        assert!(
-            validate_client_msg(&ClientMsg::InputBatch {
-                inputs: vec![nan_aim]
-            })
-            .is_err()
-        );
+        assert!(validate_client_msg(&ClientMsg::InputBatch {
+            inputs: vec![nan_aim]
+        })
+        .is_err());
         let mut zero_aim = good_input(1);
         zero_aim.aim_dir = Vec3::ZERO;
-        assert!(
-            validate_client_msg(&ClientMsg::InputBatch {
-                inputs: vec![zero_aim]
-            })
-            .is_err()
-        );
+        assert!(validate_client_msg(&ClientMsg::InputBatch {
+            inputs: vec![zero_aim]
+        })
+        .is_err());
         let mut nan_move = good_input(1);
         nan_move.move_vec = Vec2::new(f32::INFINITY, 0.0);
-        assert!(
-            validate_client_msg(&ClientMsg::InputBatch {
-                inputs: vec![nan_move]
-            })
-            .is_err()
-        );
+        assert!(validate_client_msg(&ClientMsg::InputBatch {
+            inputs: vec![nan_move]
+        })
+        .is_err());
 
         // Out-of-range but finite move_vec passes validation and is
         // clamped by PlayerInput::sanitized (via sanitize_client_msg).
@@ -660,6 +730,71 @@ mod tests {
         let reload = ClientMsg::Reliable(ReliableClientEvent::Reload);
         assert!(validate_client_msg(&reload).is_ok());
         assert_eq!(decode_client(&encode_client(&reload)).unwrap(), reload);
+    }
+
+    #[test]
+    fn weapon_switch_and_loot_round_trip_and_validation() {
+        // Client requests round-trip and validate.
+        for msg in [
+            ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+                weapon_id: "shotgun".to_string(),
+            }),
+            ClientMsg::Reliable(ReliableClientEvent::SwitchWeaponPrevious),
+            ClientMsg::Reliable(ReliableClientEvent::PickupLoot { loot_id: 3 }),
+        ] {
+            assert!(validate_client_msg(&msg).is_ok(), "{msg:?}");
+            let bytes = encode_client(&msg);
+            assert!(bytes.len() <= MAX_PACKET_BYTES);
+            assert_eq!(decode_client(&bytes).unwrap(), msg);
+        }
+        // Empty / over-long weapon ids are rejected at the gate.
+        let empty = ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+            weapon_id: String::new(),
+        });
+        assert!(validate_client_msg(&empty).is_err());
+        let long = ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+            weapon_id: "w".repeat(MAX_ID_LEN + 1),
+        });
+        assert!(validate_client_msg(&long).is_err());
+
+        // Server sync events round-trip within the packet budget.
+        let loot = LootItem {
+            loot_id: 2,
+            weapon_id: "sniper".to_string(),
+            pos_cm: [5_300, 625, 5_200],
+            ammo_left: 5,
+        };
+        for msg in [
+            ServerMsg::Reliable(ReliableServerEvent::WeaponState {
+                equipped: "rifle".to_string(),
+                previous: "shotgun".to_string(),
+                slots: vec![
+                    WeaponSlotState {
+                        weapon_id: "rifle".to_string(),
+                        ammo_left: 29,
+                        reloading: false,
+                    },
+                    WeaponSlotState {
+                        weapon_id: "shotgun".to_string(),
+                        ammo_left: 4,
+                        reloading: true,
+                    },
+                ],
+            }),
+            ServerMsg::Reliable(ReliableServerEvent::LootSpawn {
+                items: vec![loot.clone()],
+            }),
+            ServerMsg::Reliable(ReliableServerEvent::LootDespawn { loot_id: 2 }),
+            ServerMsg::Reliable(ReliableServerEvent::LootPickupResult {
+                loot_id: 2,
+                ok: false,
+                reason: "out of range".to_string(),
+            }),
+        ] {
+            let bytes = encode_server(&msg);
+            assert!(bytes.len() <= MAX_PACKET_BYTES, "{msg:?}");
+            assert_eq!(decode_server(&bytes).unwrap(), msg);
+        }
     }
 
     #[test]
