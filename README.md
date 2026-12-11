@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 256 tests across the workspace
+cargo test                       # 258 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -149,13 +149,16 @@ Not there yet, honestly:
   server to suit it.
 - Weapon switching (1/2/3, Q for previous) and floor-loot pickup
   (E, range + line-of-sight validated server-side, 3-slot inventory) are
-  in, with per-weapon ammo/reload sync — but loot placement is a small
-  fixed table on the test map, not yet driven by map loot points.
-- The seeded procedural map generator and BRMP format are merged
-  (`crates/shared/src/mapgen.rs`, `map_format.rs`, `mapcheck` tool) but
-  not yet the live world: its palette ids don't match the render/gameplay
-  palette, so a remap layer is needed before server/client can swap it in
-  for `build_test_map`.
+  in, with per-weapon ammo/reload sync. Loot placement is a small fixed
+  table (snapped to terrain on the procedural map), not yet driven by
+  authored map loot points.
+- The seeded procedural map (`crates/shared/src/mapgen.rs`, houses/tower/
+  plateau, BRMP format, `mapcheck` tool) is live behind
+  `BR_MAP=procedural`: one remap layer (`shared::voxel::build_active_map`)
+  translates its palette into gameplay ids, and server/renderer/
+  prediction all select it together, with spawns/loot snapped to its
+  terrain. Default stays the fixed test map. Footstep surfaces on the
+  procedural map are approximate (`surface_at` keys off legacy ids).
 
 ## How it's put together
 

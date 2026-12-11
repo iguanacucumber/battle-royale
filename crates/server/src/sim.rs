@@ -98,17 +98,55 @@ pub struct LootEntity {
 /// Fixed loot positions (see derivation above), in loot_id order (1-based).
 pub fn loot_points() -> Vec<Vec3> {
     vec![
-        Vec3::new(28.0, 1.0, 28.0), // spawn plateau NW corner
-        Vec3::new(23.5, 4.0, 15.5), // staircase-A platform top
+        Vec3::new(28.0, 1.0, 28.0),  // spawn plateau NW corner
+        Vec3::new(23.5, 4.0, 15.5),  // staircase-A platform top
         Vec3::new(53.0, 6.25, 52.0), // tower-B platform top (GRAPPLE_TOWER_B)
-        Vec3::new(41.5, 5.0, 49.5), // ramp-B platform top
-        Vec3::new(6.5, 1.0, 9.0),   // floor west of tower-A column
-        Vec3::new(36.0, 1.0, 36.0), // spawn plateau SE corner
+        Vec3::new(41.5, 5.0, 49.5),  // ramp-B platform top
+        Vec3::new(6.5, 1.0, 9.0),    // floor west of tower-A column
+        Vec3::new(36.0, 1.0, 36.0),  // spawn plateau SE corner
     ]
+}
+
+/// Loot positions for the active map. Test map: fixed table above.
+/// Procedural map (`BR_MAP=procedural`): fixed xz cells snapped to the
+/// terrain surface of the generated grid (the fixed table's y values are
+/// test-map-specific and would bury loot under procedural terrain).
+pub fn loot_points_on_grid(grid: &VoxelGrid) -> Vec<Vec3> {
+    if !shared::voxel::procedural_map_enabled() {
+        return loot_points();
+    }
+    let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+    [
+        (28.0f32, 28.0f32),
+        (12.0, 20.0),
+        (52.0, 44.0),
+        (44.0, 12.0),
+        (20.0, 52.0),
+        (36.0, 24.0),
+    ]
+    .iter()
+    .map(|&(x, z)| {
+        let xz = Vec3::new(x, 0.0, z);
+        let y = grid
+            .ground_height_within(xz, top_m, top_m)
+            .map(|y| y + 0.5)
+            .unwrap_or(1.0);
+        Vec3::new(x, y, z)
+    })
+    .collect()
 }
 
 /// Build the full loot set for a weapon catalog (empty catalog = no loot).
 pub fn build_loot(weapons: &[WeaponDef]) -> Vec<LootEntity> {
+    build_loot_at(weapons, loot_points())
+}
+
+/// [`build_loot`] with positions for a specific grid (active map).
+pub fn build_loot_on_grid(weapons: &[WeaponDef], grid: &VoxelGrid) -> Vec<LootEntity> {
+    build_loot_at(weapons, loot_points_on_grid(grid))
+}
+
+fn build_loot_at(weapons: &[WeaponDef], points: Vec<Vec3>) -> Vec<LootEntity> {
     if weapons.is_empty() {
         return Vec::new();
     }
@@ -117,7 +155,7 @@ pub fn build_loot(weapons: &[WeaponDef]) -> Vec<LootEntity> {
     } else {
         weapons
     };
-    loot_points()
+    points
         .into_iter()
         .enumerate()
         .map(|(i, pos)| {
@@ -151,7 +189,18 @@ fn unix_day_now() -> u64 {
 pub fn build_server_world() -> VoxelGrid {
     // One shared map for server sim, client meshing and client prediction
     // (integration unification; previously each binary built its own grid).
-    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
+    // BR_MAP=procedural swaps in the remapped procedural map everywhere.
+    shared::voxel::build_active_map()
+}
+
+/// Snap a spawn xz onto the active grid's surface (test map: 1.0 m as
+/// before; procedural plateau: 3.25 m). No surface found -> unchanged.
+pub fn snap_spawn_to_grid(grid: &VoxelGrid, pos: Vec3) -> Vec3 {
+    let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+    match grid.ground_height_within(pos, top_m, top_m) {
+        Some(y) => Vec3::new(pos.x, y, pos.z),
+        None => pos,
+    }
 }
 
 /// Deterministic spawn spread: golden-angle spiral around map centre,
@@ -627,10 +676,11 @@ impl ServerSim {
         // the zone meaningful here; remove when the real map lands.
         cfg.zone_start_radius = 40.0;
         let zone = ZoneState::new(&cfg, WORLD_CENTER);
-        let loot = build_loot(&weapons);
+        let world = build_server_world();
+        let loot = build_loot_on_grid(&weapons, &world);
         Self {
             cfg,
-            world: build_server_world(),
+            world,
             zone,
             players: BTreeMap::new(),
             tick_count: 0,
@@ -684,6 +734,7 @@ impl ServerSim {
         self.next_id += 1;
         let spawn_index = self.players.len();
         let (pos, yaw) = spawn_position_for(spawn_index);
+        let pos = snap_spawn_to_grid(&self.world, pos);
         let state = PlayerState::spawn(pos, yaw, &self.cfg);
         let weapons = self.weapons.clone();
         self.players.insert(
@@ -783,6 +834,7 @@ impl ServerSim {
         let weapons = self.weapons.clone();
         for entry in self.players.values_mut() {
             let (pos, yaw) = spawn_position_for(entry.spawn_index);
+            let pos = snap_spawn_to_grid(&self.world, pos);
             entry.state = PlayerState::spawn(pos, yaw, &self.cfg);
             entry.ready = false;
             for w in &weapons {
@@ -802,7 +854,7 @@ impl ServerSim {
             entry.last_pickup_tick = None;
             entry.input_queue.clear();
         }
-        self.loot = build_loot(&weapons);
+        self.loot = build_loot_on_grid(&weapons, &self.world);
     }
 
     /// Countdown -> Live: fresh zone, players reset to spawns, ready
@@ -1026,8 +1078,7 @@ impl ServerSim {
                 return result(false, "no line of sight");
             }
             let owned_new = !entry.owned_weapons.contains(&loot.weapon_id);
-            let inventory_full =
-                owned_new && entry.owned_weapons.len() >= MAX_OWNED_WEAPONS;
+            let inventory_full = owned_new && entry.owned_weapons.len() >= MAX_OWNED_WEAPONS;
             (
                 loot.pos,
                 loot.weapon_id.clone(),
@@ -1388,9 +1439,7 @@ impl ServerSim {
             if let Some(p) = self.players.get_mut(&id) {
                 p.violations += 1;
             }
-            eprintln!(
-                "[server] player {id} fire with non-equipped weapon {weapon_id:?} rejected"
-            );
+            eprintln!("[server] player {id} fire with non-equipped weapon {weapon_id:?} rejected");
             return vec![Outgoing::new(
                 id,
                 ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq }),
@@ -3275,11 +3324,7 @@ mod tests {
         assert_eq!(sim.loot[4].weapon_id, "sniper");
         teleport(&mut sim, id, Vec3::new(9.2, 1.0, 7.8));
         assert!(
-            sim.player(id)
-                .unwrap()
-                .state
-                .pos
-                .distance(sim.loot[4].pos)
+            sim.player(id).unwrap().state.pos.distance(sim.loot[4].pos)
                 <= shared::protocol::LOOT_PICKUP_RANGE_M,
             "LOS test must start inside pickup range"
         );
@@ -3331,7 +3376,11 @@ mod tests {
             vec!["rifle", "shotgun"],
             "duplicate must not add a slot"
         );
-        assert_eq!(ammo_of(&sim, id, "shotgun"), (6, false), "duplicate refills");
+        assert_eq!(
+            ammo_of(&sim, id, "shotgun"),
+            (6, false),
+            "duplicate refills"
+        );
         assert_eq!(sim.player(id).unwrap().current_weapon, "shotgun");
         // Third slot: sniper. Fourth distinct weapon (smg): inventory full.
         let _ = tick_collect(&mut sim, PICKUP_COOLDOWN_TICKS);
@@ -3346,7 +3395,13 @@ mod tests {
         assert!(!ok && reason.contains("inventory full"), "got {reason}");
         assert!(!sim.loot[2].taken, "rejected pickup leaves loot on the map");
         assert_eq!(sim.player(id).unwrap().current_weapon, "sniper");
-        assert!(!sim.player(id).unwrap().owned_weapons.iter().any(|w| w == "smg"));
+        assert!(
+            !sim.player(id)
+                .unwrap()
+                .owned_weapons
+                .iter()
+                .any(|w| w == "smg")
+        );
     }
 
     #[test]
@@ -3360,7 +3415,10 @@ mod tests {
         // After pickup the shotgun is equipped and fires (mag -1).
         let _ = pickup_to(&mut sim, id, 0);
         let outs = sim.handle_client_msg(id, &fire_msg(&sim, id, 2, "shotgun"));
-        assert!(!has_retract(&outs, id, 2), "equipped shot retracted: {outs:?}");
+        assert!(
+            !has_retract(&outs, id, 2),
+            "equipped shot retracted: {outs:?}"
+        );
         assert_eq!(ammo_of(&sim, id, "shotgun"), (5, false));
         assert_eq!(sim.player(id).unwrap().shots_fired, 1);
         // The holstered rifle now retracts and keeps its full magazine.

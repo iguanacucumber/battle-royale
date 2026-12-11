@@ -26,6 +26,9 @@ pub use protocol::{
     ClientMsg, MAX_PACKET_BYTES, PROTOCOL_VERSION, ServerMsg, decode_client, decode_server,
     encode_client, encode_server,
 };
-pub use voxel::{CHUNK_SIZE, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, build_test_map};
+pub use voxel::{
+    CHUNK_SIZE, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, build_active_map, build_test_map,
+    procedural_map_enabled, remap_mapgen_grid, remap_mapgen_palette,
+};
 pub use world::{RayHit, WorldQuery};
 pub use zone::ZoneState;

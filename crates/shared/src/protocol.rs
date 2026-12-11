@@ -604,22 +604,28 @@ mod tests {
         // Non-finite / zero aim data is rejected outright.
         let mut nan_aim = good_input(1);
         nan_aim.aim_dir = Vec3::new(f32::NAN, 0.0, 0.0);
-        assert!(validate_client_msg(&ClientMsg::InputBatch {
-            inputs: vec![nan_aim]
-        })
-        .is_err());
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![nan_aim]
+            })
+            .is_err()
+        );
         let mut zero_aim = good_input(1);
         zero_aim.aim_dir = Vec3::ZERO;
-        assert!(validate_client_msg(&ClientMsg::InputBatch {
-            inputs: vec![zero_aim]
-        })
-        .is_err());
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![zero_aim]
+            })
+            .is_err()
+        );
         let mut nan_move = good_input(1);
         nan_move.move_vec = Vec2::new(f32::INFINITY, 0.0);
-        assert!(validate_client_msg(&ClientMsg::InputBatch {
-            inputs: vec![nan_move]
-        })
-        .is_err());
+        assert!(
+            validate_client_msg(&ClientMsg::InputBatch {
+                inputs: vec![nan_move]
+            })
+            .is_err()
+        );
 
         // Out-of-range but finite move_vec passes validation and is
         // clamped by PlayerInput::sanitized (via sanitize_client_msg).

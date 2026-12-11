@@ -68,7 +68,7 @@ use bevy::render::view::{ColorGrading, Tonemapping};
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
-use shared::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
+use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
 
 // ---------------------------------------------------------------------------
 // Palette (32 entries, index 0 = empty). Code constants, not assets.
@@ -986,7 +986,8 @@ fn add_aa_test_voxels(g: &mut VoxelGrid) {
 #[allow(dead_code)] // documented swap-point API; used by tests + future shared-map loader
 pub fn build_render_map() -> VoxelGrid {
     // Unified at integration with server + prediction grids.
-    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
+    // BR_MAP=procedural swaps in the remapped procedural map everywhere.
+    shared::voxel::build_active_map()
 }
 
 // ---------------------------------------------------------------------------

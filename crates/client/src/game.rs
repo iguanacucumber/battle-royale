@@ -14,7 +14,8 @@
 //! locally in [`NetClient`]; replace with shared ClockSync post-merge.
 
 use crate::audio::{
-    footstep, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
+    AmbienceArea, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
+    footstep,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, PerspectiveProjection};
@@ -28,11 +29,11 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
+use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
 use shared::protocol::{
-    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, LOOT_PICKUP_RANGE_M,
-    LootItem, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
-    WeaponSlotState,
+    ClientMsg, LOOT_PICKUP_RANGE_M, LootItem, PROTOCOL_VERSION, ReliableClientEvent,
+    ReliableServerEvent, ServerMsg, WeaponSlotState, decode_server, dequantize_cm, dequantize_vel,
+    encode_client,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -79,7 +80,8 @@ pub struct ViewmodelCamera;
 /// Flat floor + boxes/stairs/tower for collision/prediction only.
 pub fn build_game_map() -> VoxelGrid {
     // Unified at integration: identical grid to server + renderer.
-    shared::voxel::build_test_map(shared::TEST_MAP_SEED)
+    // BR_MAP=procedural swaps in the remapped procedural map everywhere.
+    shared::voxel::build_active_map()
 }
 
 // ---------------------------------------------------------------------------
@@ -206,14 +208,11 @@ impl LocalPlayer {
 
     /// Apply the server's authoritative inventory (`WeaponState`):
     /// owned slots, equipped weapon + its ammo/reload, previous weapon.
-    fn apply_weapon_state(
-        &mut self,
-        equipped: &str,
-        previous: &str,
-        slots: &[WeaponSlotState],
-    ) {
-        self.owned_weapons =
-            slots.iter().map(|s| self.weapon_def(&s.weapon_id)).collect();
+    fn apply_weapon_state(&mut self, equipped: &str, previous: &str, slots: &[WeaponSlotState]) {
+        self.owned_weapons = slots
+            .iter()
+            .map(|s| self.weapon_def(&s.weapon_id))
+            .collect();
         self.ammo_by_weapon = slots
             .iter()
             .map(|s| (s.weapon_id.clone(), s.ammo_left))
@@ -273,10 +272,45 @@ pub fn weapon_catalog() -> Vec<WeaponDef> {
     };
     vec![
         mk("rifle", "Rifle", 25.0, 2.0, 0.12, 30, 1.6, 200.0, 1, true),
-        mk("shotgun", "Scattergun", 9.0, 1.5, 0.9, 6, 2.2, 60.0, 8, false),
-        mk("sniper", "Longshot", 95.0, 2.0, 1.4, 5, 2.8, 400.0, 1, false),
-        mk("smg", "Ripper SMG", 14.0, 1.8, 0.07, 40, 1.8, 120.0, 1, true),
-        mk("lmg", "Bulkhead LMG", 18.0, 1.8, 0.09, 75, 3.5, 180.0, 1, true),
+        mk(
+            "shotgun",
+            "Scattergun",
+            9.0,
+            1.5,
+            0.9,
+            6,
+            2.2,
+            60.0,
+            8,
+            false,
+        ),
+        mk(
+            "sniper", "Longshot", 95.0, 2.0, 1.4, 5, 2.8, 400.0, 1, false,
+        ),
+        mk(
+            "smg",
+            "Ripper SMG",
+            14.0,
+            1.8,
+            0.07,
+            40,
+            1.8,
+            120.0,
+            1,
+            true,
+        ),
+        mk(
+            "lmg",
+            "Bulkhead LMG",
+            18.0,
+            1.8,
+            0.09,
+            75,
+            3.5,
+            180.0,
+            1,
+            true,
+        ),
     ]
 }
 
@@ -422,6 +456,18 @@ pub struct Viewmodel {
 // Install
 // ---------------------------------------------------------------------------
 
+/// Queue the looping menu-music + outdoor-ambience cues once at startup.
+/// The spatial manager retains looping voices across frames (see
+/// `SfxEvent::is_looping`), so this must fire exactly once — hence
+/// Startup, not Update. v1 simplification: loops keep playing through
+/// the match (no menu<->match stop/start seam in the voice manager yet).
+fn start_ambience_loops(mut q: ResMut<AudioEventQueue>) {
+    q.push_event(SfxEvent::MenuMusicLoop);
+    q.push_event(SfxEvent::AmbienceLoop {
+        area: AmbienceArea::Outdoor,
+    });
+}
+
 pub fn install(app: &mut App) {
     let cfg = Config::default();
     let server_addr = std::env::var("BR_SERVER").unwrap_or_else(|_| "127.0.0.1:7777".into());
@@ -447,11 +493,20 @@ pub fn install(app: &mut App) {
     let starter_id = weapon.id.clone();
     let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
     ammo_by_weapon.insert(starter_id.clone(), ammo);
-    let state = PlayerState::spawn(LOCAL_SPAWN, 0.0, &cfg);
+    let grid = Arc::new(build_game_map());
+    // Snap initial spawn to the active grid surface (test map: LOCAL_SPAWN
+    // unchanged at 1.0 m; procedural plateau: 3.25 m). Matches the
+    // server's snap so a lone client's first Ack reconciles ~zero-error.
+    let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+    let spawn_pos = grid
+        .ground_height_within(LOCAL_SPAWN, top_m, top_m)
+        .map(|y| Vec3::new(LOCAL_SPAWN.x, y, LOCAL_SPAWN.z))
+        .unwrap_or(LOCAL_SPAWN);
+    let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
         .insert_resource(LocalWorld {
-            grid: Arc::new(build_game_map()),
+            grid: grid.clone(),
             cfg: cfg.clone(),
         })
         .insert_resource(KeyBindings::default())
@@ -478,7 +533,7 @@ pub fn install(app: &mut App) {
             lobby_state: 2,
             match_seed: 0,
             need_snap: false,
-            last_ack_pos: LOCAL_SPAWN,
+            last_ack_pos: spawn_pos,
             pending_tracers: Vec::new(),
             bob_phase: 0.0,
             step_sched: FootstepScheduler::new(),
@@ -525,7 +580,7 @@ pub fn install(app: &mut App) {
         .insert_resource(RemoteAssets::default())
         .insert_resource(TracerPool::default())
         .insert_resource(Viewmodel::default())
-        .add_systems(Startup, setup_visuals)
+        .add_systems(Startup, (setup_visuals, start_ambience_loops))
         .add_systems(FixedUpdate, fixed_tick)
         .add_systems(
             Update,
