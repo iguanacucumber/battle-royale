@@ -2624,6 +2624,34 @@ mod tests {
     }
 
     #[test]
+    fn slide_start_requires_sprinting_not_just_speed() {
+        // Above the 80% speed gate but without sprint input/active,
+        // slide start is denied by the sprinting term: timer and
+        // boost stay zero, and grounded aligned overspeed decays
+        // toward the walk target at the momentum rate.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        inp.slide = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        let blend = 1.0 - (-1.2 * dt).exp();
+        let want_z = -7.0 + (7.0 - cfg.walk_speed) * blend;
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
