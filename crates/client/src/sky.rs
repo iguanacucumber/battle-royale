@@ -535,7 +535,7 @@ mod tests {
         let bevy::mesh::VertexAttributeValues::Float32x3(p) = pos else {
             panic!("unexpected attribute format");
         };
-        assert!(!p.is_empty() && idx.len() % 6 == 0);
+        assert!(!p.is_empty() && idx.len().is_multiple_of(6));
         assert_eq!(
             p.len(),
             m2.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().len()

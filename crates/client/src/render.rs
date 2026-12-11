@@ -2204,9 +2204,11 @@ mod tests {
                 other => panic!("expected linear fog, got {other:?}"),
             }
         }
-        let mut s = QualitySettings::default();
-        s.preset = QualityPreset::Low;
-        s.fog_density_idx = 0;
+        let mut s = QualitySettings {
+            preset: QualityPreset::Low,
+            fog_density_idx: 0,
+            ..Default::default()
+        };
         assert_eq!(linear(s.fog_falloff()), (50.0, 130.0));
         s.fog_density_idx = 1;
         assert_eq!(linear(s.fog_falloff()), (85.0, 150.0));
@@ -2249,6 +2251,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::assertions_on_constants)] // pinning compile-time constants is the test's intent
     fn saturation_builds_on_x1_tonemapping_pin() {
         // X1 (#16) pin kept untouched: EV100 9.7 on every preset.
         assert_eq!(EXPOSURE_EV100, 9.7);

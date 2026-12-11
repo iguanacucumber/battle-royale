@@ -2113,9 +2113,11 @@ mod tests {
 
     #[test]
     fn lobby_status_tracks_counts_and_states() {
-        let mut m = MenuState::default();
-        m.lobby_ready_count = 3;
-        m.lobby_total = 20;
+        let mut m = MenuState {
+            lobby_ready_count: 3,
+            lobby_total: 20,
+            ..Default::default()
+        };
         assert_eq!(
             m.lobby_status_line(),
             "Waiting for players... (3/20 ready) (F1 for net stats)"
