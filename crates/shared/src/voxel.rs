@@ -503,9 +503,10 @@ impl VoxelGrid {
     }
 
     /// Number of voxels with exactly this palette id. `count_palette(0)`
-    /// counts the empty voxels.
+    /// counts the empty voxels. Delegates to
+    /// [`VoxelGrid::palette_counts`] (same single pass over storage).
     pub fn count_palette(&self, palette: u8) -> usize {
-        self.voxels.iter().filter(|&&v| v == palette).count()
+        self.palette_counts()[palette as usize] as usize
     }
 }
 
@@ -1248,6 +1249,8 @@ mod tests {
         assert_eq!(counts[255], 1);
         assert_eq!(counts[0], 61);
         assert_eq!(counts.iter().sum::<u32>(), 64);
+        assert_eq!(g.count_palette(7), counts[7] as usize);
+        assert_eq!(g.count_palette(0), counts[0] as usize);
     }
 
     #[test]
