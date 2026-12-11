@@ -1739,6 +1739,30 @@ mod tests {
     }
 
     #[test]
+    fn ground_stop_friction_one_tick_decays_velocity() {
+        // Grounded with no wish input: the stop branch bleeds
+        // horizontal velocity by (1 - exp(-GROUND_STOP_RATE*dt)) in
+        // one tick (rate 10 when not grapple-attached), leaving the
+        // body grounded in Walk with vel.y clamped to zero.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -5.0);
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        let want_z = -5.0 * (-10.0 * dt).exp();
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
