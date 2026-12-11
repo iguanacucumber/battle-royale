@@ -419,6 +419,27 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_corner_tie_steps_x_before_y() {
+        // Exact 45-degree ray: t_max ties resolve X before Y, one axis
+        // at a time, so at corner (25,25) the ray enters the X-side
+        // cell (25,24) first (hit normal -X) and never enters the
+        // Y-side cell (24,25).
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let dir = Vec3::new(1.0, 1.0, 0.0);
+        let mut w = world();
+        w.set(IVec3::new(25, 24, 20), 5);
+        let hit = w.raycast(origin, dir, 10.0).expect("x-side corner hit");
+        assert_eq!(hit.voxel, IVec3::new(25, 24, 20));
+        assert_eq!(hit.normal, Vec3::new(-1.0, 0.0, 0.0));
+        let expected = 4.5 * VOXEL * std::f32::consts::SQRT_2;
+        assert!((hit.dist - expected).abs() < 1e-3, "dist {}", hit.dist);
+
+        let mut w2 = world();
+        w2.set(IVec3::new(24, 25, 20), 5);
+        assert!(w2.raycast(origin, dir, 10.0).is_none());
+    }
+
+    #[test]
     fn origin_adjacent_and_on_boundary() {
         let mut w = world();
         w.set(IVec3::new(24, 20, 20), 2);
