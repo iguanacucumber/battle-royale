@@ -151,7 +151,7 @@ floors for 400 m startup time/RAM budgeting, not target claims.
 | Frame time | <16 ms, no spikes >33 ms in play | UNKNOWN — TO MEASURE |
 | Draw calls (Low) | <1500/frame | Spawn-everything estimate on large400 is 2,759 (`mapbench`, PR #33) — over budget without streaming/LOD; per-frame count with streaming UNKNOWN — TO MEASURE |
 | 400×400 m map on Low | 60 FPS, no LOD cracks/light leaks | UNKNOWN — needs real target HW |
-| Bandwidth/player | <15 KB/s down, <3 KB/s up avg | UNKNOWN — TO MEASURE |
+| Bandwidth/player | <15 KB/s down, <3 KB/s up avg | UNKNOWN — TO MEASURE (design bound only: protocol caps packets at 1200 B in `shared::protocol`; per-player rates unmeasured) |
 | Audio RAM (Low) | <100 MB | UNKNOWN — TO MEASURE |
 | Audio thread CPU (20 players, target CPU) | <3% of one core, 0 underruns/10 min | UNKNOWN — TO MEASURE |
 | Audio voices | 32 Low / 64 High, per-category caps | UNKNOWN — TO MEASURE |
