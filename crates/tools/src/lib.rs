@@ -791,6 +791,48 @@ mod tests {
         out
     }
 
+    /// Hand-built golden fixture: SIZE vox (4, 3, 5) -> grid dims (4, 5, 3)
+    /// (60 cells), three voxels including far corners, plus RGBA entries
+    /// exercising the file-entry -> palette-index shift (i -> i+1) at both
+    /// ends. Byte layout (offsets derived from the chunk/header fields in
+    /// the parser notes above and `parse_vox`):
+    ///   0..8    header 'VOX ' + version 150 LE
+    ///   8..20   MAIN chunk header (content_len 0, children_len 1088)
+    ///   20..44  SIZE chunk (12-byte header + 12-byte content)
+    ///   44..72  XYZI chunk (12-byte header + 16-byte content: count 3)
+    ///   72..1108 RGBA chunk (12-byte header + 1024-byte content)
+    /// Total 1108 bytes; children_len = 24 (SIZE) + 28 (XYZI) + 1036 (RGBA).
+    fn golden_corner_vox() -> Vec<u8> {
+        let mut size = Vec::new();
+        for d in [4i32, 3, 5] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        // Far-corner vox (3,2,4) color 255; opposite grid far corner via
+        // vox (3,0,4) color 254; origin vox (0,0,0) color 1.
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&3u32.to_le_bytes());
+        xyzi.extend_from_slice(&[3, 2, 4, 255]);
+        xyzi.extend_from_slice(&[3, 0, 4, 254]);
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        // RGBA file entry i -> palette i+1 for i in 0..=254; entry 255 dropped.
+        let mut rgba = vec![0u8; 1024];
+        rgba[0..4].copy_from_slice(&[10, 20, 30, 255]); // entry 0 -> palette 1
+        rgba[1012..1016].copy_from_slice(&[240, 241, 242, 243]); // entry 253 -> palette 254
+        rgba[1016..1020].copy_from_slice(&[250, 251, 252, 253]); // entry 254 -> palette 255
+        rgba[1020..1024].copy_from_slice(&[9, 9, 9, 9]); // entry 255 padding, dropped
+
+        let mut children = Vec::new();
+        children.extend(chunk(b"SIZE", &size, &[]));
+        children.extend(chunk(b"XYZI", &xyzi, &[]));
+        children.extend(chunk(b"RGBA", &rgba, &[]));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend(chunk(b"MAIN", &[], &children));
+        out
+    }
+
     #[test]
     fn vox_parses_synthetic_two_voxel_model() {
         let import = parse_vox(&synthetic_vox()).unwrap();
@@ -815,6 +857,222 @@ mod tests {
         assert_eq!(import.bounds.min, IVec3::new(0, 0, 0));
         assert_eq!(import.bounds.max, IVec3::new(1, 3, 2));
         assert_eq!(import.bounds.size, IVec3::new(4, 5, 3));
+    }
+
+    #[test]
+    fn vox_golden_corner_fixture_exact_layout_and_import() {
+        let bytes = golden_corner_vox();
+        // Exact hand-derived byte layout (see golden_corner_vox offsets).
+        assert_eq!(bytes.len(), 1108);
+        assert_eq!(bytes[0..8], [0x56, 0x4F, 0x58, 0x20, 150, 0, 0, 0]); // 'VOX ' + 150 LE
+        assert_eq!(bytes[8..12], *b"MAIN");
+        assert_eq!(bytes[12..16], 0u32.to_le_bytes()); // MAIN content_len
+        assert_eq!(bytes[16..20], 1088u32.to_le_bytes()); // MAIN children_len: 24+28+1036
+        assert_eq!(bytes[20..24], *b"SIZE");
+        assert_eq!(bytes[24..28], 12u32.to_le_bytes()); // SIZE content_len
+        assert_eq!(bytes[28..32], 0u32.to_le_bytes()); // SIZE children_len
+        assert_eq!(bytes[32..44], [4, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0]); // sx, sy, sz LE
+        assert_eq!(bytes[44..48], *b"XYZI");
+        assert_eq!(bytes[48..52], 16u32.to_le_bytes()); // XYZI content_len: 4 + 4*3
+        assert_eq!(bytes[52..56], 0u32.to_le_bytes()); // XYZI children_len
+        assert_eq!(bytes[56..60], 3u32.to_le_bytes()); // num_voxels
+        assert_eq!(bytes[60..72], [3, 2, 4, 255, 3, 0, 4, 254, 0, 0, 0, 1]); // (x, y, z, colorIndex) records
+        assert_eq!(bytes[72..76], *b"RGBA");
+        assert_eq!(bytes[76..80], 1024u32.to_le_bytes()); // RGBA content_len
+        assert_eq!(bytes[80..84], 0u32.to_le_bytes()); // RGBA children_len
+        assert_eq!(bytes[84..88], [10, 20, 30, 255]); // file entry 0 at RGBA content + 0
+        assert_eq!(bytes[1096..1100], [240, 241, 242, 243]); // entry 253: 84 + 253*4
+        assert_eq!(bytes[1100..1104], [250, 251, 252, 253]); // entry 254: 84 + 254*4
+        assert_eq!(bytes[1104..1108], [9, 9, 9, 9]); // entry 255 padding: 84 + 255*4
+
+        let import = parse_vox(&bytes).unwrap();
+        // Grid dims (sx, sz, sy) = (4, 5, 3); 60 cells, all grapple-able:
+        // the importer only calls grid.set, never set_no_grapple.
+        assert_eq!(import.grid.dims, IVec3::new(4, 5, 3));
+        assert_eq!(import.grid.voxels.len(), 60);
+        assert_eq!(import.grid.no_grapple, vec![false; 60]);
+        assert_eq!(import.grid.no_grapple_flag_count(), 0);
+        // vox (3,2,4) -> grid (3, 4, (3-1)-2=0): far x/up corner, flipped z=0.
+        assert_eq!(import.grid.get(IVec3::new(3, 4, 0)), 255);
+        // vox (3,0,4) -> grid (3, 4, (3-1)-0=2): the linear far corner (last cell).
+        assert_eq!(import.grid.get(IVec3::new(3, 4, 2)), 254);
+        // vox (0,0,0) -> grid (0, 0, (3-1)-0=2).
+        assert_eq!(import.grid.get(IVec3::new(0, 0, 2)), 1);
+        // Unoccupied neighbours pin the flip: grid (0,0,0) is vox (0,2,0)
+        // (empty here) and grid (3,4,1) is vox (3,1,4) (empty here).
+        assert_eq!(import.grid.get(IVec3::new(0, 0, 0)), 0);
+        assert_eq!(import.grid.get(IVec3::new(3, 4, 1)), 0);
+        // Row-major storage idx = x + y*dims.x + z*dims.x*dims.y.
+        assert_eq!(import.grid.voxels[19], 255); // 3 + 4*4 + 0*20
+        assert_eq!(import.grid.voxels[59], 254); // 3 + 4*4 + 2*20 (last cell)
+        assert_eq!(import.grid.voxels[40], 1); // 0 + 0*4 + 2*20
+        assert_eq!(import.voxel_count, 3);
+        // Palette shift: entry i -> index i+1; entry 255 padding dropped,
+        // so palette 255 is entry 254, not the [9,9,9,9] padding.
+        assert_eq!(import.palette_rgba[0], [0, 0, 0, 0]);
+        assert_eq!(import.palette_rgba[1], [10, 20, 30, 255]);
+        assert_eq!(import.palette_rgba[2], [0, 0, 0, 0]);
+        assert_eq!(import.palette_rgba[253], [0, 0, 0, 0]);
+        assert_eq!(import.palette_rgba[254], [240, 241, 242, 243]);
+        assert_eq!(import.palette_rgba[255], [250, 251, 252, 253]);
+
+        let stats = vox_stats(&import);
+        assert_eq!(stats.dims, IVec3::new(4, 5, 3));
+        assert_eq!(stats.voxel_count, 3);
+        assert_eq!(stats.distinct_colors, 3);
+        assert_eq!(stats.palette_counts[0], 0);
+        assert_eq!(stats.palette_counts[1], 1);
+        assert_eq!(stats.palette_counts[254], 1);
+        assert_eq!(stats.palette_counts[255], 1);
+        // Bounds over occupied grid cells: min of {(3,4,0),(3,4,2),(0,0,2)}.
+        assert_eq!(import.bounds.min, IVec3::new(0, 0, 0));
+        assert_eq!(import.bounds.max, IVec3::new(3, 4, 2));
+        assert_eq!(import.bounds.size, IVec3::new(4, 5, 3));
+    }
+
+    #[test]
+    fn vox_empty_xyzi_imports_as_empty_grid() {
+        // SIZE vox (2, 3, 4) -> grid dims (2, 4, 3), 24 cells. XYZI content
+        // is just num_voxels = 0 (4 bytes), which satisfies the
+        // 4 + 4*num length check, so this imports as an empty grid.
+        // No RGBA chunk: palette stays at its zero-initialised default.
+        let mut size = Vec::new();
+        for d in [2i32, 3, 4] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        let xyzi = 0u32.to_le_bytes();
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+
+        let import = parse_vox(&out).unwrap();
+        assert_eq!(import.grid.dims, IVec3::new(2, 4, 3));
+        assert_eq!(import.voxel_count, 0);
+        assert_eq!(import.grid.voxels, vec![0u8; 24]);
+        assert_eq!(import.grid.no_grapple, vec![false; 24]);
+        assert_eq!(import.grid.count_nonempty(), 0);
+        assert_eq!(import.palette_rgba, [[0u8; 4]; 256]);
+        // No occupied voxels: bounds collapse to the origin, size = dims.
+        assert_eq!(import.bounds.min, IVec3::ZERO);
+        assert_eq!(import.bounds.max, IVec3::ZERO);
+        assert_eq!(import.bounds.size, IVec3::new(2, 4, 3));
+        let stats = vox_stats(&import);
+        assert_eq!(stats.voxel_count, 0);
+        assert_eq!(stats.distinct_colors, 0);
+        assert_eq!(stats.palette_counts, [0u32; 256]);
+    }
+
+    #[test]
+    fn vox_truncated_mid_xyzi_errors_are_exact() {
+        let good = golden_corner_vox();
+        // Chunk header cut short: header (8 bytes) + 2 bytes of the MAIN
+        // chunk header. The walker needs 12 header bytes at offset 8.
+        assert_eq!(
+            parse_vox(&good[..10]),
+            Err(VoxError::Truncated {
+                offset: 8,
+                needed: 12
+            })
+        );
+        // Physical cut mid-XYZI: XYZI content starts at 56 (8 header + 12
+        // MAIN header + 24 SIZE chunk + 12 XYZI header); byte 62 is inside
+        // the first voxel record (count 56..60, record starts at 60). The
+        // enclosing MAIN chunk (offset 8, children_len 1088) overruns the
+        // 62-byte buffer, so the walker rejects at MAIN before any XYZI
+        // record is examined.
+        assert_eq!(
+            parse_vox(&good[..62]),
+            Err(VoxError::BadChunkLen {
+                id: "MAIN".to_string(),
+                offset: 8
+            })
+        );
+
+        // Framing-consistent XYZI whose content is cut short relative to
+        // its own count: num_voxels = 2 but only one 4-byte record follows
+        // (content len 8, expected 4 + 4*2 = 12).
+        let mut size = Vec::new();
+        for d in [4i32, 3, 5] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&2u32.to_le_bytes());
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+        assert_eq!(
+            parse_vox(&out),
+            Err(VoxError::BadXyziLen {
+                len: 8,
+                num_voxels: 2
+            })
+        );
+
+        // Zero-length XYZI content cannot even hold the count field.
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", b"", b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+        assert_eq!(
+            parse_vox(&out),
+            Err(VoxError::BadXyziLen {
+                len: 0,
+                num_voxels: 0
+            })
+        );
+
+        // Boundary out-of-bounds: x == SIZE.x (4) is the first invalid x
+        // (valid far corner x = 3 is pinned by the golden fixture above).
+        // The error carries the .vox-axes voxel tuple and SIZE verbatim.
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&1u32.to_le_bytes());
+        xyzi.extend_from_slice(&[4, 0, 0, 1]);
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+        assert_eq!(
+            parse_vox(&out),
+            Err(VoxError::VoxelOutOfBounds {
+                voxel: (4, 0, 0),
+                size: IVec3::new(4, 3, 5)
+            })
+        );
+    }
+
+    #[test]
+    fn vox_size_just_over_import_cap_rejected_exactly() {
+        // Allocation cap: MAX_VOXEL_IMPORT_CELLS cells, checked as the u64
+        // product size.x * size.z * size.y before VoxelGrid::empty runs.
+        // 1000 * 1000 * 129 = 129,000,000 cells is just over the cap, in a
+        // tiny file, so this must fail typed without allocating.
+        assert_eq!(MAX_VOXEL_IMPORT_CELLS, 128_000_000);
+        let mut size = Vec::new();
+        for d in [1000i32, 129, 1000] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&1u32.to_le_bytes());
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+        // InvalidSize carries the SIZE in .vox axes (sx, sy, sz) verbatim.
+        assert_eq!(
+            parse_vox(&out),
+            Err(VoxError::InvalidSize {
+                size: IVec3::new(1000, 129, 1000)
+            })
+        );
     }
 
     #[test]
