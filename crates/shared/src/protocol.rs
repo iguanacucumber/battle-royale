@@ -706,6 +706,108 @@ mod tests {
     }
 
     #[test]
+    fn oversized_hello_decodes_without_packet_size_cap() {
+        // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
+        // `decode` (shared by both directions) checks only empty /
+        // wrong-tag, then hands the rest to postcard; there is no
+        // `len <= MAX_PACKET_BYTES` pre-check. So a wire packet over
+        // the 1200-byte budget that server snapshots stay under by
+        // construction (see `snapshot_worst_case_at_max_players_within_budget`)
+        // still decodes on the client->server side: the receiver
+        // allocates the 2000-char name first and only then does
+        // `validate_client_msg` reject it (`check_id` caps names at
+        // `MAX_CLIENT_NAME_LEN` = 32 chars). The module doc's
+        // "every packet < 1200 bytes" is thus an encode-side
+        // aspiration, not a decode-side bound. Callers decode once
+        // per datagram before validation (server `process_packet`),
+        // so this allocation-before-validation gap is reachable with
+        // purely attacker-controlled bytes.
+        //
+        // Bytes are built with `postcard::to_allocvec` + the client
+        // tag directly, bypassing `encode_client`: in dev builds
+        // `encode`'s `debug_assert!` panics above the budget (pinned
+        // separately below), and a hostile peer would not use
+        // `encode_client` anyway; release `encode` returns the Vec
+        // unchanged past the budget (see `encode`).
+        //
+        // Length derivation (postcard): 1 tag byte + 1 enum-variant
+        // byte (Hello = variant 0) + 1 byte for the `version: u16 = 1`
+        // varint + 2 bytes for the string-length varint (1195, 1196
+        // and 2000 are all > 127 and <= 16383, i.e. two 7-bit varint
+        // bytes) + `name_len` bytes = 5 + name_len. Hence 1195 ->
+        // exactly `MAX_PACKET_BYTES` (1200) and 1196 / 2000 -> 1201 /
+        // 2005: the same decode acceptance on both sides of the
+        // server budget number, in contrast to encoded server
+        // snapshots, which the budget caps by construction.
+        fn raw_client_bytes(msg: &ClientMsg) -> Vec<u8> {
+            let mut bytes = vec![1u8];
+            bytes.extend_from_slice(&postcard::to_allocvec(msg).expect("postcard encode"));
+            bytes
+        }
+
+        for (name_len, expected_len) in [(1195usize, 1200usize), (1196, 1201), (2000, 2005)] {
+            let msg = ClientMsg::Hello {
+                version: PROTOCOL_VERSION,
+                name: "x".repeat(name_len),
+            };
+            let bytes = raw_client_bytes(&msg);
+            assert_eq!(
+                bytes.len(),
+                expected_len,
+                "{name_len}-char name: 5 + name_len"
+            );
+            if name_len == MAX_PACKET_BYTES - 5 {
+                assert_eq!(expected_len, MAX_PACKET_BYTES);
+                // At the budget the real encoder accepts too (its
+                // debug_assert is `<=`), in every profile.
+                assert_eq!(encode_client(&msg), bytes);
+            }
+            assert_eq!(
+                decode_client(&bytes),
+                Ok(msg.clone()),
+                "{expected_len}-byte client packet is not size-rejected at decode"
+            );
+            // The semantic gate fires only after decode/allocation.
+            assert!(
+                validate_client_msg(&msg).is_err(),
+                "{name_len}-char name exceeds MAX_CLIENT_NAME_LEN"
+            );
+        }
+    }
+
+    // CHARACTERIZATION pins for the encode side of the same gap:
+    // `encode` enforces `MAX_PACKET_BYTES` only via `debug_assert!`
+    // (see `encode`): dev/test builds panic above 1200 bytes, while
+    // release builds return the oversized Vec unchanged (the
+    // encoder's own comment says callers must size packets
+    // themselves). The cap is a debug-time tripwire for well-behaved
+    // encoders, not a wire-format bound: a release-built (or raw
+    // postcard) peer emits 2005 bytes for a 2000-char name
+    // (5 + 2000, derivation above).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "exceeds MAX_PACKET_BYTES")]
+    fn oversized_hello_encode_client_panics_in_debug() {
+        let msg = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "x".repeat(2000),
+        };
+        let _ = encode_client(&msg);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn oversized_hello_encode_client_returns_vec_in_release() {
+        let msg = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "x".repeat(2000),
+        };
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes.len(), 2005, "5 + 2000-char name, uncapped in release");
+        assert_eq!(decode_client(&bytes), Ok(msg));
+    }
+
+    #[test]
     fn validate_hello() {
         let ok = ClientMsg::Hello {
             version: PROTOCOL_VERSION,
