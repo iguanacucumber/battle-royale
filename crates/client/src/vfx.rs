@@ -24,7 +24,7 @@ use bevy::prelude::*;
 use glam::Vec3;
 use shared::movement::{GrapplePhase, MoveState};
 
-use crate::game::{LocalPlayer, WorldCamera, VIEWMODEL_LAYER};
+use crate::game::{LocalPlayer, VIEWMODEL_LAYER, WorldCamera};
 use crate::render::QualitySettings;
 
 /// Hard caps. Total VFX-owned entities = PARTICLE_POOL + tracer pool
