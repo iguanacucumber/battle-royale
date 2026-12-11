@@ -19,16 +19,57 @@
 //! lobby counts shown by [`MenuState::lobby_status_line`]. While any menu
 //! screen is up, this module forces the cursor visible/unlocked and
 //! clears `CameraState::locked`, so the buttons are clickable; clicking
-//! Play therefore does *not* lock the pointer itself — the next left
+//! Play therefore does *not* lock the pointer itself - the next left
 //! click re-locks via `game.rs::camera_input`, which is gated on
 //! `screen == Hidden`.
 //!
+//! Navigation: mouse (click/hover) plus keyboard - ↑/↓ (or ←/→ on a
+//! settings row) moves the selection, Enter/Space activates, Esc goes
+//! back. The selected row is gold-highlighted by `style_menu_buttons`;
+//! mouse and keyboard both funnel into [`MenuAction`] so there is one
+//! apply+save path ([`handle_menu_action`]).
+//!
+//! Settings persistence: [`PersistedSettings`] (RON, via the workspace
+//! `ron`/`serde` deps - no new crates) is loaded in [`install`] *before*
+//! the first `Update`, i.e. before render.rs's adapter probe can pick a
+//! preset, and applied to `QualitySettings`/`AudioSettings`/the primary
+//! window. Explicit quality choices pin the probe off
+//! (`adapter_resolved = true`); `Auto` leaves the probe free and the
+//! settle-pin in [`sync_quality_with_user`] re-applies an explicit AA /
+//! render-scale after the probe resolves. Every settings change (menu
+//! rows and the in-game F2/F3 keys alike) is written back immediately.
+//! A missing or corrupt file falls back to defaults without panicking.
+//! Path: `$BR_SETTINGS_PATH`, else `$XDG_CONFIG_HOME/battle-royale/
+//! settings.ron` (or `~/.config/...`), else `./settings.ron`.
+//!
+//! Presentation (Minecraft-style, all original/procedural - no Mojang
+//! assets): tiled procedural dirt backdrop + dark overlay (the live
+//! world camera is owned by game.rs, so no panorama pan here), huge
+//! shadowed wordmark, angled pulsing yellow splash picked per open,
+//! stone-bevel buttons (2px black border, light top/dark bottom bevel
+//! strips, blue-grey hover, inset pressed, UiClick sound), corner
+//! footer (version bottom-left, hints bottom-right).
+//!
+//! Screenshot aid: `BR_MENU_SCREEN=settings|credits` starts on that
+//! screen (combined with `BR_SCREENSHOT` in main.rs to capture it).
+//!
 //! Wiring: `menu::install(&mut app);` in `main.rs` SUBAGENT WIRING region.
 
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{Image as BevyImage, ImageAddressMode, ImageSampler};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+use bevy::ui::widget::{ImageNode, NodeImageMode, TextShadow};
+use bevy::ui::{BorderColor, Pressed};
 use bevy::ui_widgets::{Activate, Button as UiButton};
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::{CursorGrabMode, CursorOptions, MonitorSelection, PrimaryWindow, WindowMode};
+use serde::{Deserialize, Serialize};
+use shared::QualityPreset;
+use std::path::{Path, PathBuf};
+
+use crate::audio::{AudioBus, AudioSettings};
+use crate::render::{AaMode, QualitySettings};
 
 /// Which menu screen is showing. `Hidden` = in game (no panel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +97,10 @@ pub struct MenuState {
     pub lobby_ready_count: u32,
     pub lobby_total: u32,
     pub lobby_state: u8,
+    /// Keyboard/mouse selection index within the current screen.
+    pub selected: usize,
+    /// Screen the selection was last reset for (change detection).
+    pub seen_screen: MenuScreen,
 }
 
 impl Default for MenuState {
@@ -67,6 +112,8 @@ impl Default for MenuState {
             lobby_ready_count: 0,
             lobby_total: 0,
             lobby_state: 0,
+            selected: 0,
+            seen_screen: MenuScreen::Main,
         }
     }
 }
@@ -76,22 +123,742 @@ impl MenuState {
     pub fn lobby_status_line(&self) -> String {
         match self.lobby_state {
             1 => format!(
-                "Match starting… ({}/{} ready) (F1 for net stats)",
+                "Match starting... ({}/{} ready) (F1 for net stats)",
                 self.lobby_ready_count, self.lobby_total
             ),
             2 => "Match live (F1 for net stats)".to_string(),
-            3 => "Match ended — press Play again (F1 for net stats)".to_string(),
+            3 => "Match ended - press Play again (F1 for net stats)".to_string(),
             _ => {
                 if self.lobby_total > 0 {
                     format!(
-                        "Waiting for players… ({}/{} ready) (F1 for net stats)",
+                        "Waiting for players... ({}/{} ready) (F1 for net stats)",
                         self.lobby_ready_count, self.lobby_total
                     )
                 } else {
-                    "Waiting for players… (F1 for net stats)".to_string()
+                    "Waiting for players... (F1 for net stats)".to_string()
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persisted settings (RON file)
+// ---------------------------------------------------------------------------
+
+/// On-disk format version. Unknown *higher* versions are still read
+/// field-by-field (`#[serde(default)]` fills gaps); version 0 (never
+/// written by this code) resets to defaults.
+pub const SETTINGS_VERSION: u32 = 1;
+
+/// Quality preset choice as offered in the settings screen: `Auto` lets
+/// render.rs's adapter probe pick, the rest pin an explicit preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QualityChoice {
+    #[default]
+    Auto,
+    Low,
+    Medium,
+    High,
+}
+
+impl QualityChoice {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Low, Self::Medium, Self::High];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub fn to_preset(self) -> Option<QualityPreset> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some(QualityPreset::Low),
+            Self::Medium => Some(QualityPreset::Medium),
+            Self::High => Some(QualityPreset::High),
+        }
+    }
+
+    pub fn from_preset(p: QualityPreset) -> Self {
+        match p {
+            QualityPreset::Low => Self::Low,
+            QualityPreset::Medium => Self::Medium,
+            QualityPreset::High => Self::High,
+        }
+    }
+
+    /// Cycle through `ALL` (wrapping); `dir` is +1 (next) or -1 (prev).
+    pub fn cycle(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&c| c == self).unwrap_or(0) as i32;
+        let n = Self::ALL.len() as i32;
+        Self::ALL[((idx + dir).rem_euclid(n)) as usize]
+    }
+}
+
+/// Mirror of `render::AaMode` for serde (render.rs has no serde derive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AaChoice {
+    Off,
+    Fsr1,
+    Smaa,
+    Taa,
+    Fxaa,
+}
+
+impl AaChoice {
+    pub fn from_mode(m: AaMode) -> Self {
+        match m {
+            AaMode::Off => Self::Off,
+            AaMode::Fsr1 => Self::Fsr1,
+            AaMode::Smaa => Self::Smaa,
+            AaMode::Taa => Self::Taa,
+            AaMode::Fxaa => Self::Fxaa,
+        }
+    }
+
+    pub fn to_mode(self) -> AaMode {
+        match self {
+            Self::Off => AaMode::Off,
+            Self::Fsr1 => AaMode::Fsr1,
+            Self::Smaa => AaMode::Smaa,
+            Self::Taa => AaMode::Taa,
+            Self::Fxaa => AaMode::Fxaa,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        self.to_mode().name()
+    }
+
+    /// Cycle Off → Fsr1 → Smaa → Taa → Fxaa (same order as
+    /// `AaMode::next`), reversed for `dir = -1`.
+    pub fn cycle(self, dir: i32) -> Self {
+        let mut m = self.to_mode();
+        if dir >= 0 {
+            m = m.next();
+        } else {
+            // `AaMode` has no `prev`; step forward through the 5-cycle.
+            for _ in 0..4 {
+                m = m.next();
+            }
+        }
+        Self::from_mode(m)
+    }
+}
+
+impl Default for AaChoice {
+    fn default() -> Self {
+        Self::Taa
+    }
+}
+
+/// Render-scale values offered in the settings screen. Preset scales
+/// (0.70/0.85/1.0) sit between steps; cycling snaps to the nearest step.
+pub const RENDER_SCALES: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Window resolutions offered (physical pixels). Default: 1280x720,
+/// matching main.rs's `WindowPlugin` primary window.
+pub const RESOLUTIONS: [(u32, u32); 4] = [(1280, 720), (1600, 900), (1920, 1080), (2560, 1440)];
+
+/// The RON-serialised settings file contents. Missing fields fall back
+/// to [`Default`] field values, so a partial/hand-edited file still loads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedSettings {
+    pub version: u32,
+    pub quality: QualityChoice,
+    /// `None` until the user (or F3) picks an AA mode - the adapter
+    /// probe / preset default then decides.
+    pub aa: Option<AaChoice>,
+    /// `None` until the user (or a preset/F2) picks a render scale.
+    pub render_scale: Option<f32>,
+    pub fullscreen: bool,
+    pub res_w: u32,
+    pub res_h: u32,
+    // Bus volumes are linear 0..1 sliders. Defaults mirror
+    // `AudioSettings::competitive()` (audio.rs).
+    pub master: f32,
+    pub music: f32,
+    pub sfx: f32,
+    pub ui: f32,
+    pub ambience: f32,
+    /// Mouse-look multiplier over game.rs's base `MOUSE_SENS`.
+    pub mouse_sensitivity: f32,
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_VERSION,
+            quality: QualityChoice::Auto,
+            aa: None,
+            render_scale: None,
+            fullscreen: false,
+            res_w: 1280,
+            res_h: 720,
+            master: 1.0,
+            music: 0.25,
+            sfx: 1.0,
+            ui: 0.8,
+            ambience: 0.35,
+            mouse_sensitivity: 1.0,
+        }
+    }
+}
+
+fn clamp01_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        default
+    }
+}
+
+impl PersistedSettings {
+    /// Bring every field into a sane range (hand-edited files can hold
+    /// anything RON parses). Unknown version 0 resets to defaults.
+    pub fn sanitize(&mut self) {
+        if self.version == 0 {
+            *self = Self::default();
+            return;
+        }
+        self.version = SETTINGS_VERSION;
+        if let Some(s) = self.render_scale {
+            self.render_scale = Some(if s.is_finite() {
+                s.clamp(0.5, 2.0)
+            } else {
+                1.0
+            });
+        }
+        if self.res_w == 0 || self.res_h == 0 {
+            self.res_w = 1280;
+            self.res_h = 720;
+        }
+        self.res_w = self.res_w.clamp(320, 7680);
+        self.res_h = self.res_h.clamp(200, 4320);
+        let d = Self::default();
+        self.master = clamp01_or(self.master, d.master);
+        self.music = clamp01_or(self.music, d.music);
+        self.sfx = clamp01_or(self.sfx, d.sfx);
+        self.ui = clamp01_or(self.ui, d.ui);
+        self.ambience = clamp01_or(self.ambience, d.ambience);
+        self.mouse_sensitivity = if self.mouse_sensitivity.is_finite() {
+            self.mouse_sensitivity.clamp(0.25, 3.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// One-line human summary for log lines / the settings summary row.
+    pub fn describe(&self) -> String {
+        let aa = self
+            .aa
+            .map(|a| a.name().to_string())
+            .unwrap_or_else(|| "preset-default".to_string());
+        let scale = self
+            .render_scale
+            .map(|s| format!("{s:.2}"))
+            .unwrap_or_else(|| "preset-default".to_string());
+        format!(
+            "quality={} aa={} render_scale={scale} fullscreen={} res={}x{} master={:.2} music={:.2} sfx={:.2} sens=x{:.2}",
+            self.quality.name(),
+            aa,
+            self.fullscreen,
+            self.res_w,
+            self.res_h,
+            self.master,
+            self.music,
+            self.sfx,
+            self.mouse_sensitivity,
+        )
+    }
+}
+
+/// Pure path resolution (unit-testable without touching env):
+/// explicit override > `$XDG_CONFIG_HOME/battle-royale/` >
+/// `$HOME/.config/battle-royale/` > `./settings.ron`.
+pub fn settings_path_from(
+    explicit: Option<String>,
+    xdg_config_home: Option<String>,
+    home: Option<String>,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Some(x) = xdg_config_home {
+        if !x.is_empty() {
+            return PathBuf::from(x).join("battle-royale").join("settings.ron");
+        }
+    }
+    if let Some(h) = home {
+        if !h.is_empty() {
+            return PathBuf::from(h)
+                .join(".config")
+                .join("battle-royale")
+                .join("settings.ron");
+        }
+    }
+    PathBuf::from("settings.ron")
+}
+
+pub fn settings_path() -> PathBuf {
+    settings_path_from(
+        std::env::var("BR_SETTINGS_PATH").ok(),
+        std::env::var("XDG_CONFIG_HOME").ok(),
+        std::env::var("HOME").ok(),
+    )
+}
+
+/// Parse RON text; any failure (or unusable content) yields defaults.
+pub fn parse_persisted(text: &str) -> PersistedSettings {
+    match ron::from_str::<PersistedSettings>(text) {
+        Ok(mut s) => {
+            s.sanitize();
+            s
+        }
+        Err(e) => {
+            eprintln!("[settings] corrupt settings file ({e}); falling back to defaults");
+            PersistedSettings::default()
+        }
+    }
+}
+
+/// Load from `path`; a missing/unreadable file yields defaults.
+pub fn load_persisted(path: &Path) -> PersistedSettings {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let s = parse_persisted(&text);
+            eprintln!(
+                "[settings] loaded settings from {}: {}",
+                path.display(),
+                s.describe()
+            );
+            s
+        }
+        Err(_) => {
+            eprintln!(
+                "[settings] no settings file at {}; using defaults",
+                path.display()
+            );
+            PersistedSettings::default()
+        }
+    }
+}
+
+/// Write `s` to `path` (creating parent dirs). Never panics; returns
+/// success. Logs the saved summary so runs are greppable.
+pub fn save_persisted(s: &PersistedSettings, path: &Path) -> bool {
+    let text = match ron::ser::to_string_pretty(s, ron::ser::PrettyConfig::default()) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[settings] failed to serialise settings: {e}");
+            return false;
+        }
+    };
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[settings] cannot create {}: {e}", parent.display());
+                return false;
+            }
+        }
+    }
+    match std::fs::write(path, text) {
+        Ok(()) => {
+            eprintln!(
+                "[settings] saved settings to {}: {}",
+                path.display(),
+                s.describe()
+            );
+            true
+        }
+        Err(e) => {
+            eprintln!("[settings] cannot write {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// Live user-settings resource: persisted fields + where they came from.
+/// `game.rs::camera_input` reads `mouse_sensitivity` from here.
+#[derive(Resource, Debug, Clone)]
+pub struct UserSettings {
+    pub persisted: PersistedSettings,
+    pub path: PathBuf,
+}
+
+impl UserSettings {
+    pub fn load_default() -> Self {
+        let path = settings_path();
+        let persisted = load_persisted(&path);
+        Self { persisted, path }
+    }
+
+    /// Persist current fields to the file this was loaded from.
+    pub fn save(&self) -> bool {
+        save_persisted(&self.persisted, &self.path)
+    }
+}
+
+fn apply_quality_choice(q: &mut QualitySettings, p: &PersistedSettings) {
+    if let Some(preset) = p.quality.to_preset() {
+        q.preset = preset;
+        // Pin: render.rs's adapter probe returns early once resolved,
+        // so an explicit persisted choice survives it.
+        q.adapter_resolved = true;
+    }
+    if let Some(aa) = p.aa {
+        q.aa_mode = aa.to_mode();
+    }
+    if let Some(s) = p.render_scale {
+        q.render_scale = s;
+    }
+}
+
+fn apply_audio(a: &mut AudioSettings, p: &PersistedSettings) {
+    a.set_master(p.master);
+    a.set_music(p.music);
+    a.set_sfx(p.sfx);
+    a.set_ui(p.ui);
+    a.set_ambience(p.ambience);
+}
+
+fn apply_window(window: &mut Window, p: &PersistedSettings) {
+    window.mode = if p.fullscreen {
+        WindowMode::BorderlessFullscreen(MonitorSelection::Primary)
+    } else {
+        WindowMode::Windowed
+    };
+    window.resolution.set_physical_resolution(p.res_w, p.res_h);
+}
+
+// ---------------------------------------------------------------------------
+// Menu actions / navigation
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeKind {
+    Master,
+    Music,
+    Sfx,
+}
+
+impl VolumeKind {
+    fn bus(self) -> AudioBus {
+        match self {
+            Self::Master => AudioBus::Master,
+            Self::Music => AudioBus::Music,
+            Self::Sfx => AudioBus::Sfx,
+        }
+    }
+}
+
+/// One menu activation. Mouse observers and the keyboard system both
+/// enqueue these; [`handle_menu_action`] is the single apply+save path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    Play,
+    OpenSettings,
+    OpenCredits,
+    Back,
+    Quality(i32),
+    Aa(i32),
+    Scale(i32),
+    Resolution(i32),
+    ToggleFullscreen,
+    Volume(VolumeKind, i32),
+    Sensitivity(i32),
+}
+
+#[derive(Resource, Default)]
+struct PendingAction(Option<MenuAction>);
+
+fn row_count(screen: MenuScreen) -> usize {
+    match screen {
+        MenuScreen::Main => 3,
+        // Quality, AA, Scale, Resolution, Fullscreen, Master, Music,
+        // Sfx, Sensitivity, Back
+        MenuScreen::Settings => 10,
+        MenuScreen::Credits => 1,
+        MenuScreen::Hidden => 0,
+    }
+}
+
+/// Map (screen, selection index, direction) to an action. `dir` only
+/// matters for value rows (+1 = Enter/click/Right, -1 = Left).
+fn action_for(screen: MenuScreen, idx: usize, dir: i32) -> Option<MenuAction> {
+    match screen {
+        MenuScreen::Main => match idx {
+            0 => Some(MenuAction::Play),
+            1 => Some(MenuAction::OpenSettings),
+            2 => Some(MenuAction::OpenCredits),
+            _ => None,
+        },
+        MenuScreen::Settings => match idx {
+            0 => Some(MenuAction::Quality(dir)),
+            1 => Some(MenuAction::Aa(dir)),
+            2 => Some(MenuAction::Scale(dir)),
+            3 => Some(MenuAction::Resolution(dir)),
+            4 => Some(MenuAction::ToggleFullscreen),
+            5 => Some(MenuAction::Volume(VolumeKind::Master, dir)),
+            6 => Some(MenuAction::Volume(VolumeKind::Music, dir)),
+            7 => Some(MenuAction::Volume(VolumeKind::Sfx, dir)),
+            8 => Some(MenuAction::Sensitivity(dir)),
+            9 => Some(MenuAction::Back),
+            _ => None,
+        },
+        MenuScreen::Credits => match idx {
+            0 => Some(MenuAction::Back),
+            _ => None,
+        },
+        MenuScreen::Hidden => None,
+    }
+}
+
+fn menu_keyboard(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut menu: ResMut<MenuState>,
+    mut pending: ResMut<PendingAction>,
+) {
+    if menu.screen == MenuScreen::Hidden {
+        return;
+    }
+    if menu.seen_screen != menu.screen {
+        menu.seen_screen = menu.screen;
+        menu.selected = 0;
+    }
+    let count = row_count(menu.screen);
+    if count == 0 {
+        return;
+    }
+    if keys.just_pressed(KeyCode::ArrowUp) {
+        menu.selected = (menu.selected + count - 1) % count;
+    }
+    if keys.just_pressed(KeyCode::ArrowDown) {
+        menu.selected = (menu.selected + 1) % count;
+    }
+    if keys.just_pressed(KeyCode::Escape) && menu.screen != MenuScreen::Main {
+        pending.0 = Some(MenuAction::Back);
+        return;
+    }
+    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) {
+        pending.0 = action_for(menu.screen, menu.selected, 1);
+    }
+    if keys.just_pressed(KeyCode::ArrowRight) {
+        pending.0 = action_for(menu.screen, menu.selected, 1);
+    }
+    if keys.just_pressed(KeyCode::ArrowLeft) {
+        pending.0 = action_for(menu.screen, menu.selected, -1);
+    }
+}
+
+/// Tracks the (preset, AA, scale) the user settings were last synced
+/// with, so `sync_quality_with_user` can tell F2/F3 changes apart from
+/// the adapter probe's own initial pick.
+#[derive(Resource, Default)]
+struct RuntimeSync {
+    snapshot: Option<(QualityPreset, AaMode, u32)>,
+    settle_pending: bool,
+}
+
+fn quality_snapshot(q: &QualitySettings) -> (QualityPreset, AaMode, u32) {
+    (q.preset, q.aa_mode, q.render_scale.to_bits())
+}
+
+fn cycle_volume(current: f32, dir: i32) -> f32 {
+    let pct = (current * 100.0).round() as i32;
+    let next = ((pct + dir * 10).rem_euclid(110)) as f32 / 100.0;
+    next.clamp(0.0, 1.0)
+}
+
+fn cycle_in_list<T: Copy>(list: &[T], current: T, dir: i32, eq: impl Fn(T, T) -> bool) -> T
+where
+    T: PartialEq,
+{
+    if list.is_empty() {
+        return current;
+    }
+    let idx = list.iter().position(|&v| eq(v, current)).unwrap_or(0) as i32;
+    list[((idx + dir).rem_euclid(list.len() as i32)) as usize]
+}
+
+fn handle_menu_action(
+    mut pending: ResMut<PendingAction>,
+    mut menu: ResMut<MenuState>,
+    mut user: ResMut<UserSettings>,
+    mut sync: ResMut<RuntimeSync>,
+    mut quality: Option<ResMut<QualitySettings>>,
+    mut audio: Option<ResMut<AudioSettings>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    let Some(action) = pending.0.take() else {
+        return;
+    };
+    let mut changed = false;
+    match action {
+        MenuAction::Play => {
+            menu.screen = MenuScreen::Hidden;
+            menu.play_pressed = true;
+            menu.ready_sent = false;
+        }
+        MenuAction::OpenSettings => menu.screen = MenuScreen::Settings,
+        MenuAction::OpenCredits => menu.screen = MenuScreen::Credits,
+        MenuAction::Back => {
+            // Apply-exit: flush settings even if the last change came
+            // from a path that reshaped `persisted` without saving.
+            menu.screen = MenuScreen::Main;
+            user.save();
+        }
+        MenuAction::Quality(dir) => {
+            let choice = user.persisted.quality.cycle(dir);
+            user.persisted.quality = choice;
+            if let Some(q) = quality.as_deref_mut() {
+                match choice.to_preset() {
+                    // Explicit: pin the probe off, reset AA/scale to the
+                    // preset defaults (existing F2/menu behaviour).
+                    Some(p) => {
+                        q.preset = p;
+                        q.adapter_resolved = true;
+                        q.aa_mode = crate::render::default_aa_for_preset(p);
+                        q.render_scale = shared::quality_preset(p).render_scale;
+                        user.persisted.aa = Some(AaChoice::from_mode(q.aa_mode));
+                        user.persisted.render_scale = Some(q.render_scale);
+                        sync.snapshot = Some(quality_snapshot(q));
+                        sync.settle_pending = false;
+                    }
+                    // Auto: free the probe to re-pick; settle-pin will
+                    // re-apply explicit AA/scale once it resolves.
+                    None => {
+                        q.adapter_resolved = false;
+                        sync.snapshot = None;
+                        sync.settle_pending = true;
+                    }
+                }
+            }
+            changed = true;
+        }
+        MenuAction::Aa(dir) => {
+            let cur = quality
+                .as_deref()
+                .map(|q| AaChoice::from_mode(q.aa_mode))
+                .or(user.persisted.aa)
+                .unwrap_or_default();
+            let next = cur.cycle(dir);
+            user.persisted.aa = Some(next);
+            if let Some(q) = quality.as_deref_mut() {
+                q.aa_mode = next.to_mode();
+                sync.snapshot = Some(quality_snapshot(q));
+            }
+            changed = true;
+        }
+        MenuAction::Scale(dir) => {
+            let cur = quality
+                .as_deref()
+                .map(|q| q.render_scale)
+                .or(user.persisted.render_scale)
+                .unwrap_or(1.0);
+            // Snap: nearest step, then move.
+            let nearest = RENDER_SCALES
+                .iter()
+                .min_by_key(|&&s| (s - cur).abs().to_bits())
+                .copied()
+                .unwrap_or(1.0);
+            let next = cycle_in_list(&RENDER_SCALES, nearest, dir, |a, b| a == b);
+            user.persisted.render_scale = Some(next);
+            if let Some(q) = quality.as_deref_mut() {
+                q.render_scale = next;
+                sync.snapshot = Some(quality_snapshot(q));
+            }
+            changed = true;
+        }
+        MenuAction::Resolution(dir) => {
+            let cur = (user.persisted.res_w, user.persisted.res_h);
+            let next = cycle_in_list(&RESOLUTIONS, cur, dir, |a, b| a == b);
+            user.persisted.res_w = next.0;
+            user.persisted.res_h = next.1;
+            for mut w in windows.iter_mut() {
+                apply_window(&mut w, &user.persisted);
+            }
+            changed = true;
+        }
+        MenuAction::ToggleFullscreen => {
+            user.persisted.fullscreen = !user.persisted.fullscreen;
+            for mut w in windows.iter_mut() {
+                apply_window(&mut w, &user.persisted);
+            }
+            changed = true;
+        }
+        MenuAction::Volume(kind, dir) => {
+            if let Some(a) = audio.as_deref_mut() {
+                let next = cycle_volume(a.bus_volume(kind.bus()), dir);
+                a.set_bus_volume(kind.bus(), next);
+                match kind {
+                    VolumeKind::Master => user.persisted.master = next,
+                    VolumeKind::Music => user.persisted.music = next,
+                    VolumeKind::Sfx => user.persisted.sfx = next,
+                }
+            }
+            changed = true;
+        }
+        MenuAction::Sensitivity(dir) => {
+            let cur = user.persisted.mouse_sensitivity;
+            user.persisted.mouse_sensitivity = (cur + dir as f32 * 0.25).clamp(0.25, 3.0);
+            changed = true;
+        }
+    }
+    if changed {
+        user.persisted.sanitize();
+        user.save();
+    }
+}
+
+/// Post-probe settle-pin + F2/F3 capture. Runs after
+/// `handle_menu_action` (chain order in [`install`]).
+fn sync_quality_with_user(
+    mut user: ResMut<UserSettings>,
+    mut sync: ResMut<RuntimeSync>,
+    quality: Option<ResMut<QualitySettings>>,
+) {
+    let Some(mut q) = quality else { return };
+    if !q.adapter_resolved {
+        sync.settle_pending = true;
+        sync.snapshot = None;
+        return;
+    }
+    let env_aa = std::env::var_os("BR_AA").is_some();
+    if sync.settle_pending {
+        // First settled frame (initial probe, or our Auto re-probe):
+        // re-apply explicit AA/scale the probe just overwrote. BR_AA
+        // (screenshot/bench override in render.rs) wins over the file.
+        if !env_aa {
+            if let Some(aa) = user.persisted.aa {
+                q.aa_mode = aa.to_mode();
+            }
+        }
+        if let Some(s) = user.persisted.render_scale {
+            q.render_scale = s;
+        }
+        sync.snapshot = Some(quality_snapshot(&q));
+        sync.settle_pending = false;
+        return;
+    }
+    // Settled: any divergence is an external change (F2/F3 in
+    // render.rs handle_keys, which runs unordered vs this system but
+    // is picked up here within a frame). Capture + persist it.
+    let cur = quality_snapshot(&q);
+    if sync.snapshot != Some(cur) {
+        user.persisted.quality = QualityChoice::from_preset(q.preset);
+        if !env_aa {
+            user.persisted.aa = Some(AaChoice::from_mode(q.aa_mode));
+        }
+        user.persisted.render_scale = Some(q.render_scale);
+        sync.snapshot = Some(cur);
+        user.save();
     }
 }
 
@@ -108,13 +875,108 @@ struct LobbyStatusText;
 #[derive(Component)]
 struct SettingsText;
 
+/// Which settings row a value label shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingKind {
+    Quality,
+    Aa,
+    Scale,
+    Resolution,
+    Fullscreen,
+    Master,
+    Music,
+    Sfx,
+    Sensitivity,
+}
+
+#[derive(Component)]
+struct SettingValueText(SettingKind);
+
+/// Selectable menu button: screen + row index + primary styling.
+#[derive(Component)]
+struct MenuBtn {
+    screen: MenuScreen,
+    idx: usize,
+    primary: bool,
+}
+
+/// Splash yellow (Minecraft signature splash text colour).
+const SPLASH_YELLOW: Color = Color::srgb(1.0, 0.98, 0.28);
+/// Stone-button palette (procedural approximation of the classic
+/// bevelled stone button - no Mojang textures): mid-grey fill, lighter
+/// blue-grey on hover/keyboard-select, darker inset when pressed.
+const BTN_NORMAL: Color = Color::srgb(0.44, 0.44, 0.45);
+const BTN_HOVER: Color = Color::srgb(0.52, 0.57, 0.69);
+const BTN_PRESSED: Color = Color::srgb(0.30, 0.30, 0.32);
+/// Bevel strip colours: light top/left edge, dark bottom/right edge.
+const BEVEL_LIGHT: Color = Color::srgb(0.68, 0.68, 0.68);
+const BEVEL_DARK: Color = Color::srgb(0.22, 0.22, 0.22);
+/// Hard text drop-shadow colour (classic UI text shadow).
+const TEXT_SHADOW: Color = Color::srgb(0.16, 0.16, 0.16);
+
+fn btn_color(_primary: bool, selected: bool, hovered: bool, pressed: bool) -> Color {
+    if pressed {
+        BTN_PRESSED
+    } else if selected || hovered {
+        BTN_HOVER
+    } else {
+        BTN_NORMAL
+    }
+}
+
 pub fn install(app: &mut App) {
-    app.init_resource::<MenuState>()
-        .add_systems(Startup, spawn_menu)
+    app.init_resource::<MenuState>();
+    // Load BEFORE the first Update - i.e. before render.rs's adapter
+    // probe system can overwrite QualitySettings - and apply to the
+    // resources render/audio install() already inserted (main.rs wires
+    // render → game → hud → audio → ... → menu last).
+    let user = UserSettings::load_default();
+    if let Some(mut q) = app.world_mut().get_resource_mut::<QualitySettings>() {
+        apply_quality_choice(&mut q, &user.persisted);
+    }
+    if let Some(mut a) = app.world_mut().get_resource_mut::<AudioSettings>() {
+        apply_audio(&mut a, &user.persisted);
+    }
+    // Screenshot aid: BR_MENU_SCREEN=settings|credits starts there.
+    let initial_screen = match std::env::var("BR_MENU_SCREEN").as_deref() {
+        Ok("settings") => MenuScreen::Settings,
+        Ok("credits") => MenuScreen::Credits,
+        _ => MenuScreen::Main,
+    };
+    if let Some(mut m) = app.world_mut().get_resource_mut::<MenuState>() {
+        m.screen = initial_screen;
+        m.seen_screen = initial_screen;
+    }
+    app.insert_resource(user)
+        .insert_resource(PendingAction::default())
+        .insert_resource(RuntimeSync {
+            snapshot: None,
+            settle_pending: true,
+        })
+        .add_systems(Startup, (spawn_menu, apply_initial_window).chain())
         .add_systems(
             Update,
-            (sync_menu_visibility, sync_menu_cursor, update_menu_texts).chain(),
+            (
+                menu_keyboard,
+                handle_menu_action,
+                sync_quality_with_user,
+                sync_menu_visibility,
+                sync_menu_cursor,
+                update_menu_texts,
+                style_menu_buttons,
+                pulse_splash,
+            )
+                .chain(),
         );
+}
+
+fn apply_initial_window(
+    user: Res<UserSettings>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    for mut w in windows.iter_mut() {
+        apply_window(&mut w, &user.persisted);
+    }
 }
 
 fn panel_node() -> Node {
@@ -148,33 +1010,277 @@ fn label(
         .id()
 }
 
+/// Label with the classic hard drop shadow (`TextShadow`, verified in
+/// bevy_ui 0.20.1 `widget/text.rs`).
+fn shadowed_label(
+    commands: &mut Commands,
+    parent: Entity,
+    text: &str,
+    font_size: f32,
+    color: Color,
+    shadow_px: f32,
+) -> Entity {
+    let e = label(commands, parent, text, font_size, color);
+    commands.entity(e).insert(TextShadow {
+        offset: Vec2::splat(shadow_px),
+        color: TEXT_SHADOW,
+    });
+    e
+}
+
+fn observe_action(commands: &mut Commands, entity: Entity, action: MenuAction) {
+    commands.entity(entity).observe(
+        move |_: On<Activate>,
+              mut p: ResMut<PendingAction>,
+              queue: Option<ResMut<crate::audio::AudioEventQueue>>| {
+            p.0 = Some(action);
+            // Classic UI click (audio.rs maps UiClick → click_*.ogg).
+            if let Some(mut q) = queue {
+                q.push_event(crate::audio::SfxEvent::UiClick);
+            }
+        },
+    );
+}
+
 /// One menu button: headless `ui_widgets::Button` + `Hovered` (picking
 /// state the example bundle carries) styled with `Node`/`BackgroundColor`
 /// and a centred `Text` child. Click handling is attached by the caller
-/// as an `On<Activate>` observer.
-fn menu_button(commands: &mut Commands, parent: Entity, text: &str) -> Entity {
+/// as an `On<Activate>` observer (via [`observe_action`]). Returns
+/// `(button, text label)` so settings rows can tag the label.
+fn menu_button(
+    commands: &mut Commands,
+    parent: Entity,
+    text: &str,
+    screen: MenuScreen,
+    idx: usize,
+    primary: bool,
+) -> Entity {
+    menu_button_sized(
+        commands,
+        parent,
+        text,
+        screen,
+        idx,
+        primary,
+        320.0,
+        48.0,
+        Color::WHITE,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menu_button_sized(
+    mut commands: &mut Commands,
+    parent: Entity,
+    text: &str,
+    screen: MenuScreen,
+    idx: usize,
+    primary: bool,
+    width: f32,
+    height: f32,
+    text_color: Color,
+) -> (Entity, Entity) {
+    // Stone button: square corners, 2px black border, bevel strips
+    // (light top edge, dark bottom edge) approximated with child nodes.
     let btn = commands
         .spawn((
             UiButton,
             Hovered::default(),
+            MenuBtn {
+                screen,
+                idx,
+                primary,
+            },
             Node {
-                width: Val::Px(260.0),
-                height: Val::Px(44.0),
+                width: Val::Px(width),
+                height: Val::Px(height),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                border_radius: BorderRadius::all(Val::Px(6.0)),
+                border_radius: BorderRadius::all(Val::Px(0.0)),
+                border: UiRect::all(Val::Px(2.0)),
                 ..default()
             },
-            BackgroundColor(Color::srgb(0.18, 0.22, 0.30)),
+            BorderColor {
+                top: Color::BLACK,
+                right: Color::BLACK,
+                bottom: Color::BLACK,
+                left: Color::BLACK,
+            },
+            BackgroundColor(btn_color(primary, false, false, false)),
             ChildOf(parent),
             Name::new(format!("MenuButton_{text}")),
         ))
         .id();
-    label(commands, btn, text, 20.0, Color::WHITE);
-    btn
+    let bevel = |commands: &mut Commands, top: bool, color: Color| {
+        let mut node = Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Px(2.0),
+            ..default()
+        };
+        if top {
+            node.top = Val::Px(0.0);
+        } else {
+            node.bottom = Val::Px(0.0);
+        }
+        commands.spawn((
+            node,
+            BackgroundColor(color),
+            ChildOf(btn),
+            Name::new(if top { "BevelTop" } else { "BevelBottom" }),
+        ));
+    };
+    bevel(&mut commands, true, BEVEL_LIGHT);
+    bevel(&mut commands, false, BEVEL_DARK);
+    let text_entity = label(commands, btn, text, 18.0, text_color);
+    commands.entity(text_entity).insert(TextShadow {
+        offset: Vec2::splat(2.0),
+        color: TEXT_SHADOW,
+    });
+    (btn, text_entity)
 }
 
-fn spawn_menu(mut commands: Commands) {
+/// Settings row: label on the left, value button on the right. The
+/// value label is refreshed every frame by `update_menu_texts`.
+#[allow(clippy::too_many_arguments)]
+fn setting_row(
+    commands: &mut Commands,
+    parent: Entity,
+    row_label: &str,
+    kind: SettingKind,
+    idx: usize,
+    action: MenuAction,
+) {
+    let row = commands
+        .spawn((
+            Node {
+                width: Val::Px(540.0),
+                height: Val::Px(36.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                column_gap: Val::Px(16.0),
+                ..default()
+            },
+            ChildOf(parent),
+            Name::new(format!("SettingRow_{row_label}")),
+        ))
+        .id();
+    shadowed_label(commands, row, row_label, 17.0, Color::WHITE, 2.0);
+    let (btn, value) = menu_button_sized(
+        commands,
+        row,
+        "...",
+        MenuScreen::Settings,
+        idx,
+        false,
+        230.0,
+        34.0,
+        Color::WHITE,
+    );
+    observe_action(commands, btn, action);
+    commands.entity(value).insert(SettingValueText(kind));
+}
+
+/// Deterministic per-pixel hash for the procedural dirt backdrop.
+fn dirt_hash(x: u32, y: u32) -> u32 {
+    let mut h = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE3D);
+    h ^ (h >> 16)
+}
+
+/// Procedural dirt-noise pixels (RGBA8): browns with darker clods and
+/// rare light pebbles. Original generated art - no extracted game
+/// textures. Pure fn so tests can verify size/non-uniformity.
+fn dirt_pixels(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let h = dirt_hash(x, y);
+            let bucket = h % 100;
+            let (r, g, b): (u8, u8, u8) = if bucket < 10 {
+                (92, 64, 42) // dark clod
+            } else if bucket > 93 {
+                (172, 134, 94) // light pebble
+            } else {
+                let t = ((h >> 8) % 1000) as f32 / 1000.0;
+                let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+                (lerp(116, 150), lerp(82, 114), lerp(55, 78))
+            };
+            let i = ((y * width + x) * 4) as usize;
+            out[i] = r;
+            out[i + 1] = g;
+            out[i + 2] = b;
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Build the tiling dirt backdrop texture (nearest + repeat wrap so
+/// `NodeImageMode::Tiled` repeats cleanly).
+fn dirt_texture(images: &mut Assets<BevyImage>) -> Handle<BevyImage> {
+    let size = 64;
+    let mut img = BevyImage::new_fill(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &dirt_pixels(size, size),
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::default(),
+    );
+    img.sampler = ImageSampler::nearest();
+    let desc = img.sampler.get_or_init_descriptor();
+    desc.address_mode_u = ImageAddressMode::Repeat;
+    desc.address_mode_v = ImageAddressMode::Repeat;
+    images.add(img)
+}
+
+/// Angled splash lines (original jokes in the classic yellow-splash
+/// slot). One is picked per menu open.
+const SPLASHES: [&str; 15] = [
+    "100% voxel!",
+    "Also try grappling!",
+    "Now with 20% more zone!",
+    "Punch trees responsibly!",
+    "Loot responsibly!",
+    "Every block counts!",
+    "Watch your six!",
+    "Now 64 metres wide!",
+    "Drop. Loot. Survive.",
+    "Aim for the head!",
+    "Terms and conditions apply!",
+    "100% creeper free!",
+    "Runs on Vulkan!",
+    "No blocks were harmed!",
+    "Splashes! Splashes everywhere!",
+];
+
+fn pick_splash(seed: u64) -> &'static str {
+    let mut s = seed;
+    let idx = (crate::audio::lcg_next(&mut s) as usize) % SPLASHES.len();
+    SPLASHES[idx]
+}
+
+#[derive(Component)]
+struct SplashText;
+
+/// Pulse the splash scale (classic wobble) while the menu is up.
+fn pulse_splash(time: Res<Time>, mut q: Query<&mut UiTransform, With<SplashText>>) {
+    let t = time.elapsed_secs();
+    let scale = 1.0 + 0.09 * (t * 6.0).sin();
+    for mut tr in q.iter_mut() {
+        tr.scale = Vec2::splat(scale);
+    }
+}
+
+fn spawn_menu(mut commands: Commands, mut images: ResMut<Assets<BevyImage>>) {
     let root = commands
         .spawn((
             Node {
@@ -189,98 +1295,327 @@ fn spawn_menu(mut commands: Commands) {
                 row_gap: Val::Px(12.0),
                 ..default()
             },
-            BackgroundColor(Color::srgba(0.04, 0.05, 0.09, 0.88)),
             MenuRoot,
             Name::new("MenuRoot"),
         ))
         .id();
 
+    // --- Backdrop: tiled procedural dirt + dark overlay -------------------
+    // (Live-world panorama was dropped: game.rs owns the world camera
+    // every frame, so a menu-only panorama would fight it. Dirt +
+    // overlay is the classic-menu look and spec-sanctioned fallback.)
+    let dirt = dirt_texture(&mut images);
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        ImageNode {
+            image: dirt,
+            image_mode: NodeImageMode::Tiled {
+                tile_x: true,
+                tile_y: true,
+                // Each tile drawn ~4x upscale: chunky pixels.
+                stretch_value: 4.0,
+            },
+            color: Color::srgb(0.42, 0.40, 0.38),
+            ..default()
+        },
+        ChildOf(root),
+        Name::new("MenuDirtBackdrop"),
+    ));
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(0.0),
+            top: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            height: Val::Percent(100.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.03, 0.02, 0.015, 0.40)),
+        ChildOf(root),
+        Name::new("MenuBackdropOverlay"),
+    ));
+
+    // --- Footer bar (hints left, version right) ---------------------------
+    let footer = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::SpaceBetween,
+                padding: UiRect {
+                    left: Val::Px(20.0),
+                    right: Val::Px(20.0),
+                    top: Val::Px(12.0),
+                    bottom: Val::Px(12.0),
+                },
+                ..default()
+            },
+            ChildOf(root),
+            Name::new("MenuFooter"),
+        ))
+        .id();
+    shadowed_label(
+        &mut commands,
+        footer,
+        &format!("Battle Royale {} (Bevy 0.20)", env!("CARGO_PKG_VERSION")),
+        14.0,
+        Color::srgb(0.85, 0.85, 0.85),
+        1.0,
+    );
+    shadowed_label(
+        &mut commands,
+        footer,
+        &format!(
+            "protocol v{} | Up/Down navigate | Left/Right adjust | Enter select | Esc back",
+            shared::PROTOCOL_VERSION
+        ),
+        14.0,
+        Color::srgb(0.65, 0.65, 0.68),
+        1.0,
+    );
+
     // --- Main panel -------------------------------------------------------
+    // Classic layout: huge wordmark top-centre, splash angled beside
+    // it, button column below, footer in the corners. No card.
     let main = commands
         .spawn((panel_node(), MainPanel, Name::new("MenuMainPanel")))
         .id();
     commands.entity(root).add_child(main);
-    label(
+
+    // Title wrapper (relative) so the splash can overlap its corner.
+    let title_wrap = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ChildOf(main),
+            Name::new("TitleWrap"),
+        ))
+        .id();
+    shadowed_label(
         &mut commands,
-        main,
+        title_wrap,
         "BATTLE ROYALE",
-        44.0,
-        Color::srgb(0.95, 0.85, 0.40),
+        64.0,
+        Color::srgb(0.97, 0.97, 0.97),
+        4.0,
     );
-    let lobby = label(
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9)
+        ^ (std::process::id() as u64) << 32;
+    let splash = commands
+        .spawn((
+            Text::new(pick_splash(seed).to_string()),
+            TextFont {
+                font_size: FontSize::Px(20.0),
+                ..default()
+            },
+            TextColor(SPLASH_YELLOW),
+            TextShadow {
+                offset: Vec2::splat(2.0),
+                color: Color::srgb(0.25, 0.23, 0.0),
+            },
+            UiTransform {
+                rotation: Rot2::degrees(-14.0),
+                ..UiTransform::IDENTITY
+            },
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(345.0),
+                top: Val::Px(30.0),
+                ..default()
+            },
+            SplashText,
+            ChildOf(title_wrap),
+            Name::new("SplashText"),
+        ))
+        .id();
+    let _ = splash;
+    shadowed_label(
         &mut commands,
         main,
-        "Waiting for players… (F1 for net stats)",
+        "A voxel battle royale - drop in, loot up, last one standing",
+        16.0,
+        Color::srgb(0.78, 0.78, 0.78),
+        2.0,
+    );
+    let lobby = shadowed_label(
+        &mut commands,
+        main,
+        "Waiting for players... (F1 for net stats)",
         15.0,
-        Color::srgb(0.75, 0.85, 1.0),
+        Color::srgb(0.88, 0.88, 0.88),
+        2.0,
     );
     commands.entity(lobby).insert(LobbyStatusText);
+    // Breathing room between status line and the button column.
+    commands.spawn((
+        Node {
+            height: Val::Px(22.0),
+            ..default()
+        },
+        ChildOf(main),
+        Name::new("MainSpacer"),
+    ));
 
-    let play = menu_button(&mut commands, main, "Play");
-    commands
-        .entity(play)
-        .observe(|_: On<Activate>, mut menu: ResMut<MenuState>| {
-            menu.screen = MenuScreen::Hidden;
-            menu.play_pressed = true;
-            // Arm the one-shot Ready send in game.rs for this Play press.
-            menu.ready_sent = false;
-        });
-    let settings_btn = menu_button(&mut commands, main, "Settings");
-    commands
-        .entity(settings_btn)
-        .observe(|_: On<Activate>, mut menu: ResMut<MenuState>| {
-            menu.screen = MenuScreen::Settings;
-        });
-    let credits_btn = menu_button(&mut commands, main, "Credits");
-    commands
-        .entity(credits_btn)
-        .observe(|_: On<Activate>, mut menu: ResMut<MenuState>| {
-            menu.screen = MenuScreen::Credits;
-        });
+    let play = menu_button_sized(
+        &mut commands,
+        main,
+        "Play",
+        MenuScreen::Main,
+        0,
+        true,
+        360.0,
+        48.0,
+        Color::WHITE,
+    )
+    .0;
+    observe_action(&mut commands, play, MenuAction::Play);
+    let settings_btn = menu_button(&mut commands, main, "Settings", MenuScreen::Main, 1, false);
+    observe_action(&mut commands, settings_btn, MenuAction::OpenSettings);
+    let credits_btn = menu_button(&mut commands, main, "Credits", MenuScreen::Main, 2, false);
+    observe_action(&mut commands, credits_btn, MenuAction::OpenCredits);
 
     // --- Settings panel ---------------------------------------------------
-    // QualitySettings is a pub resource in render.rs, so these buttons
-    // cycle the same fields the F2/F3 keys drive (render::handle_keys).
+    // QualitySettings is a pub resource in render.rs, so these rows
+    // cycle the same fields the F2/F3 keys drive (render::handle_keys);
+    // every change persists via handle_menu_action.
+    // Compact panel: 10 rows must fit 720p with the heading.
     let settings_panel = commands
-        .spawn((panel_node(), SettingsPanel, Name::new("MenuSettingsPanel")))
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                row_gap: Val::Px(7.0),
+                ..default()
+            },
+            SettingsPanel,
+            Name::new("MenuSettingsPanel"),
+        ))
         .id();
     commands.entity(root).add_child(settings_panel);
-    label(
+    shadowed_label(
         &mut commands,
         settings_panel,
         "Settings",
-        32.0,
+        30.0,
         Color::WHITE,
+        3.0,
     );
-    let settings_text = label(
+    let summary = shadowed_label(
         &mut commands,
         settings_panel,
-        "Quality: …",
-        16.0,
-        Color::srgb(0.85, 0.85, 0.85),
+        "Quality: ...",
+        15.0,
+        Color::srgb(0.88, 0.88, 0.88),
+        2.0,
     );
-    commands.entity(settings_text).insert(SettingsText);
+    commands.entity(summary).insert(SettingsText);
 
-    let quality_btn = menu_button(&mut commands, settings_panel, "Quality preset (F2)");
-    commands.entity(quality_btn).observe(
-        |_: On<Activate>, mut q: ResMut<crate::render::QualitySettings>| {
-            q.preset = crate::render::next_preset(q.preset);
-            q.aa_mode = crate::render::default_aa_for_preset(q.preset);
-            q.render_scale = shared::quality_preset(q.preset).render_scale;
-        },
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Quality preset",
+        SettingKind::Quality,
+        0,
+        MenuAction::Quality(1),
     );
-    let aa_btn = menu_button(&mut commands, settings_panel, "AA mode (F3)");
-    commands.entity(aa_btn).observe(
-        |_: On<Activate>, mut q: ResMut<crate::render::QualitySettings>| {
-            q.aa_mode = q.aa_mode.next();
-        },
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Anti-aliasing",
+        SettingKind::Aa,
+        1,
+        MenuAction::Aa(1),
     );
-    let settings_back = menu_button(&mut commands, settings_panel, "Back");
-    commands
-        .entity(settings_back)
-        .observe(|_: On<Activate>, mut menu: ResMut<MenuState>| {
-            menu.screen = MenuScreen::Main;
-        });
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Render scale",
+        SettingKind::Scale,
+        2,
+        MenuAction::Scale(1),
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Resolution",
+        SettingKind::Resolution,
+        3,
+        MenuAction::Resolution(1),
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Display mode",
+        SettingKind::Fullscreen,
+        4,
+        MenuAction::ToggleFullscreen,
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Master volume",
+        SettingKind::Master,
+        5,
+        MenuAction::Volume(VolumeKind::Master, 1),
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Music volume",
+        SettingKind::Music,
+        6,
+        MenuAction::Volume(VolumeKind::Music, 1),
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "SFX volume",
+        SettingKind::Sfx,
+        7,
+        MenuAction::Volume(VolumeKind::Sfx, 1),
+    );
+    setting_row(
+        &mut commands,
+        settings_panel,
+        "Mouse sensitivity",
+        SettingKind::Sensitivity,
+        8,
+        MenuAction::Sensitivity(1),
+    );
+    label(
+        &mut commands,
+        settings_panel,
+        "Changes save automatically | F2/F3 also work in game",
+        13.0,
+        Color::srgb(0.60, 0.66, 0.78),
+    );
+    let settings_back = menu_button(
+        &mut commands,
+        settings_panel,
+        "Back",
+        MenuScreen::Settings,
+        9,
+        false,
+    );
+    observe_action(&mut commands, settings_back, MenuAction::Back);
 
     // --- Credits panel ----------------------------------------------------
     // NOTE: task text said include_str!("../../assets/CREDITS.md"), but
@@ -291,7 +1626,14 @@ fn spawn_menu(mut commands: Commands) {
         .spawn((panel_node(), CreditsPanel, Name::new("MenuCreditsPanel")))
         .id();
     commands.entity(root).add_child(credits_panel);
-    label(&mut commands, credits_panel, "Credits", 32.0, Color::WHITE);
+    shadowed_label(
+        &mut commands,
+        credits_panel,
+        "Credits",
+        32.0,
+        Color::WHITE,
+        3.0,
+    );
     commands.spawn((
         Text::new(include_str!("../../../assets/CREDITS.md").to_string()),
         Node {
@@ -306,12 +1648,15 @@ fn spawn_menu(mut commands: Commands) {
         ChildOf(credits_panel),
         Name::new("CreditsText"),
     ));
-    let credits_back = menu_button(&mut commands, credits_panel, "Back");
-    commands
-        .entity(credits_back)
-        .observe(|_: On<Activate>, mut menu: ResMut<MenuState>| {
-            menu.screen = MenuScreen::Main;
-        });
+    let credits_back = menu_button(
+        &mut commands,
+        credits_panel,
+        "Back",
+        MenuScreen::Credits,
+        0,
+        false,
+    );
+    observe_action(&mut commands, credits_back, MenuAction::Back);
 }
 
 /// Show exactly one panel (or none, when `Hidden`) via `Display::None`
@@ -377,26 +1722,115 @@ fn sync_menu_cursor(
     }
 }
 
+/// Hover / keyboard-selected / pressed button colours. `Pressed` is
+/// the marker bevy_ui_widgets' Button inserts while held (verified in
+/// bevy_ui_widgets-0.20.1 button.rs), giving the inset look.
+fn style_menu_buttons(
+    menu: Res<MenuState>,
+    mut buttons: Query<(&mut BackgroundColor, &MenuBtn, &Hovered, Has<Pressed>)>,
+) {
+    for (mut bg, btn, hovered, pressed) in buttons.iter_mut() {
+        let selected = menu.screen == btn.screen && menu.selected == btn.idx;
+        *bg = BackgroundColor(btn_color(btn.primary, selected, hovered.0, pressed));
+    }
+}
+
+fn setting_value_text(
+    kind: SettingKind,
+    user: Option<&PersistedSettings>,
+    quality: Option<&QualitySettings>,
+    audio: Option<&AudioSettings>,
+) -> String {
+    let p = user.cloned().unwrap_or_default();
+    match kind {
+        SettingKind::Quality => match p.quality.to_preset() {
+            Some(_) => p.quality.name().to_string(),
+            None => match quality {
+                Some(q) => format!("Auto ({})", crate::render::preset_name(q.preset)),
+                None => "Auto".to_string(),
+            },
+        },
+        SettingKind::Aa => quality
+            .map(|q| q.aa_mode.name().to_string())
+            .unwrap_or_else(|| {
+                p.aa.map(|a| a.name().to_string())
+                    .unwrap_or_else(|| "...".to_string())
+            }),
+        SettingKind::Scale => format!(
+            "{:.2}",
+            quality
+                .map(|q| q.render_scale)
+                .unwrap_or(p.render_scale.unwrap_or(1.0))
+        ),
+        SettingKind::Resolution => format!("{}x{}", p.res_w, p.res_h),
+        SettingKind::Fullscreen => {
+            if p.fullscreen {
+                "Fullscreen".to_string()
+            } else {
+                "Windowed".to_string()
+            }
+        }
+        SettingKind::Master => format!(
+            "{}%",
+            (audio.map(|a| a.master).unwrap_or(p.master) * 100.0).round() as i32
+        ),
+        SettingKind::Music => format!(
+            "{}%",
+            (audio.map(|a| a.music).unwrap_or(p.music) * 100.0).round() as i32
+        ),
+        SettingKind::Sfx => format!(
+            "{}%",
+            (audio.map(|a| a.sfx).unwrap_or(p.sfx) * 100.0).round() as i32
+        ),
+        SettingKind::Sensitivity => format!("x{:.2}", p.mouse_sensitivity),
+    }
+}
+
 fn update_menu_texts(
     menu: Res<MenuState>,
-    quality: Option<Res<crate::render::QualitySettings>>,
-    mut texts: Query<(&mut Text, Option<&LobbyStatusText>, Option<&SettingsText>)>,
+    user: Option<Res<UserSettings>>,
+    quality: Option<Res<QualitySettings>>,
+    audio: Option<Res<AudioSettings>>,
+    mut texts: Query<(
+        &mut Text,
+        Option<&LobbyStatusText>,
+        Option<&SettingsText>,
+        Option<&SettingValueText>,
+    )>,
 ) {
     let lobby_line = menu.lobby_status_line();
-    let settings_line = match quality.as_deref() {
-        Some(q) => format!(
+    let persisted = user.as_deref().map(|u| &u.persisted);
+    let settings_line = match (quality.as_deref(), persisted) {
+        (Some(q), Some(p)) => format!(
+            "Quality {} | AA {} | scale {:.2} | {}x{} {}",
+            setting_value_text(SettingKind::Quality, Some(p), Some(q), None),
+            q.aa_mode.name(),
+            q.render_scale,
+            p.res_w,
+            p.res_h,
+            if p.fullscreen {
+                "fullscreen"
+            } else {
+                "windowed"
+            },
+        ),
+        (Some(q), None) => format!(
             "Quality: {}  AA: {}  render scale: {:.2}\n(F2 preset / F3 AA / F4 CAS also work in game)",
             crate::render::preset_name(q.preset),
             q.aa_mode.name(),
             q.render_scale
         ),
-        None => "Quality: F2 cycle preset, F3 cycle AA (F4 CAS, F5 wireframe, F6 fog)".to_string(),
+        (None, _) => {
+            "Quality: F2 cycle preset, F3 cycle AA (F4 CAS, F5 wireframe, F6 fog)".to_string()
+        }
     };
-    for (mut text, lobby, settings) in texts.iter_mut() {
+    for (mut text, lobby, settings, value) in texts.iter_mut() {
         if lobby.is_some() {
             **text = lobby_line.clone();
         } else if settings.is_some() {
             **text = settings_line.clone();
+        } else if let Some(v) = value {
+            **text = setting_value_text(v.0, persisted, quality.as_deref(), audio.as_deref());
         }
     }
 }
@@ -412,7 +1846,7 @@ mod tests {
         assert!(!m.play_pressed && !m.ready_sent);
         assert_eq!(
             m.lobby_status_line(),
-            "Waiting for players… (F1 for net stats)"
+            "Waiting for players... (F1 for net stats)"
         );
     }
 
@@ -423,16 +1857,206 @@ mod tests {
         m.lobby_total = 20;
         assert_eq!(
             m.lobby_status_line(),
-            "Waiting for players… (3/20 ready) (F1 for net stats)"
+            "Waiting for players... (3/20 ready) (F1 for net stats)"
         );
         m.lobby_state = 1;
         assert_eq!(
             m.lobby_status_line(),
-            "Match starting… (3/20 ready) (F1 for net stats)"
+            "Match starting... (3/20 ready) (F1 for net stats)"
         );
         m.lobby_state = 2;
         assert!(m.lobby_status_line().starts_with("Match live"));
         m.lobby_state = 3;
         assert!(m.lobby_status_line().starts_with("Match ended"));
+    }
+
+    #[test]
+    fn ron_roundtrip_preserves_all_fields() {
+        let mut s = PersistedSettings {
+            quality: QualityChoice::High,
+            aa: Some(AaChoice::Fsr1),
+            render_scale: Some(1.25),
+            fullscreen: true,
+            res_w: 1920,
+            res_h: 1080,
+            master: 0.7,
+            music: 0.4,
+            sfx: 0.9,
+            ui: 0.5,
+            ambience: 0.2,
+            mouse_sensitivity: 1.75,
+            ..Default::default()
+        };
+        s.sanitize();
+        let text = ron::ser::to_string_pretty(&s, ron::ser::PrettyConfig::default()).unwrap();
+        let back = parse_persisted(&text);
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn corrupt_file_falls_back_to_defaults() {
+        for garbage in ["{not ron!!", "", "(", "quality: [1,2", "\u{0}\u{1}"] {
+            assert_eq!(
+                parse_persisted(garbage),
+                PersistedSettings::default(),
+                "input: {garbage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_file_uses_field_defaults() {
+        let s = parse_persisted("(master: 0.42)");
+        assert_eq!(s.master, 0.42);
+        assert_eq!(s.quality, QualityChoice::Auto);
+        assert_eq!((s.res_w, s.res_h), (1280, 720));
+        assert_eq!(s.mouse_sensitivity, 1.0);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_values() {
+        let mut s = PersistedSettings {
+            render_scale: Some(9.0),
+            res_w: 0,
+            res_h: 0,
+            master: 2.5,
+            music: -1.0,
+            sfx: f32::NAN,
+            mouse_sensitivity: 99.0,
+            ..Default::default()
+        };
+        s.sanitize();
+        assert_eq!(s.render_scale, Some(2.0));
+        assert_eq!((s.res_w, s.res_h), (1280, 720));
+        assert_eq!(s.master, 1.0);
+        assert_eq!(s.music, 0.0);
+        assert_eq!(s.sfx, 1.0);
+        assert_eq!(s.mouse_sensitivity, 3.0);
+    }
+
+    #[test]
+    fn save_then_load_roundtrip_via_real_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "br-menu-test-{}-{}",
+            std::process::id(),
+            "roundtrip"
+        ));
+        let path = dir.join("nested").join("settings.ron");
+        let s = PersistedSettings {
+            quality: QualityChoice::Low,
+            aa: Some(AaChoice::Smaa),
+            master: 0.33,
+            ..Default::default()
+        };
+        assert!(save_persisted(&s, &path));
+        assert!(path.exists());
+        assert_eq!(load_persisted(&path), s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_loads_defaults() {
+        let path = std::env::temp_dir().join("br-menu-test-definitely-absent-xyz/settings.ron");
+        assert_eq!(load_persisted(&path), PersistedSettings::default());
+    }
+
+    #[test]
+    fn quality_choice_cycles_including_auto() {
+        assert_eq!(QualityChoice::Auto.cycle(1), QualityChoice::Low);
+        assert_eq!(QualityChoice::High.cycle(1), QualityChoice::Auto);
+        assert_eq!(QualityChoice::Auto.cycle(-1), QualityChoice::High);
+        assert_eq!(QualityChoice::Low.to_preset(), Some(QualityPreset::Low));
+        assert_eq!(QualityChoice::Auto.to_preset(), None);
+    }
+
+    #[test]
+    fn aa_choice_cycle_matches_aamode_next() {
+        for c in [
+            AaChoice::Off,
+            AaChoice::Fsr1,
+            AaChoice::Smaa,
+            AaChoice::Taa,
+            AaChoice::Fxaa,
+        ] {
+            assert_eq!(c.cycle(1).to_mode(), c.to_mode().next());
+            assert_eq!(c.cycle(-1).to_mode().next(), c.to_mode());
+        }
+    }
+
+    #[test]
+    fn settings_path_resolution_order() {
+        assert_eq!(
+            settings_path_from(
+                Some("/tmp/x.ron".into()),
+                Some("/xdg".into()),
+                Some("/h".into())
+            ),
+            PathBuf::from("/tmp/x.ron")
+        );
+        assert_eq!(
+            settings_path_from(None, Some("/xdg".into()), Some("/h".into())),
+            PathBuf::from("/xdg/battle-royale/settings.ron")
+        );
+        assert_eq!(
+            settings_path_from(None, None, Some("/h".into())),
+            PathBuf::from("/h/.config/battle-royale/settings.ron")
+        );
+        assert_eq!(
+            settings_path_from(Some("".into()), None, None),
+            PathBuf::from("settings.ron")
+        );
+    }
+
+    #[test]
+    fn volume_cycle_wraps_and_snaps() {
+        assert_eq!(cycle_volume(1.0, 1), 0.0);
+        assert_eq!(cycle_volume(0.0, -1), 1.0);
+        assert_eq!(cycle_volume(0.5, 1), 0.6);
+    }
+
+    #[test]
+    fn action_map_covers_every_row() {
+        assert_eq!(row_count(MenuScreen::Main), 3);
+        assert_eq!(row_count(MenuScreen::Settings), 10);
+        assert_eq!(row_count(MenuScreen::Credits), 1);
+        for idx in 0..row_count(MenuScreen::Settings) {
+            assert!(action_for(MenuScreen::Settings, idx, 1).is_some());
+            assert!(action_for(MenuScreen::Settings, idx, -1).is_some());
+        }
+        assert_eq!(
+            action_for(MenuScreen::Settings, 4, 1),
+            Some(MenuAction::ToggleFullscreen)
+        );
+        assert_eq!(
+            action_for(MenuScreen::Settings, 8, -1),
+            Some(MenuAction::Sensitivity(-1))
+        );
+    }
+
+    #[test]
+    fn dirt_pixels_sized_and_nonuniform() {
+        let px = dirt_pixels(64, 64);
+        assert_eq!(px.len(), 64 * 64 * 4);
+        assert!(px.chunks(4).all(|p| p[3] == 255));
+        let first = &px[0..4];
+        assert!(px.chunks(4).any(|p| p != first), "dirt must vary per pixel");
+    }
+
+    #[test]
+    fn splash_pick_is_deterministic_per_seed_and_in_list() {
+        assert_eq!(pick_splash(42), pick_splash(42));
+        for seed in [0u64, 1, 7, 123_456, u64::MAX] {
+            assert!(SPLASHES.contains(&pick_splash(seed)));
+        }
+    }
+
+    #[test]
+    fn stone_button_states_order() {
+        // normal < hover tone, pressed darkest (inset look).
+        let n = btn_color(false, false, false, false);
+        let h = btn_color(false, true, false, false);
+        let p = btn_color(false, false, true, true);
+        assert_ne!(n, h);
+        assert_ne!(h, p);
     }
 }

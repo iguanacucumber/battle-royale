@@ -2265,6 +2265,8 @@ dependencies = [
  "bevy_render",
  "bevy_seedling",
  "glam 0.33.12",
+ "ron",
+ "serde",
  "shared",
 ]
 
