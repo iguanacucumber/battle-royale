@@ -1259,6 +1259,12 @@ mod tests {
         g.fill_box(IVec3::new(-2, -2, -2), IVec3::new(0, 0, 0), 7);
         assert_eq!(g.get(IVec3::new(0, 0, 0)), 7);
         assert_eq!(g.solid_count(), 9);
+        // Palette 0 erases: refilling the (1,1,1)..=(2,2,2) box with 0
+        // clears exactly those 8 voxels, leaving only (0,0,0).
+        g.fill_box(IVec3::new(1, 1, 1), IVec3::new(2, 2, 2), 0);
+        assert_eq!(g.solid_count(), 1);
+        assert_eq!(g.get(IVec3::new(1, 1, 1)), 0);
+        assert_eq!(g.get(IVec3::new(0, 0, 0)), 7);
     }
 
     #[test]
