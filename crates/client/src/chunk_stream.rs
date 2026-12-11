@@ -1831,9 +1831,10 @@ mod tests {
     // which `view_distance()` reads via the shared preset table.
 
     fn quality_with_preset(preset: shared::config::QualityPreset) -> QualitySettings {
-        let mut quality = QualitySettings::default();
-        quality.preset = preset;
-        quality
+        QualitySettings {
+            preset,
+            ..Default::default()
+        }
     }
 
     fn preset_sync_app(preset: shared::config::QualityPreset, cfg: ChunkStreamConfig) -> App {
@@ -2033,17 +2034,11 @@ mod tests {
             .collect()
     }
 
-    fn snapshot_at<'a>(
-        rows: &'a [ManagedChunkSnapshot],
-        coord: IVec3,
-    ) -> Option<&'a ManagedChunkSnapshot> {
+    fn snapshot_at(rows: &[ManagedChunkSnapshot], coord: IVec3) -> Option<&ManagedChunkSnapshot> {
         rows.iter().find(|row| row.coord == coord)
     }
 
-    fn assert_chunk_present<'a>(
-        rows: &'a [ManagedChunkSnapshot],
-        coord: IVec3,
-    ) -> &'a ManagedChunkSnapshot {
+    fn assert_chunk_present(rows: &[ManagedChunkSnapshot], coord: IVec3) -> &ManagedChunkSnapshot {
         snapshot_at(rows, coord)
             .unwrap_or_else(|| panic!("managed chunk {coord:?} must be spawned"))
     }
@@ -2082,10 +2077,20 @@ mod tests {
             .fold(f32::NEG_INFINITY, |acc, c| acc.max(*c))
     }
 
+    /// Float32x3 mesh attribute values (positions / normals).
+    type ChunkMeshFloat32x3s = Vec<[f32; 3]>;
+
+    /// Float32x4 mesh attribute values (colours).
+    type ChunkMeshFloat32x4s = Vec<[f32; 4]>;
+
     fn chunk_mesh_attributes(
         app: &mut App,
         handle: &Handle<Mesh>,
-    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
+    ) -> (
+        ChunkMeshFloat32x3s,
+        ChunkMeshFloat32x3s,
+        ChunkMeshFloat32x4s,
+    ) {
         let meshes = app.world().resource::<Assets<Mesh>>();
         let mesh = meshes
             .get(handle.id())
@@ -2367,7 +2372,7 @@ mod tests {
         );
         let far_max = mesh_max_position_coord(&mut app, &far.mesh);
         assert!(
-            far_max <= 4.0 + 1e-4 && far_max >= 3.9,
+            (3.9..=4.0 + 1e-4).contains(&far_max),
             "decimated mesh must span the half-chunk local bounds (0..4 m) \
              that FAR_LOD_SCALE stretches over 8 m, max coord {far_max}"
         );
