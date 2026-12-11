@@ -65,9 +65,10 @@
   aborts, because the fixed dev map intentionally fails `BorderOpen`
   (jumpable lip; zone containment). Hard gating belongs in CI via
   `mapcheck` exit codes / `--json` / `--active`, not server boot.
-- **Grapple coverage is a heuristic count**: exposed grappleable solids
-  within the 25 m grapple range per spawn (default min 100), no
-  raycast/line-of-sight reachability modelled.
+- **Grapple coverage is a straight-line count**: exposed grappleable
+  solids within the 25 m grapple range per spawn (default min 100)
+  that a DDA raycast from eye height (feet + 1.62 m) reaches first;
+  grapple arcs/pull dynamics are not modelled.
 - **Tool JSON is hand-rolled**: `mapcheck --json` / `mapbench --json`
   emit fixed-shape objects with a small local escaper; no serde_json
   dependency added. Exit codes unchanged; usage/IO errors stay text
