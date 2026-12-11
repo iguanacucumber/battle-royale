@@ -470,16 +470,65 @@ mod tests {
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
         run(&mut z, &cfg, 472.5);
         assert_eq!(z.stage, 5);
-        assert!((z.target_radius - 47.4609375).abs() < 0.01);
+        assert!((z.target_radius - 47.460_938).abs() < 0.01);
         assert!(
             (z.shrink_progress - 0.5).abs() < 0.01,
             "progress {} want ~0.5",
             z.shrink_progress
         );
         assert!(
-            (z.current_radius - 55.37109375).abs() < 0.05,
-            "current {} want ~55.37109375",
+            (z.current_radius - 55.371_094).abs() < 0.05,
+            "current {} want ~55.371_094",
             z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 30.0); // 5 * (1 + 5)
+    }
+
+    #[test]
+    fn stage5_shrink_settles_to_target_then_holds() {
+        // Stage-5 settled plateau (cf. stage-2/3/4 settle/hold):
+        // stage 5 starts at 450 s (5 * 90 s interval), target is
+        // max(200 * 0.75^5, 5) = 47.4609375, prev_radius is
+        // 200 * 0.75^(5-1) = 63.28125, and the shrink window is
+        // interval * 0.5 = 45 s (2700 ticks at dt = 1/60, each adding
+        // dt/45 to progress, clamped by `.min(1.0)`), so at
+        // 450 + 45 = 495 s progress has clamped at 1.0 and
+        // current = 63.28125 + (47.4609375 - 63.28125) * 1.0
+        // = 47.4609375. `run` ticks `(secs / dt) as u64` times:
+        // 495 s is 29700 ticks, and a further 30 s (1800 ticks)
+        // reaches t=525, before stage 6 at 540 s. The > 0.99 /
+        // 0.05 m bounds only cover f32 accumulation over those
+        // 29700 ticks (one tick short of the clamp would be
+        // 2699/2700 ~= 0.9996 progress, ~(63.28125 - 47.4609375)
+        // / 2700 ~= 0.006 m off target), mirroring the stage-2/3/4
+        // tolerance rationale.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 495.0);
+        assert_eq!(z.stage, 5);
+        assert!(
+            (z.target_radius - 47.460_938).abs() < 0.01,
+            "target {} want ~47.460_938",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 47.460_938).abs() < 0.05,
+            "current {} want ~47.460_938",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=525, before stage 6 at 540 s
+        assert_eq!(z.stage, 5);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
         );
         assert_eq!(z.damage_per_second(&cfg), 30.0); // 5 * (1 + 5)
     }
