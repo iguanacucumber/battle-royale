@@ -1757,6 +1757,30 @@ mod tests {
     }
 
     #[test]
+    fn airborne_jump_input_is_ignored() {
+        // Jump only fires grounded (or slide-jumping): airborne
+        // with jump held, one tick applies gravity only — no jump
+        // velocity, still falling and Airborne.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(
+            (out.vel.y - (-cfg.gravity * dt)).abs() < 1e-6,
+            "vel.y {} want {}",
+            out.vel.y,
+            -cfg.gravity * dt
+        );
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn water_drag_and_sink_one_tick() {
         // Submerged with no input: horizontal speed decays by the
         // water drag factor exp(-1.1*dt) and gravity is the buoyant
