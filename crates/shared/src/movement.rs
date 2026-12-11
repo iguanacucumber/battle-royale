@@ -2982,6 +2982,29 @@ mod tests {
     }
 
     #[test]
+    fn snap_down_to_lower_floor_after_crossing_edge() {
+        // Grounded step-down: crossing from the 1.25 m upper floor
+        // onto the 1.0 m lower floor, the grounded recompute snaps
+        // pos.y to the lower top and zeroes vel.y this same tick
+        // (gap 0.25 within step_height + 0.05), staying grounded.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 16, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 39), 1); // lower top 1.0
+        w.fill_box(IVec3::new(0, 0, 40), IVec3::new(79, 4, 79), 1); // upper top 1.25
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.25, 10.05), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -5.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert!(out.pos.z < 10.0, "crossed the edge, z={}", out.pos.z);
+        assert_eq!(out.pos.y, 1.0);
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn slide_start_requires_sprinting_not_just_speed() {
         // Above the 80% speed gate but without sprint input/active,
         // slide start is denied by the sprinting term: timer and
