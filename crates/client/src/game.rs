@@ -802,14 +802,19 @@ fn deadzone(v: f32) -> f32 {
     }
 }
 
-/// Ground surface under a position from the test-map palette id
-/// (1 floor, 2 plateau, 3 cover, 4 stairs, 5/6 towers, 7 ruins, 8 pillars).
+/// Ground surface under a position, by RENDERED material id (render.rs
+/// PALETTE_NAMES): 1 grass, 2 dirt, 6 sand, 7/8/9 wood, 10 leaf, 18 metal,
+/// everything else stone-like. Keying off the visible material (not the
+/// legacy builder's structural roles) keeps footsteps correct on both the
+/// fixed test map and the remapped procedural map, where ids 7/8/10/18
+/// carry plank/wood-dark/leaf/metal.
 fn surface_at(grid: &VoxelGrid, pos: Vec3) -> Surface {
     let v = VoxelGrid::world_to_voxel(Vec3::new(pos.x, pos.y - 0.3, pos.z));
     match grid.palette_at(v) {
-        2 => Surface::Grass,
-        4 => Surface::Wood,
-        5 | 6 => Surface::Metal,
+        1 | 10 => Surface::Grass,
+        2 | 6 => Surface::Dirt,
+        7 | 8 | 9 => Surface::Wood,
+        18 => Surface::Metal,
         _ => Surface::Stone,
     }
 }

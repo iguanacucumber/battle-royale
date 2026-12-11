@@ -157,8 +157,8 @@ Not there yet, honestly:
   `BR_MAP=procedural`: one remap layer (`shared::voxel::build_active_map`)
   translates its palette into gameplay ids, and server/renderer/
   prediction all select it together, with spawns/loot snapped to its
-  terrain. Default stays the fixed test map. Footstep surfaces on the
-  procedural map are approximate (`surface_at` keys off legacy ids).
+  terrain. Default stays the fixed test map. Footstep surfaces key off
+  the rendered material id, so they read correctly on both maps.
 
 ## How it's put together
 
