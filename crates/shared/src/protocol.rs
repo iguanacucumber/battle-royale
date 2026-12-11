@@ -834,6 +834,16 @@ mod tests {
     }
 
     #[test]
+    fn reload_exact_bytes() {
+        // Reliable(Reload): client tag + Reliable variant (4) +
+        // Reload variant (3) = [1, 4, 3].
+        let msg = ClientMsg::Reliable(ReliableClientEvent::Reload);
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes, [1, 4, 3]);
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
