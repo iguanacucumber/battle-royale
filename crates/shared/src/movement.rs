@@ -1626,6 +1626,28 @@ mod tests {
     }
 
     #[test]
+    fn slide_steering_at_zero_speed_floors_speed_at_zero() {
+        // Sliding with (near-)zero velocity: direction falls back
+        // to wish_dir, but speed floors at zero after friction —
+        // velocity stays exactly zero, timer still ticks down.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(1.0, 0.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!((out.slide_timer - (0.5 - dt)).abs() < 1e-6);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sliding);
+    }
+
+    #[test]
     fn water_drag_and_sink_one_tick() {
         // Submerged with no input: horizontal speed decays by the
         // water drag factor exp(-1.1*dt) and gravity is the buoyant
