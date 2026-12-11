@@ -198,22 +198,6 @@ pub fn build_map(kind: MapKind) -> BuiltMap {
     }
 }
 
-/// The 6 face-neighbour offsets.
-const DIRS: [IVec3; 6] = [
-    IVec3::new(1, 0, 0),
-    IVec3::new(-1, 0, 0),
-    IVec3::new(0, 1, 0),
-    IVec3::new(0, -1, 0),
-    IVec3::new(0, 0, 1),
-    IVec3::new(0, 0, -1),
-];
-
-/// Exposed faces of one solid voxel: face neighbours that are empty
-/// (out of grid counts as empty, matching [`VoxelGrid::get`]).
-fn exposed_faces_at(grid: &VoxelGrid, coord: IVec3) -> u64 {
-    DIRS.iter().filter(|&&d| grid.get(coord + d) == 0).count() as u64
-}
-
 /// Exact exposed-face count over the whole grid: every non-empty
 /// voxel contributes one face per empty/out-of-grid face neighbour.
 /// This is the naive mesher's face count (no greedy merging).
@@ -253,18 +237,16 @@ pub fn per_chunk_stats(grid: &VoxelGrid) -> Vec<ChunkStats> {
             for cx in 0..chunks.x {
                 let chunk = IVec3::new(cx, cy, cz);
                 let mut nonempty_voxels = 0u64;
-                let mut faces = 0u64;
-                for (coord, palette) in grid.chunk_voxels(chunk) {
+                for (_coord, palette) in grid.chunk_voxels(chunk) {
                     if palette != 0 {
                         nonempty_voxels += 1;
-                        faces += exposed_faces_at(grid, coord);
                     }
                 }
                 if nonempty_voxels > 0 {
                     out.push(ChunkStats {
                         chunk,
                         nonempty_voxels,
-                        exposed_faces: faces,
+                        exposed_faces: grid.exposed_face_count_in_chunk(chunk),
                     });
                 }
             }
