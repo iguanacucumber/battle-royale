@@ -26,7 +26,7 @@
 //! reference. Final palette *colours* are owned by the map-format agent;
 //! this module only fixes the ids/names. Id 0 is always empty.
 
-use crate::voxel::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
+use crate::voxel::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
 use glam::{IVec3, Vec3};
 
 // ---------------------------------------------------------------------------
@@ -790,9 +790,7 @@ fn cover_voxel(seed: u64, x: i32, z: i32, dy: i32) -> Option<(u8, bool)> {
 /// which is what makes chunk-streamed generation equal whole-map
 /// generation.
 pub fn voxel_at(seed: u64, x: i32, y: i32, z: i32) -> (u8, bool) {
-    if !(0..MAP_WIDTH).contains(&x)
-        || !(0..MAP_DEPTH).contains(&z)
-        || !(0..MAP_HEIGHT).contains(&y)
+    if !(0..MAP_WIDTH).contains(&x) || !(0..MAP_DEPTH).contains(&z) || !(0..MAP_HEIGHT).contains(&y)
     {
         return (0, false);
     }
