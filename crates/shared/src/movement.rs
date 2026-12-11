@@ -2500,6 +2500,32 @@ mod tests {
     }
 
     #[test]
+    fn step_attach_denied_by_cooldown_timer_in_ready_phase() {
+        // Ready phase alone is not enough: validate_grapple also
+        // blocks when cooldown_timer > 0, and the step() cooldown
+        // decrement only runs in Cooldown phase, so the timer is
+        // untouched here and no attach happens.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s.grapple.cooldown_timer = 0.5;
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(out.grapple.cooldown_timer, 0.5);
+        assert_eq!(out.grapple.anchor, Vec3::ZERO);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn airborne_ready_player_attaches_grapple() {
         // Attach block has no on_ground term: an airborne Ready
         // player with held valid aim attaches mid-air at the exact
