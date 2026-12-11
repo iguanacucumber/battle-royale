@@ -2462,6 +2462,62 @@ mod tests {
     }
 
     #[test]
+    fn step_attach_while_sliding_composes_pull_with_slide_friction() {
+        // The attach block requires only !mantling + Ready + held +
+        // validate Ok (no sliding exclusion), so a sliding player
+        // attaches and pulls on the same tick the slide continues:
+        // slide timer ticks without restart (no sprint/slide input,
+        // boost storage untouched), the sliding branch applies
+        // linear friction first, then grapple accel is added after
+        // the horizontal branch, and the move_state assignment keeps
+        // Sliding while Attached.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert!(
+            (out.grapple.anchor.x - 15.0).abs() < 1e-4,
+            "anchor x={}",
+            out.grapple.anchor.x
+        );
+        assert!(
+            (out.grapple.anchor.y - 2.62).abs() < 1e-4,
+            "anchor y={}",
+            out.grapple.anchor.y
+        );
+        assert!(
+            (out.grapple.anchor.z - 24.0).abs() < 1e-4,
+            "anchor z={}",
+            out.grapple.anchor.z
+        );
+        assert!((out.grapple.pull_timer - dt).abs() < 1e-6);
+        assert!((out.slide_timer - (0.5 - dt)).abs() < 1e-6);
+        assert_eq!(out.slide_boost_speed, 7.7);
+        let want_z = -(7.0 - 1.5 * dt) - cfg.grapple_pull_speed * 3.0 * dt;
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sliding);
+    }
+
+    #[test]
     fn step_attach_denied_when_out_of_range_or_cooling_down() {
         // step() attach block requires Ready phase + validate Ok:
         // aiming at sky stays Ready with zero anchor, and a
