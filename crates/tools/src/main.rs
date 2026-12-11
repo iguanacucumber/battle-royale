@@ -253,7 +253,10 @@ fn credits_json_escape(s: &str) -> String {
 fn credits_to_json(manifest: &str, rows: &[CreditRow]) -> String {
     let mut by_license: BTreeMap<&str, Vec<&CreditRow>> = BTreeMap::new();
     for row in rows {
-        by_license.entry(row.license.as_str()).or_default().push(row);
+        by_license
+            .entry(row.license.as_str())
+            .or_default()
+            .push(row);
     }
     let mut out = String::from("{\n");
     out.push_str(&format!(
@@ -428,7 +431,10 @@ mod tests {
     fn replay_selftest_json_shape() {
         let json = replay_selftest_json(600, 0xabc, glam::Vec3::new(1.5, 2.25, -3.0));
         assert!(json.contains("\"inputs\": 600"), "{json}");
-        assert!(json.contains("\"digest\": \"0x0000000000000abc\""), "{json}");
+        assert!(
+            json.contains("\"digest\": \"0x0000000000000abc\""),
+            "{json}"
+        );
         assert!(json.contains("\"final_pos\": [1.5, 2.25, -3]"), "{json}");
     }
 
@@ -438,7 +444,10 @@ mod tests {
         bare.license = "MIT".to_string();
         bare.attribution_required = false;
         let json = credits_to_json("assets/MANIFEST.csv", &[sample_row(), bare]);
-        assert!(json.contains("\"manifest\": \"assets/MANIFEST.csv\""), "{json}");
+        assert!(
+            json.contains("\"manifest\": \"assets/MANIFEST.csv\""),
+            "{json}"
+        );
         assert!(json.contains("\"license\": \"CC0\""), "{json}");
         assert!(json.contains("\"license\": \"MIT\""), "{json}");
         assert!(json.contains("Ann \\\"A\\\""), "{json}");

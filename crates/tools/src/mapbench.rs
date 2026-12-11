@@ -1411,7 +1411,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             }
             let dims = VoxelGrid::chunks_for_dims(built.grid.dims);
             let total = (dims.x.max(0) as u64) * (dims.y.max(0) as u64) * (dims.z.max(0) as u64);
-            println!("chunks listed: {} nonempty of {} total", chunks.len(), total);
+            println!(
+                "chunks listed: {} nonempty of {} total",
+                chunks.len(),
+                total
+            );
         }
         return 0;
     }
@@ -1581,7 +1585,10 @@ mod tests {
         let report = render_report(MapKind::Fixed, &built.source, &stats, built.generation);
         assert!(report.contains("nonempty chunks:"), "{report}");
         assert!(report.contains("BRMP encoded size (bytes):"), "{report}");
-        assert!(report.contains("build_map_for_kind(ActiveMapKind::Fixed)"), "{report}");
+        assert!(
+            report.contains("build_map_for_kind(ActiveMapKind::Fixed)"),
+            "{report}"
+        );
         assert!(report.contains("culling/streaming lowers"), "{report}");
     }
 
@@ -1606,7 +1613,10 @@ mod tests {
             stats.palette_ids_used
         );
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
-        assert!(report.contains("build_map_for_kind(ActiveMapKind::Procedural)"), "{report}");
+        assert!(
+            report.contains("build_map_for_kind(ActiveMapKind::Procedural)"),
+            "{report}"
+        );
     }
 
     #[test]
