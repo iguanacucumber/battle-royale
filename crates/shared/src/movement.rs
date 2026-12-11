@@ -2518,6 +2518,61 @@ mod tests {
     }
 
     #[test]
+    fn step_jump_while_attached_and_sliding_cancels_grapple_then_slide_jumps() {
+        // Same-tick ordering: the Attached block's jump cancel term
+        // runs before the jump block, so the grapple goes to
+        // Cooldown at the full configured cooldown (no decrement
+        // this tick: the cooldown tick-down already ran while
+        // Attached), pull_timer resets, and grapple_accel stays
+        // zero. The later slide-jump branch then caps horizontal
+        // speed at sprint * slide_jump_cap_mult, clears the slide,
+        // and sets vel.y = jump_speed (gravity subtracted later,
+        // just_jumped gating the grounded clamp). Phase is now
+        // Cooldown so the hard cap applies, but its limit equals
+        // the slide-jump cap, leaving vel.z untouched.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        s.vel = Vec3::new(0.0, 0.0, -10.0);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(15.0, 2.62, 24.0);
+        s.grapple.pull_timer = 0.0;
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(out.grapple.cooldown_timer, cfg.grapple_cooldown);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.grapple.anchor, Vec3::new(15.0, 2.62, 24.0));
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert_eq!(out.vel.x, 0.0);
+        let want_z = -(cfg.sprint_speed * cfg.slide_jump_cap_mult);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z} (-8.75)",
+            out.vel.z
+        );
+        assert!(
+            (out.vel.y - (cfg.jump_speed() - cfg.gravity * dt)).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            cfg.jump_speed() - cfg.gravity * dt
+        );
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn step_attach_denied_when_out_of_range_or_cooling_down() {
         // step() attach block requires Ready phase + validate Ok:
         // aiming at sky stays Ready with zero anchor, and a
