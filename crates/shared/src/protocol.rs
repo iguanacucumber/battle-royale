@@ -1235,6 +1235,24 @@ mod tests {
     }
 
     #[test]
+    fn grapple_confirm_exact_byte_length_and_roundtrip() {
+        // Encoding via encode_server is server tag (1 B) +
+        // ServerMsg::Reliable variant index (1 B) +
+        // ReliableServerEvent::GrappleConfirm variant index (1 B) +
+        // anchor Vec3 payload 3 x f32 LE (12 B) = 15 bytes total.
+        // glam::Vec3 serializes as a tuple struct of x/y/z, which
+        // postcard encodes with no length prefix (unlike a seq).
+        let msg = ServerMsg::Reliable(ReliableServerEvent::GrappleConfirm { anchor: Vec3::ZERO });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes.len(), 1 + 1 + 1 + 12);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 4); // ServerMsg::Reliable variant index
+        assert_eq!(bytes[2], 0); // GrappleConfirm variant index
+        assert!(bytes[3..].iter().all(|&b| b == 0)); // zero Vec3 anchor payload
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn hit_retract_exact_bytes() {
         // Reliable(HitRetract): server tag + Reliable variant (4) +
         // HitRetract variant (5) + seq varint 300 = [2,4,5,0xAC,0x02].
