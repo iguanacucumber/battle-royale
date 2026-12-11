@@ -2050,6 +2050,163 @@ mod tests {
             .fold(f32::NEG_INFINITY, |acc, c| acc.max(*c))
     }
 
+    fn chunk_mesh_attributes(
+        app: &mut App,
+        handle: &Handle<Mesh>,
+    ) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 4]>) {
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        let mesh = meshes
+            .get(handle.id())
+            .expect("streamed chunk mesh asset must exist in Assets<Mesh>");
+        let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) => p.clone(),
+            _ => panic!("position attribute must be Float32x3"),
+        };
+        let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x3(n)) => n.clone(),
+            _ => panic!("normal attribute must be Float32x3"),
+        };
+        // `ChunkMeshData::to_mesh` inserts ATTRIBUTE_COLOR
+        // unconditionally (render.rs), and the spawn path only ever
+        // adds `to_mesh()` assets, so the colour assertions in
+        // Scenario D always have data to check.
+        let colors = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) => c.clone(),
+            _ => panic!("colour attribute must be Float32x4"),
+        };
+        (positions, normals, colors)
+    }
+
+    /// Scenario D skirt evidence for one Far chunk asset, against a
+    /// raw control: the decimated mesh `chunk_mesh_data` builds
+    /// *before* `add_border_skirts` (same grid, `decimate_chunk` +
+    /// `mesh_chunk`). For the `streaming_test_grid` floor, the
+    /// decimated slab is solid layers y=0,1, so its top surface —
+    /// the boundary edge skirts hang from — sits at local
+    /// `y = 2 * VOXEL_SIZE = 0.5` and skirt bottoms land at
+    /// `0.5 - SKIRT_DEPTH_M (0.25) = 0.25` on the x/z boundary
+    /// planes. (Not `y = -depth`: skirts extrude *down from an
+    /// edge*, and edges lying on the `y = 0` plane are excluded in
+    /// v1, so `-0.25` never occurs in `mesh_chunk` output. The raw
+    /// mesh has vertices only at y=0 and y=0.5, so y=0.25 verts on
+    /// boundary planes can only be skirt bottoms.)
+    fn assert_far_asset_carries_border_skirts(
+        app: &mut App,
+        handle: &Handle<Mesh>,
+        coord: IVec3,
+    ) {
+        let (positions, normals, colors) = chunk_mesh_attributes(app, handle);
+        assert_eq!(normals.len(), positions.len(), "normal count");
+        assert_eq!(colors.len(), positions.len(), "colour count");
+
+        let grid = streaming_test_grid();
+        let decimated = decimate_chunk(&grid, coord);
+        let raw = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        let extent_m = decimated.dims.as_vec3() * VOXEL_SIZE;
+        assert_eq!(
+            decimated.dims,
+            IVec3::splat(DECIMATED_CHUNK_SIZE),
+            "interior chunk decimation"
+        );
+        let slab_top_y = 2.0 * VOXEL_SIZE; // top of decimated layers 0,1
+        let skirt_bottom_y = slab_top_y - SKIRT_DEPTH_M;
+        assert!(
+            raw.positions
+                .iter()
+                .all(|p| (p[1] - skirt_bottom_y).abs() > SKIRT_PLANE_EPSILON_M),
+            "raw decimated mesh must have no vertices at skirt-bottom level {skirt_bottom_y}"
+        );
+        assert!(
+            positions.len() > raw.positions.len(),
+            "Far asset ({} verts) must carry skirt verts beyond raw mesh ({} verts)",
+            positions.len(),
+            raw.positions.len()
+        );
+        assert_eq!(
+            (positions.len() - raw.positions.len()) % 2,
+            0,
+            "skirts append vertex pairs"
+        );
+
+        let skirt_verts: Vec<usize> = positions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| (p[1] - skirt_bottom_y).abs() <= SKIRT_PLANE_EPSILON_M)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            skirt_verts.len() >= 8,
+            "expected >= 8 skirt bottom verts (4 slab-top edges x 2) at local \
+             y={skirt_bottom_y} (edge {slab_top_y} - SKIRT_DEPTH_M {SKIRT_DEPTH_M}), \
+             got {}",
+            skirt_verts.len()
+        );
+        assert!(
+            positions.iter().all(|p| p[1] >= -SKIRT_PLANE_EPSILON_M),
+            "no vertex below local y=0 in this geometry (skirt bottoms at {skirt_bottom_y})"
+        );
+
+        for &i in &skirt_verts {
+            let p = positions[i];
+            let on_x_min = skirt_on_plane(p[0], 0.0);
+            let on_x_max = skirt_on_plane(p[0], extent_m.x);
+            let on_z_min = skirt_on_plane(p[2], 0.0);
+            let on_z_max = skirt_on_plane(p[2], extent_m.z);
+            assert!(
+                on_x_min || on_x_max || on_z_min || on_z_max,
+                "skirt bottom {p:?} must lie on a vertical boundary plane (extent {extent_m:?})"
+            );
+            let n = normals[i];
+            let outward = (on_x_min && n == [-1.0, 0.0, 0.0])
+                || (on_x_max && n == [1.0, 0.0, 0.0])
+                || (on_z_min && n == [0.0, 0.0, -1.0])
+                || (on_z_max && n == [0.0, 0.0, 1.0]);
+            assert!(
+                outward,
+                "skirt bottom at {p:?} must carry the outward horizontal normal, got {n:?}"
+            );
+            // Darkened colour: some raw top-edge vertex directly
+            // above this bottom vertex, RGB scaled by
+            // SKIRT_DARKEN_FACTOR, alpha copied. (Several raw verts
+            // share the top-edge position — top/side faces — and
+            // the skirt source is one of them.)
+            let c = colors[i];
+            let darkened = raw.positions.iter().zip(raw.colors.iter()).any(|(rp, rc)| {
+                skirt_on_plane(rp[0], p[0])
+                    && skirt_on_plane(rp[2], p[2])
+                    && skirt_on_plane(rp[1], slab_top_y)
+                    && (rc[0] * SKIRT_DARKEN_FACTOR - c[0]).abs() <= 1e-6
+                    && (rc[1] * SKIRT_DARKEN_FACTOR - c[1]).abs() <= 1e-6
+                    && (rc[2] * SKIRT_DARKEN_FACTOR - c[2]).abs() <= 1e-6
+                    && (rc[3] - c[3]).abs() <= 1e-6
+            });
+            assert!(
+                darkened,
+                "skirt bottom at {p:?} colour {c:?} must be a raw top-edge colour \
+                 darkened by SKIRT_DARKEN_FACTOR={SKIRT_DARKEN_FACTOR}"
+            );
+        }
+    }
+
+    /// Full-res (Near/Mid) control for Scenario D: no vertices below
+    /// local y=0, and no intermediate skirt level — the source
+    /// floor's top sits at local `y = 4 * VOXEL_SIZE = 1.0`, so
+    /// full-res verts lie only at y=0 and y=1.0.
+    fn assert_full_asset_has_no_skirt_level(app: &mut App, handle: &Handle<Mesh>) {
+        let (positions, _normals, _colors) = chunk_mesh_attributes(app, handle);
+        let floor_top_y = 4.0 * VOXEL_SIZE;
+        assert!(
+            positions.iter().all(|p| p[1] >= -SKIRT_PLANE_EPSILON_M),
+            "full-res mesh must have no vertices below local y=0"
+        );
+        assert!(
+            positions
+                .iter()
+                .all(|p| skirt_on_plane(p[1], 0.0) || skirt_on_plane(p[1], floor_top_y)),
+            "full-res mesh must have no intermediate (skirt) vertex level"
+        );
+    }
+
     #[test]
     fn streaming_spawns_near_camera_and_despawns_after_teleport() {
         use shared::config::QualityPreset;
@@ -2186,5 +2343,70 @@ mod tests {
             "decimated mesh must span the half-chunk local bounds (0..4 m) \
              that FAR_LOD_SCALE stretches over 8 m, max coord {far_max}"
         );
+    }
+
+    // --- Runtime Scenario D: Far asset actually carries skirts ----------
+    //
+    // Scenario C above proves a Far chunk's mesh is decimated/scaled
+    // and distinct from Near; this scenario goes one step further
+    // and inspects the spawned Far mesh *asset* for skirt geometry
+    // (the #136 pure-transform tests never touch the spawn path).
+    // Same `streaming_app` floor grid and camera-at-(2,0,1) setup as
+    // Scenario C, so chunk (17,0,1) (120 m out, Low Far band) is the
+    // subject and the camera chunk (2,0,1) is the Near control. Both
+    // decimated spawn paths are exercised: phase 1 spawns Far via
+    // the desired-column spawn, phase 3 respawns it via the
+    // mesh-category-change branch after teleporting back.
+
+    #[test]
+    fn streaming_far_chunk_mesh_asset_carries_border_skirts() {
+        use shared::config::QualityPreset;
+
+        let far_coord = IVec3::new(17, 0, 1);
+        let (mut app, camera) =
+            streaming_app(QualityPreset::Low, chunk_center_world(IVec3::new(2, 0, 1)));
+        run_streaming_frames(&mut app, 2);
+
+        // Phase 1: Far chunk spawned in the Far band; camera chunk
+        // is the Near/full control (no y<0, no skirt level).
+        let rows = managed_chunk_snapshots(&mut app);
+        let near = assert_chunk_present(&rows, IVec3::new(2, 0, 1));
+        assert_eq!(near.lod, LodBand::Near);
+        assert_eq!(near.scale, Vec3::ONE);
+        let near_handle = near.mesh.clone();
+        assert_full_asset_has_no_skirt_level(&mut app, &near_handle);
+
+        let far = assert_chunk_present(&rows, far_coord);
+        assert_eq!(far.lod, LodBand::Far);
+        assert_eq!(far.scale, Vec3::splat(FAR_LOD_SCALE));
+        assert_ne!(far.mesh, near_handle, "Far must not share Near's asset");
+        let far_handle = far.mesh.clone();
+        assert_far_asset_carries_border_skirts(&mut app, &far_handle, far_coord);
+
+        // Phase 2: teleport onto the same chunk — it respawns in
+        // the full-res category and must lose the skirt level.
+        teleport_camera(&mut app, camera, chunk_center_world(far_coord));
+        run_streaming_frames(&mut app, 2);
+        let rows = managed_chunk_snapshots(&mut app);
+        let same = assert_chunk_present(&rows, far_coord);
+        assert_eq!(same.lod, LodBand::Near);
+        assert_eq!(same.scale, Vec3::ONE);
+        let same_handle = same.mesh.clone();
+        assert_full_asset_has_no_skirt_level(&mut app, &same_handle);
+
+        // Phase 3: teleport back — the category-change respawn back
+        // to Far must carry skirts again.
+        teleport_camera(
+            &mut app,
+            camera,
+            chunk_center_world(IVec3::new(2, 0, 1)),
+        );
+        run_streaming_frames(&mut app, 2);
+        let rows = managed_chunk_snapshots(&mut app);
+        let far_again = assert_chunk_present(&rows, far_coord);
+        assert_eq!(far_again.lod, LodBand::Far);
+        assert_eq!(far_again.scale, Vec3::splat(FAR_LOD_SCALE));
+        let far_again_handle = far_again.mesh.clone();
+        assert_far_asset_carries_border_skirts(&mut app, &far_again_handle, far_coord);
     }
 }
