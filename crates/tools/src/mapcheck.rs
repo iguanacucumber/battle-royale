@@ -195,7 +195,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
         return issues;
     }
     let n_cells = grid.voxels.len();
-    let solid_count = grid.voxels.iter().filter(|&&v| v != 0).count();
+    let solid_count = grid.solid_count();
     if solid_count == 0 {
         issues.push(MapIssue {
             severity: Severity::Error,

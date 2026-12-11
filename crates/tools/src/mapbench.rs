@@ -350,12 +350,7 @@ pub struct MapBenchStats {
 pub fn compute_stats(grid: &VoxelGrid) -> MapBenchStats {
     let chunks = per_chunk_stats(grid);
     let chunks_dims = VoxelGrid::chunks_for_dims(grid.dims);
-    let mut nonempty_voxels = 0u64;
-    for &v in &grid.voxels {
-        if v != 0 {
-            nonempty_voxels += 1;
-        }
-    }
+    let nonempty_voxels = grid.solid_count() as u64;
     let exposed_faces: u64 = chunks.iter().map(|c| c.exposed_faces).sum();
     let voxel_bytes = grid.voxels.len() * std::mem::size_of::<u8>();
     let no_grapple_bytes = grid.no_grapple.len() * std::mem::size_of::<bool>();
