@@ -73,6 +73,13 @@
   emit fixed-shape objects with a small local escaper; no serde_json
   dependency added. Exit codes unchanged; usage/IO errors stay text
   on stderr.
+- **Allocation caps on untrusted dims**: `VoxelGrid::empty` caps at
+  `MAX_GRID_CELLS` (256M cells; above → empty storage, and the
+  length-safe accessors read empty), BRMP decode rejects dims above
+  the same cap before allocating, and the `.vox` importer caps at
+  `MAX_VOXEL_IMPORT_CELLS` (128M, still covering large400 at 122.88M).
+  Tiny crafted files cannot force multi-GB allocations or i32 product
+  overflow on any decode/import path.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (current 1-chunk-1-mesh renderer).
   large400 spawns 2,759 chunks — over the <1500 budget — so chunk
