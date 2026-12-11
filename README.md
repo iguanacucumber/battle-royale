@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 161 tests across the workspace
+cargo test                       # 256 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -105,9 +105,13 @@ Working, in the current build:
   (`SqliteStore`, append-only audit) wired into the live server — the
   UDP server persists wallets to `battle.db` (`BR_DB` env to relocate);
   bots/tests use an in-memory store. Joining grants 1000 tokens.
-- Lobby flow: main menu (Play/Settings/Credits) → Ready → server lobby
-  countdown (inputs frozen) → match start. Credits screen renders the
-  generated `assets/CREDITS.md`.
+- Lobby flow: Minecraft-style main menu (dirt backdrop, beveled stone
+  buttons, yellow splash text) with persistent settings (quality/AA/
+  render scale/resolution/fullscreen/volumes/sensitivity, `settings.ron`)
+  → Ready → server lobby countdown (inputs frozen) → match start.
+  Credits screen renders the generated `assets/CREDITS.md`. In-match HUD:
+  health/shield with ghost bars, ammo + reload, hitmarker, compass, zone
+  timer, kill feed, lobby roster.
 - Rendering: greedy meshing per 32³ chunk with baked per-vertex ambient
   occlusion, one shared material, distance culling. Quality presets
   (Low/Medium/High) pick render scale, shadow size/distance, view
@@ -117,13 +121,17 @@ Working, in the current build:
   switchable live with F3/F4. Only one temporal mode runs at a time.
   Render scale is a real internal resolution override upscaled by the
   active resolve. The viewmodel gun renders on its own camera/FOV.
+  Shadows actually cast (plan-exact cascades per preset), per-preset
+  linear fog, gradient sky dome with sun glow (+1 draw call), High-only
+  bloom/vignette, render-scale-tied CAS, baked per-vertex palette
+  variation, and pooled combat VFX (tracer/muzzle/impact/hit/death/
+  grapple bursts, hard entity cap, zero runtime spawn).
 - Audio: spatial manager (attenuation, voxel-DDA occlusion, voice caps
   with stealing, buses/ducking) on `bevy_seedling` 0.9, with playback
   wired to downloaded CC0/CC-BY sounds: footsteps, impacts, UI, hits,
   jingles, and real gunshots (Tabasco, CC-BY 3.0 — see Assets). The
   game emits cues for local/remote footsteps, land/jump/slide, fire,
-  impacts, hitmarkers, grapple attach, death and purchases. Grapple sounds are generic RPG-audio candidates; whiz-by and
-  ambience loops are still missing (silent).
+  impacts, hitmarkers, grapple attach, death and purchases. Grapple sounds are generic RPG-audio candidates. Whiz-by recordings and outdoor ambience/menu loops are mapped in `audio.rs` (emission for ambience loops pending); stone/metal footsteps use genuine labelled CC0 sets.
 - Tools: `.vox` (MagicaVoxel) importer, deterministic replay digest,
   jitter/loss queue, asset fetch + credits scripts.
 
@@ -139,9 +147,15 @@ Not there yet, honestly:
 - The big 400 m map doesn't exist. The 64 m test map is the whole world
   right now, and the zone start radius is overridden to 40 m in the
   server to suit it.
-- Weapon handling is rifle-only client-side (one-hot weapon), reload is
-  server-enforced for mag/reserve-less play via AmmoUpdate, but there is
-  no weapon-switching or floor-loot pickup flow yet.
+- Weapon switching (1/2/3, Q for previous) and floor-loot pickup
+  (E, range + line-of-sight validated server-side, 3-slot inventory) are
+  in, with per-weapon ammo/reload sync — but loot placement is a small
+  fixed table on the test map, not yet driven by map loot points.
+- The seeded procedural map generator and BRMP format are merged
+  (`crates/shared/src/mapgen.rs`, `map_format.rs`, `mapcheck` tool) but
+  not yet the live world: its palette ids don't match the render/gameplay
+  palette, so a remap layer is needed before server/client can swap it in
+  for `build_test_map`.
 
 ## How it's put together
 

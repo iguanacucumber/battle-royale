@@ -1279,11 +1279,13 @@ impl ProcessedCue {
             SfxEvent::Footstep { surface, .. } => match surface {
                 Surface::Grass => n5("footstep_grass"),
                 Surface::Wood => n5("footstep_wood"),
-                Surface::Stone => n5("footstep_concrete"),
+                // Stone/metal: genuine labelled CC0 sets (round-3 assets,
+                // Fantozzi stone x6 / Thimras metal x6, audition pending).
+                Surface::Stone => format!("sfx/footstep_stone_{:03}.ogg", v % 6),
                 // Dirt: Kenney RPG Audio footsteps (unlabelled surface in
                 // source; closest soft-ground candidate, audition pending).
                 Surface::Dirt => format!("sfx/rpg_footstep{:02}.ogg", v % 10),
-                Surface::Metal => n5("impactMetal_light"),
+                Surface::Metal => format!("sfx/footstep_metal_{:03}.ogg", v % 6),
             },
             // RPG Audio candidates (cloth/weapon foley, not dedicated
             // grapple recordings): whoosh = knife slice, attach = metal
@@ -1296,15 +1298,36 @@ impl ProcessedCue {
             SfxEvent::GrappleRelease => "sfx/rpg_dropLeather.ogg".into(),
             SfxEvent::LandSoft => n5("impactSoft_medium"),
             SfxEvent::LandHard => n5("impactSoft_heavy"),
+            // Round-3 whiz-by recordings (Freesound, per-page licenses in
+            // MANIFEST.csv; audition pending).
+            SfxEvent::BulletWhiz => match v % 6 {
+                0 => "sfx/bullet_whizby_real_000.ogg".into(),
+                1 => "sfx/bullet_whizby_subsonic_000.ogg".into(),
+                2 => "sfx/bullet_whizby_cgeffex_000.ogg".into(),
+                3 => "sfx/bullet_whizby_kmoon_002.ogg".into(),
+                4 => "sfx/bullet_whizby_kmoon_003.ogg".into(),
+                _ => "sfx/bullet_whizby_kmoon_004.ogg".into(),
+            },
+            // Outdoor loops only: no verified small-room/large-hall loop
+            // was found in round 3 (see assets/MISSING.md) — those stay
+            // silent rather than mislabelled outdoor audio.
+            SfxEvent::AmbienceLoop {
+                area: AmbienceArea::Outdoor,
+            } => {
+                if v % 2 == 0 {
+                    "sfx/ambience_wind_loop.ogg".into()
+                } else {
+                    "sfx/ambience_crickets_loop.ogg".into()
+                }
+            }
+            SfxEvent::MenuMusicLoop => "sfx/music_menu_loop.ogg".into(),
             SfxEvent::SlideLoop
             | SfxEvent::SlideEnd
             | SfxEvent::GrappleRopeTravel
             | SfxEvent::GrapplePullLoop
             | SfxEvent::GrappleCooldownReady
-            | SfxEvent::BulletWhiz
             | SfxEvent::ZoneShrinkLoop
-            | SfxEvent::AmbienceLoop { .. }
-            | SfxEvent::MenuMusicLoop => return None,
+            | SfxEvent::AmbienceLoop { .. } => return None,
             SfxEvent::WeaponFire { weapon, .. } => match weapon {
                 WeaponKind::Rifle | WeaponKind::Smg => n5("gunshot_rifle_sks"),
                 WeaponKind::Shotgun => n5("gunshot_shotgun"),
