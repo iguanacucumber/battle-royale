@@ -1229,6 +1229,13 @@ mod tests {
         let g = crate::build_map_for_kind(crate::ActiveMapKind::Fixed);
         assert_eq!(g.dims, build_test_map(TEST_MAP_SEED).dims);
         assert_eq!(g.voxels, build_test_map(TEST_MAP_SEED).voxels);
+        // Spawn-seam fns resolve at the root too (fixed spiral is pure:
+        // spawn #0 is exactly the plateau centre, no env involved).
+        assert_eq!(crate::fixed_spawn_points(1), [Vec3::new(32.0, 1.0, 32.0)]);
+        assert_eq!(
+            crate::spawn_points_on_grid(&g, crate::ActiveMapKind::Fixed, 1).len(),
+            1
+        );
     }
 
     #[test]
