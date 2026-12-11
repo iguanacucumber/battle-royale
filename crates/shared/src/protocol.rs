@@ -781,6 +781,24 @@ mod tests {
     }
 
     #[test]
+    fn shop_purchase_exact_byte_length_and_roundtrip() {
+        // Reliable(ShopPurchase) with a 1-byte skin_id: client tag +
+        // ClientMsg::Reliable variant + ReliableClientEvent::ShopPurchase
+        // variant + string length varint + payload = 1+1+1+1+1 = 5 bytes.
+        let msg = ClientMsg::Reliable(ReliableClientEvent::ShopPurchase {
+            skin_id: "a".to_string(),
+        });
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes.len(), 5);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 4); // Reliable variant index
+        assert_eq!(bytes[2], 1); // ShopPurchase variant index
+        assert_eq!(bytes[3], 1); // skin_id length varint
+        assert_eq!(bytes[4], b'a'); // skin_id payload
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn ping_and_request_resync_exact_byte_lengths() {
         // Fixed-shape client messages: Ping is client tag + variant +
         // one f32; Reliable(RequestResync) is client tag + ClientMsg
