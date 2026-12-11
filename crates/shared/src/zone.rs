@@ -494,6 +494,52 @@ mod tests {
     }
 
     #[test]
+    fn stage13_shrink_settles_to_target_then_holds() {
+        // Stage-13 settled plateau (cf. stage-7/10/11 settle/hold):
+        // stage 13 starts at 1170 s (13 * 90 s interval), target is
+        // max(200 * 0.75^13, 5) = 5.0 exactly (floor-activated: the
+        // geometric value ~4.7515 falls below the 5.0 end radius),
+        // prev_radius is 200 * 0.75^12 = 6.3353, and the shrink
+        // window is interval * 0.5 = 45 s (2700 ticks at dt = 1/60,
+        // each adding dt/45 to progress, clamped by `.min(1.0)`),
+        // so at 1170 + 45 = 1215 s progress has clamped at 1.0 and
+        // current = 6.3353 + (5.0 - 6.3353) * 1.0 = 5.0. `run` ticks
+        // `(secs / dt) as u64` times: 1215 s is 72900 ticks, and a
+        // further 30 s (1800 ticks) reaches t=1245, before stage 14
+        // at 1260 s. The > 0.99 / 0.05 m bounds only cover f32
+        // accumulation over those 72900 ticks (one tick short of
+        // the clamp would be 2699/2700 ~= 0.9996 progress,
+        // ~(6.3353 - 5.0) / 2700 ~= 0.0005 m off target), mirroring
+        // the stage-7/10 tolerance rationale.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1215.0);
+        assert_eq!(z.stage, 13);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - cfg.zone_end_radius).abs() < 0.05,
+            "current {} want ~{}",
+            z.current_radius,
+            cfg.zone_end_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=1245, before stage 14 at 1260 s
+        assert_eq!(z.stage, 13);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 70.0); // 5 * (1 + 13)
+    }
+
+    #[test]
     fn stage9_mid_shrink_radius_is_linear_midpoint() {
         // Stage-9 midpoint (t = 810 + 22.5 s): prev_radius is
         // 200 * 0.75^8 = 20.0225830078125, target is 200 * 0.75^9 =
