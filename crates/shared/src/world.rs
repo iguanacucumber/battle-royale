@@ -603,6 +603,10 @@ mod ground_within_tests {
         let world = column(15);
         assert_eq!(world.ground_height_within(xz, 20.0, 16.0), Some(4.0));
         assert_eq!(world.ground_height_within(xz, 20.0, 15.0), None);
+        // Upstream ground_height caps at exactly 4 m: a surface
+        // exactly 4 m below counts, one just beyond does not.
+        assert_eq!(world.ground_height(xz, 8.0), Some(4.0));
+        assert_eq!(world.ground_height(xz, 8.01), None);
     }
 
     #[test]
