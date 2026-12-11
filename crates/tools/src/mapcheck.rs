@@ -830,6 +830,14 @@ pub fn active_large_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
         .collect()
 }
 
+/// Spawn count validated by `--active`: the default player count
+/// (`Config::default().max_players`, currently 20). The server's
+/// warn-only startup validation uses its live config value instead;
+/// tools validates offline against defaults.
+pub fn active_spawn_count() -> usize {
+    shared::Config::default().max_players
+}
+
 /// Spawn list for one `--active` kind on an already-built grid.
 /// `Active` with BRMP data (BR_MAP_FILE selected) uses the file's
 /// embedded spawns, mirroring `build_active_map` precedence; without
@@ -839,21 +847,22 @@ pub fn active_spawns_for(
     grid: &VoxelGrid,
     brmp_data: Option<&MapData>,
 ) -> Vec<Vec3> {
+    let count = active_spawn_count();
     match kind {
-        crate::mapbench::MapKind::Fixed => active_fixed_spawns(grid, 20),
+        crate::mapbench::MapKind::Fixed => active_fixed_spawns(grid, count),
         crate::mapbench::MapKind::Procedural => {
-            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
+            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, count)
         }
-        crate::mapbench::MapKind::Large400 => active_large_spawns(grid, 20),
+        crate::mapbench::MapKind::Large400 => active_large_spawns(grid, count),
         crate::mapbench::MapKind::Active => {
             if let Some(md) = brmp_data {
                 map_data_spawns(md)
             } else if shared::large_map_enabled() {
-                active_large_spawns(grid, 20)
+                active_large_spawns(grid, count)
             } else if shared::procedural_map_enabled() {
-                shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
+                shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, count)
             } else {
-                active_fixed_spawns(grid, 20)
+                active_fixed_spawns(grid, count)
             }
         }
     }
@@ -1476,6 +1485,18 @@ mod tests {
         assert!(grapple_coverage_applies(0));
         assert!(grapple_coverage_applies(MAX_REACHABILITY_VOXELS));
         assert!(!grapple_coverage_applies(MAX_REACHABILITY_VOXELS + 1));
+    }
+
+    #[test]
+    fn active_spawn_count_matches_default_config() {
+        assert_eq!(active_spawn_count(), shared::Config::default().max_players);
+        assert_eq!(active_spawn_count(), 20);
+        // Fixed-kind spawn list honors it through active_spawns_for.
+        let grid = shared::build_test_map(shared::TEST_MAP_SEED);
+        assert_eq!(
+            active_spawns_for(crate::mapbench::MapKind::Fixed, &grid, None).len(),
+            active_spawn_count()
+        );
     }
 
     #[test]
