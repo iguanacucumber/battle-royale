@@ -115,9 +115,11 @@
 - **Headless stream-sim mirrors the client formulas**: `mapbench
   --stream-sim` reimplements chunk_stream's disc/LOD/hysteresis math
   in tools (documented mirror with file citations; tools cannot import
-  the client binary crate). It is a positional upper bound — the
-  client spawns only mesh-nonempty chunks — and the pinned disc counts
-  (r=1→5, r=2→13) cross-check the mirror on both sides.
+  the client binary crate). It reports both the positional upper
+  bound and, where truth is available (built grids, or the voxel_at
+  scan for large400), the nonempty-aware bound the client actually
+  spawns toward; the pinned disc counts (r=1→5, r=2→13) cross-check
+  the mirror on both sides.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (one mesh per spawned chunk).
   large400 spawns 2,759 chunks — over the <1500 budget without
