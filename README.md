@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 267 tests across the workspace
+cargo test                       # workspace test suites (shared/server/client/tools)
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -30,6 +30,13 @@ To play, run the server in one terminal and the client in another:
 ```sh
 cargo run -p server              # UDP 0.0.0.0:7777
 cargo run -p client              # windowed, connects to 127.0.0.1:7777
+```
+
+Map tooling (headless, no GPU needed):
+
+```sh
+cargo run -p tools -- mapcheck --active procedural  # validate the live generated map
+cargo run -p tools -- mapbench --json large400      # draw-call/BRMP-size estimates
 ```
 
 Click the window to capture the mouse. The client spawns you at the same
