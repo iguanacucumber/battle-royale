@@ -1259,6 +1259,10 @@ mod tests {
         assert!(!g.is_exposed(IVec3::ZERO));
         assert_eq!(g.get(IVec3::ZERO), 0);
         assert_eq!(g.ground_height(Vec3::ZERO, 1.0), Some(0.0));
+        // WorldQuery floor semantics hold even with no storage:
+        // y<0 is solid everywhere, y=0 is not (no voxels exist).
+        assert!(g.is_solid(IVec3::new(0, -1, 0)));
+        assert!(!g.is_solid(IVec3::ZERO));
     }
 
     #[test]
