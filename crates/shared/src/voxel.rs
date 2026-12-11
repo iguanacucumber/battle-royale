@@ -161,6 +161,33 @@ impl VoxelGrid {
         faces
     }
 
+    /// Exposed faces contributed by the voxels inside one chunk.
+    /// Neighbours just outside the chunk are read from the grid, so a
+    /// face shared with a solid in the adjacent chunk is (correctly)
+    /// not counted — summing over all chunks equals
+    /// [`VoxelGrid::exposed_face_count`] on well-formed grids.
+    pub fn exposed_face_count_in_chunk(&self, chunk: IVec3) -> u64 {
+        let mut faces = 0u64;
+        for (coord, palette) in self.chunk_voxels(chunk) {
+            if palette == 0 {
+                continue;
+            }
+            for d in [
+                IVec3::new(1, 0, 0),
+                IVec3::new(-1, 0, 0),
+                IVec3::new(0, 1, 0),
+                IVec3::new(0, -1, 0),
+                IVec3::new(0, 0, 1),
+                IVec3::new(0, 0, -1),
+            ] {
+                if self.get(coord + d) == 0 {
+                    faces += 1;
+                }
+            }
+        }
+        faces
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -677,6 +704,28 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn exposed_face_count_in_chunk_cases() {
+        // Adjacent solids straddling a chunk border: shared face counts
+        // for neither chunk, and chunk counts sum to the whole-grid count.
+        let mut g = VoxelGrid::empty(IVec3::new(64, 4, 4));
+        g.set(IVec3::new(31, 1, 1), 1);
+        g.set(IVec3::new(32, 1, 1), 1);
+        assert_eq!(g.exposed_face_count_in_chunk(IVec3::new(0, 0, 0)), 5);
+        assert_eq!(g.exposed_face_count_in_chunk(IVec3::new(1, 0, 0)), 5);
+        assert_eq!(g.exposed_face_count(), 10);
+        assert_eq!(
+            g.exposed_face_count_in_chunk(IVec3::new(0, 0, 0))
+                + g.exposed_face_count_in_chunk(IVec3::new(1, 0, 0)),
+            g.exposed_face_count()
+        );
+        // Empty chunk and single-voxel chunk.
+        let mut single = VoxelGrid::empty(IVec3::new(64, 4, 4));
+        assert_eq!(single.exposed_face_count_in_chunk(IVec3::ZERO), 0);
+        single.set(IVec3::new(1, 1, 1), 1);
+        assert_eq!(single.exposed_face_count_in_chunk(IVec3::ZERO), 6);
     }
 
     #[test]

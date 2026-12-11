@@ -201,15 +201,10 @@ pub fn exposed_face_count(grid: &VoxelGrid) -> u64 {
 /// just outside the chunk are read from the grid, so faces on a chunk
 /// border shared with a solid neighbour in the adjacent chunk are
 /// (correctly) not counted — summing this over all chunks equals
-/// [`exposed_face_count`].
+/// [`exposed_face_count`]. Delegates to
+/// [`VoxelGrid::exposed_face_count_in_chunk`] (shared impl).
 pub fn exposed_face_count_in_chunk(grid: &VoxelGrid, chunk: IVec3) -> u64 {
-    let mut faces = 0;
-    for (coord, palette) in grid.chunk_voxels(chunk) {
-        if palette != 0 {
-            faces += exposed_faces_at(grid, coord);
-        }
-    }
-    faces
+    grid.exposed_face_count_in_chunk(chunk)
 }
 
 /// Per-chunk aggregation for one non-empty chunk.
