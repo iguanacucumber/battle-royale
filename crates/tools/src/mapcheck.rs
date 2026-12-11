@@ -10,6 +10,18 @@
 //! `PlayerState::pos` (`eye_pos` adds 1.62 m). Its voxel cell is
 //! `VoxelGrid::world_to_voxel` (floor division by `VOXEL_SIZE` = 0.25 m).
 //!
+//! Loot semantics: a loot `Vec3` is validated the same way, as an
+//! authored pickup position in metres, except there is no headroom
+//! check (loot is a small pickup, not a 1.8 m capsule). The checks
+//! run on the authored point, before the server's runtime snap
+//! (`snap_loot_to_grid` in server sim re-derives Y from the column
+//! top surface + 0.5 m and discards authored Y): a correctly snapped
+//! authored point sits 3 voxels above its surface's top solid cell,
+//! within [`SPAWN_GROUND_SEARCH_VOXELS`], while a point authored
+//! inside solid, outside the grid, or floating more than 1 m above
+//! any surface is flagged here instead of being silently relocated
+//! by the snap to whatever surface tops its column.
+//!
 //! Complexity: let `N` be the voxel count and `S` the spawn count. Spawn
 //! checks are `O(S)` with small constants, the border / no-grapple / floating
 //! scans are `O(N)`, and reachability is two 6-neighbourhood BFS floods
@@ -59,6 +71,9 @@ pub enum MapIssueKind {
     SpawnNoGround,
     SpawnLowHeadroom,
     SpawnInsideSolid,
+    LootOutOfBounds,
+    LootInsideSolid,
+    LootNoGround,
     BorderOpen,
     ExcessNoGrapple,
     SparseGrappleAnchors,
@@ -523,6 +538,83 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
     issues
 }
 
+/// Validate authored loot points (pickup positions, world metres)
+/// against `grid`. Mirrors the per-spawn checks in [`validate_map`]
+/// with two deliberate differences: there is no headroom check (loot
+/// is a small pickup, not a capsule) and no grapple-anchor coverage.
+/// Per point, in order: out-of-bounds cell → [`MapIssueKind::LootOutOfBounds`];
+/// solid cell → [`MapIssueKind::LootInsideSolid`] (ground check skipped
+/// for that point); no in-grid solid within [`SPAWN_GROUND_SEARCH_VOXELS`]
+/// voxels below → [`MapIssueKind::LootNoGround`] (the implicit `y < 0`
+/// world floor does not count, as for spawns). Messages carry the loot
+/// index and position/cell like the spawn messages.
+///
+/// The points are checked as authored, before the server snap
+/// re-derives Y from the column top surface + 0.5 m: a correctly
+/// snapped point's top solid is 3 voxels below its cell, inside the
+/// search depth, so snapped authorship passes while inside-solid /
+/// out-of-bounds / floating placement errors surface at validation
+/// time instead of being silently relocated by the snap.
+pub fn validate_loot_points(grid: &VoxelGrid, loot: &[Vec3]) -> Vec<MapIssue> {
+    let mut issues: Vec<MapIssue> = Vec::new();
+    let dims = grid.dims;
+    for (i, point) in loot.iter().enumerate() {
+        let cell = VoxelGrid::world_to_voxel(*point);
+        if !in_bounds(grid, cell) {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::LootOutOfBounds,
+                voxel: Some(cell),
+                message: format!(
+                    "loot {i} at {point:?} (cell {cell:?}) is outside grid dims {dims:?}"
+                ),
+            });
+            continue;
+        }
+        if is_solid(grid, cell) {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::LootInsideSolid,
+                voxel: Some(cell),
+                message: format!("loot {i} at {point:?} (cell {cell:?}) is inside a solid voxel"),
+            });
+            continue; // ground check would only cascade from this
+        }
+        let has_ground = (1..=SPAWN_GROUND_SEARCH_VOXELS).any(|dy| {
+            let y = cell.y - dy;
+            y >= 0 && is_solid(grid, IVec3::new(cell.x, y, cell.z))
+        });
+        if !has_ground {
+            issues.push(MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::LootNoGround,
+                voxel: Some(cell),
+                message: format!(
+                    "loot {i} at {point:?} (cell {cell:?}) has no solid voxel within \
+                     {SPAWN_GROUND_SEARCH_VOXELS} voxels below it"
+                ),
+            });
+        }
+    }
+    issues
+}
+
+/// [`validate_map`] plus [`validate_loot_points`]: spawn/structure
+/// issues first (in `validate_map` order), loot issues appended after.
+/// [`validate_map`]'s signature is unchanged for loot-less callers
+/// (the dump path, generated-mode `--active` kinds); an empty `loot`
+/// slice makes this exactly [`validate_map`].
+pub fn validate_map_with_loot(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+    loot: &[Vec3],
+    cfg: &MapValidationConfig,
+) -> Vec<MapIssue> {
+    let mut issues = validate_map(grid, spawns, cfg);
+    issues.extend(validate_loot_points(grid, loot));
+    issues
+}
+
 /// Convert BRMP spawn points (`[f32; 3]` metres) to the feet-position
 /// `Vec3`s [`validate_map`] expects.
 fn map_data_spawns(data: &MapData) -> Vec<Vec3> {
@@ -532,17 +624,33 @@ fn map_data_spawns(data: &MapData) -> Vec<Vec3> {
         .collect()
 }
 
+/// Convert BRMP loot points (`[f32; 3]` metres) to the pickup-position
+/// `Vec3`s [`validate_loot_points`] expects (mirrors [`map_data_spawns`]).
+fn map_data_loot(data: &MapData) -> Vec<Vec3> {
+    data.loot_points
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect()
+}
+
 /// Validate a BRMP [`MapData`] without any filesystem access: convert it
-/// with [`MapData::to_grid`] and run [`validate_map`] with its embedded
-/// spawn points. Returns the [`MapFormatError`] from `to_grid` when the
-/// `MapData` itself is inconsistent with its dims (bad lengths/palette);
-/// data produced by [`shared::map_format::decode_map`] always converts.
+/// with [`MapData::to_grid`] and run [`validate_map_with_loot`] with its
+/// embedded spawn and loot points (spawn/structure issues first, loot
+/// issues appended after). Returns the [`MapFormatError`] from `to_grid`
+/// when the `MapData` itself is inconsistent with its dims (bad
+/// lengths/palette); data produced by [`shared::map_format::decode_map`]
+/// always converts.
 pub fn validate_map_data(
     data: &MapData,
     cfg: &MapValidationConfig,
 ) -> Result<Vec<MapIssue>, MapFormatError> {
     let grid = data.to_grid()?;
-    Ok(validate_map(&grid, &map_data_spawns(data), cfg))
+    Ok(validate_map_with_loot(
+        &grid,
+        &map_data_spawns(data),
+        &map_data_loot(data),
+        cfg,
+    ))
 }
 
 /// Environment variable opting shipped-map startups into strict
@@ -628,8 +736,9 @@ usage: tools mapcheck [--json] [--active [fixed|procedural|large400|active]] <du
               file (kind defaults to `active`, i.e. BR_MAP selection);
               spawns come from the shared spawn API
               (`shared::voxel::spawn_points_on_grid`; under
-              BR_MAP_FILE, `active` uses the file's embedded spawns
-              via `shared::voxel::build_active_map_with_spawns`)
+              BR_MAP_FILE, `active` uses the file's embedded spawns and
+              loot via the single-load
+              `shared::voxel::build_active_map_with_spawns_and_loot`)
 
 Validate a voxel map. Prints issues grouped by severity, or one JSON
 object with `--json` (exit codes unchanged; usage/IO/format errors
@@ -640,11 +749,14 @@ Exit code: 0 = no errors (warnings allowed), 1 = at least one error,
 Input format is auto-detected: `.brmp` extension or BRMP magic bytes
 select the BRMP reader (`shared::map_format`), anything else is read as
 the dump format below. BRMP maps are validated with their embedded
-spawn points unless a spawnfile is given, which then overrides them.
+spawn points unless a spawnfile is given, which then overrides them;
+their embedded loot points are always validated (dump/generated modes
+embed none). Loot issues are appended after spawn/structure issues.
 
 With the dump format and no spawnfile the map is validated structurally
 only (border, no-grapple ratio, floating voxels): spawn checks and
-reachability are skipped and the output says so.
+reachability are skipped and the output says so. The dump path has no
+loot points to validate.
 
 Dump format (written by `tools vox <file.vox> [out.dump]`):
   little-endian i32 x, y, z (dims.x, dims.y, dims.z), then dims.x*dims.y*dims.z
@@ -866,8 +978,8 @@ pub fn active_spawn_count() -> usize {
 /// `Active` with a BRMP embedded set (`Some`, BR_MAP_FILE selected)
 /// uses that set as authored, mirroring `build_active_map`
 /// precedence — pass the set from the shared single-load
-/// construction ([`shared::voxel::build_active_map_with_spawns`], see
-/// [`active_map_and_spawns`]); without it (`None`) it resolves by the
+/// construction ([`shared::voxel::build_active_map_with_spawns_and_loot`],
+/// see [`active_map_and_spawns_and_loot`]); without it (`None`) it resolves by the
 /// current BR_MAP env flags (`shared::voxel::active_map_kind`)
 /// through the same shared call. `Some(&[])` (a BRMP file embedding
 /// no spawns) yields no spawns: structure-only validation, exactly
@@ -917,18 +1029,41 @@ pub fn active_json_source(
 /// still skips above 64M cells.
 ///
 /// `Active` goes through the shared single-load construction
-/// ([`shared::voxel::build_active_map_with_spawns`]): under
-/// `BR_MAP_FILE` the grid and its embedded spawn set come from that
-/// one load — the same authored set server joins and startup
-/// validation use — with no second file reload here (an invalid
-/// file panics inside the shared seam, matching `build_active_map`).
-/// Other kinds keep the [`crate::mapbench::build_map`] construction.
+/// ([`shared::voxel::build_active_map_with_spawns_and_loot`], see
+/// [`active_map_and_spawns_and_loot`]): under `BR_MAP_FILE` the grid
+/// and its embedded spawn set come from that one load — the same
+/// authored set server joins and startup validation use — with no
+/// second file reload here (an invalid file panics inside the shared
+/// seam, matching `build_active_map`). Other kinds keep the
+/// [`crate::mapbench::build_map`] construction. This spawns-only
+/// wrapper discards the embedded loot list; the `--active` CLI uses
+/// [`active_map_and_spawns_and_loot`] so loot validation runs over
+/// the same single load.
 pub fn active_map_and_spawns(
     kind: crate::mapbench::MapKind,
 ) -> (VoxelGrid, Vec<Vec3>, bool, String) {
+    let (grid, spawns, _loot, structure_only, source) =
+        active_map_and_spawns_and_loot(kind);
+    (grid, spawns, structure_only, source)
+}
+
+/// [`active_map_and_spawns`] plus the embedded loot list, from the
+/// same single shared construction
+/// ([`shared::voxel::build_active_map_with_spawns_and_loot`]). Returns
+/// (grid, spawns, loot, structure_only, source label). Under
+/// `BR_MAP_FILE` the spawns and loot validated here are the file's
+/// authored embedded sets from that one load — the same loot the
+/// server will consume (snapped there) — with no second file reload.
+/// Generated kinds embed no loot (the seam returns an empty list,
+/// exactly as the server's derived-loot modes require), so loot
+/// validation is a no-op there.
+pub fn active_map_and_spawns_and_loot(
+    kind: crate::mapbench::MapKind,
+) -> (VoxelGrid, Vec<Vec3>, Vec<Vec3>, bool, String) {
     match kind {
         crate::mapbench::MapKind::Active => {
-            let (grid, embedded) = shared::voxel::build_active_map_with_spawns();
+            let (grid, embedded, loot) =
+                shared::voxel::build_active_map_with_spawns_and_loot();
             let source = crate::mapbench::active_source_label(
                 shared::brmp_map_path().as_deref(),
                 shared::large_map_enabled(),
@@ -941,13 +1076,13 @@ pub fn active_map_and_spawns(
             };
             let spawns = active_spawns_for(kind, &grid, brmp_embedded);
             let structure_only = spawns.is_empty();
-            (grid, spawns, structure_only, source)
+            (grid, spawns, loot, structure_only, source)
         }
         _ => {
             let built = crate::mapbench::build_map(kind);
             let spawns = active_spawns_for(kind, &built.grid, None);
             let structure_only = spawns.is_empty();
-            (built.grid, spawns, structure_only, built.source)
+            (built.grid, spawns, Vec::new(), structure_only, built.source)
         }
     }
 }
@@ -1029,10 +1164,12 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         };
-        let (grid, spawns, structure_only, source) = active_map_and_spawns(kind);
-        let issues = validate_map(
+        let (grid, spawns, loot, structure_only, source) =
+            active_map_and_spawns_and_loot(kind);
+        let issues = validate_map_with_loot(
             &grid,
             &spawns,
+            &loot,
             &MapValidationConfig::default(),
         );
         let errors: Vec<&MapIssue> = issues
@@ -1063,10 +1200,11 @@ pub fn run_cli(args: &[String]) -> i32 {
             return if errors.is_empty() { 0 } else { 1 };
         }
         println!(
-            "mapcheck: active {} ({source}) dims={:?} spawns={}",
+            "mapcheck: active {} ({source}) dims={:?} spawns={} loot={}",
             kind.label(),
             grid.dims,
-            spawns.len()
+            spawns.len(),
+            loot.len()
         );
         if structure_only {
             println!(
@@ -1152,6 +1290,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         },
+        // A spawnfile overrides the embedded spawns only; the file's
+        // embedded loot is still validated (the server consumes it
+        // regardless of any mapcheck spawnfile).
+        (Some(md), true) => validate_map_with_loot(&grid, &spawns, &map_data_loot(md), &cfg),
         _ => validate_map(&grid, &spawns, &cfg),
     };
     let errors: Vec<&MapIssue> = issues
@@ -1180,10 +1322,11 @@ pub fn run_cli(args: &[String]) -> i32 {
 
     if let Some(md) = &brmp_data {
         println!(
-            "mapcheck: BRMP source {dump_path} name={:?} dims={:?} spawns={}",
+            "mapcheck: BRMP source {dump_path} name={:?} dims={:?} spawns={} loot={}",
             md.name,
             md.dims,
-            spawns.len()
+            spawns.len(),
+            md.loot_points.len()
         );
         if spawnfile_given {
             println!("note: spawnfile given; its spawns override the BRMP embedded spawns");
@@ -1543,6 +1686,85 @@ mod tests {
             kinds(&issues).contains(&MapIssueKind::SpawnOutOfBounds),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn loot_inside_solid_is_error() {
+        let g = arena();
+        let issues = validate_loot_points(&g, &[spawn_at(IVec3::new(0, 1, 8))]);
+        assert_eq!(kinds(&issues), vec![MapIssueKind::LootInsideSolid], "{issues:?}");
+        assert_eq!(issues[0].severity, Severity::Error);
+        assert_eq!(issues[0].voxel, Some(IVec3::new(0, 1, 8)));
+        assert!(issues[0].message.contains("loot 0"), "{}", issues[0].message);
+    }
+
+    #[test]
+    fn loot_floating_without_ground_is_error() {
+        let g = arena();
+        // Loot cell y=12: nearest solid below (floor y=0) is 12 voxels
+        // down, beyond SPAWN_GROUND_SEARCH_VOXELS=4.
+        let issues = validate_loot_points(&g, &[spawn_at(IVec3::new(8, 12, 8))]);
+        assert_eq!(kinds(&issues), vec![MapIssueKind::LootNoGround], "{issues:?}");
+        assert_eq!(issues[0].severity, Severity::Error);
+        assert_eq!(issues[0].voxel, Some(IVec3::new(8, 12, 8)));
+        assert!(issues[0].message.contains("loot 0"), "{}", issues[0].message);
+    }
+
+    #[test]
+    fn loot_out_of_bounds_is_error() {
+        let g = arena();
+        let issues = validate_loot_points(&g, &[Vec3::new(-10.0, 1.0, 2.0)]);
+        assert_eq!(
+            kinds(&issues),
+            vec![MapIssueKind::LootOutOfBounds],
+            "{issues:?}"
+        );
+        assert_eq!(issues[0].severity, Severity::Error);
+        assert_eq!(
+            issues[0].voxel,
+            Some(VoxelGrid::world_to_voxel(Vec3::new(-10.0, 1.0, 2.0)))
+        );
+    }
+
+    #[test]
+    fn correctly_snapped_loot_passes_and_has_no_headroom_check() {
+        // Arena floor is solid at y=0 (surface top 0.25 m); the server
+        // snap (`snap_loot_to_grid`) places loot at surface + 0.5 m =
+        // 0.75 m, whose cell (y=3) is 3 voxels above the top solid —
+        // within SPAWN_GROUND_SEARCH_VOXELS=4, so snapped loot is clean.
+        let mut g = arena();
+        let snapped = [
+            Vec3::new(2.125, 0.75, 2.125),
+            Vec3::new(2.125, 0.375, 2.125), // cell-centre authorship (y=1)
+        ];
+        assert_eq!(
+            validate_loot_points(&g, &snapped),
+            Vec::new(),
+            "snapped loot must be clean"
+        );
+        // No headroom check for loot (small pickup, not a capsule): a
+        // solid 2 voxels above the loot cell does not flag it, unlike
+        // SpawnLowHeadroom for a spawn at the same cell.
+        g.set(IVec3::new(8, 3, 8), 1);
+        assert_eq!(
+            validate_loot_points(&g, &[spawn_at(IVec3::new(8, 1, 8))]),
+            Vec::new(),
+            "loot under a low ceiling must not flag headroom"
+        );
+    }
+
+    #[test]
+    fn validate_map_with_loot_empty_loot_matches_validate_map() {
+        // Generated/dump modes embed no loot: the loot-appending helper
+        // must be exactly validate_map there (pins unchanged).
+        let g = arena();
+        let spawns = [spawn_at(IVec3::new(8, 1, 8))];
+        let cfg = MapValidationConfig::default();
+        assert_eq!(
+            validate_map_with_loot(&g, &spawns, &[], &cfg),
+            validate_map(&g, &spawns, &cfg)
+        );
+        assert_eq!(validate_loot_points(&g, &[]), Vec::new());
     }
 
     #[test]
@@ -2008,6 +2230,100 @@ mod tests {
     }
 
     #[test]
+    fn validate_map_data_bad_loot_appended_after_spawn_issues() {
+        // BRMP round-trip: embedded bad spawn (inside the arena wall)
+        // and embedded bad loot (floating 12 voxels over the floor).
+        // Both must be reported, loot kinds strictly after every
+        // spawn/structure kind (documented ordering), and the outcome
+        // must survive encode -> decode (cm quantization must not move
+        // either point out of its offending cell).
+        let g = arena();
+        let wall_spawn = spawn_at(IVec3::new(0, 1, 8));
+        let floating_loot = spawn_at(IVec3::new(8, 12, 8));
+        let mut data = shared::map_format::MapData::from_grid(
+            &g,
+            "arena-bad-loot",
+            test_palette(),
+            vec![[wall_spawn.x, wall_spawn.y, wall_spawn.z]],
+        );
+        data.loot_points = vec![[floating_loot.x, floating_loot.y, floating_loot.z]];
+
+        let direct = validate_map_data(&data, &MapValidationConfig::default()).unwrap();
+        let spawn_pos = direct
+            .iter()
+            .position(|i| i.kind == MapIssueKind::SpawnInsideSolid)
+            .expect("embedded bad spawn must be caught");
+        let loot_pos = direct
+            .iter()
+            .position(|i| i.kind == MapIssueKind::LootNoGround)
+            .expect("embedded bad loot must be caught");
+        assert!(
+            loot_pos > spawn_pos,
+            "loot issues must follow spawn/structure issues: {direct:?}"
+        );
+        assert!(
+            direct[loot_pos..]
+                .iter()
+                .all(|i| matches!(
+                    i.kind,
+                    MapIssueKind::LootOutOfBounds
+                        | MapIssueKind::LootInsideSolid
+                        | MapIssueKind::LootNoGround
+                )),
+            "loot issues must be a suffix: {direct:?}"
+        );
+        assert_eq!(direct[loot_pos].severity, Severity::Error);
+        assert!(
+            direct[loot_pos].message.contains("loot 0"),
+            "{}",
+            direct[loot_pos].message
+        );
+
+        let bytes = shared::map_format::encode_map(&data);
+        let decoded = shared::map_format::decode_map(&bytes).unwrap();
+        assert_eq!(decoded.loot_points.len(), 1);
+        let round_tripped =
+            validate_map_data(&decoded, &MapValidationConfig::default()).unwrap();
+        assert_eq!(kinds(&round_tripped), kinds(&direct), "{round_tripped:?}");
+
+        // Empty embedded loot (from_grid default) changes nothing: the
+        // BRMP outcome is exactly validate_map over the same spawns.
+        let mut clean_loot = data.clone();
+        clean_loot.loot_points = vec![[2.125, 0.75, 2.125]]; // snapped on floor
+        let with_good_loot =
+            validate_map_data(&clean_loot, &MapValidationConfig::default()).unwrap();
+        assert!(
+            !kinds(&with_good_loot).iter().any(|k| matches!(
+                k,
+                MapIssueKind::LootOutOfBounds
+                    | MapIssueKind::LootInsideSolid
+                    | MapIssueKind::LootNoGround
+            )),
+            "snapped embedded loot must be clean: {with_good_loot:?}"
+        );
+    }
+
+    #[test]
+    fn active_map_and_spawns_and_loot_generated_kinds_have_empty_loot() {
+        // Generated kinds embed no loot: the extended --active builder
+        // returns an empty loot list and the same spawns/grid as the
+        // spawns-only wrapper, so validate_map_with_loot over it is the
+        // pinned clean procedural outcome.
+        let (grid, spawns, loot, structure_only, _source) =
+            active_map_and_spawns_and_loot(crate::mapbench::MapKind::Procedural);
+        assert!(!structure_only);
+        assert_eq!(spawns.len(), 20);
+        assert_eq!(loot, Vec::new(), "generated modes embed no loot");
+        let issues = validate_map_with_loot(
+            &grid,
+            &spawns,
+            &loot,
+            &MapValidationConfig::default(),
+        );
+        assert_eq!(issues, Vec::new(), "{issues:?}");
+    }
+
+    #[test]
     fn dump_round_trip_and_spawnfile_parse() {
         let g = arena();
         let back = parse_dump_bytes(&dump_bytes(&g)).unwrap();
@@ -2079,6 +2395,7 @@ mod tests {
         let good_bin = dir.join(format!("{stamp}-good.bin"));
         let bad_brmp = dir.join(format!("{stamp}-bad.brmp"));
         let bad_spawn_brmp = dir.join(format!("{stamp}-badspawn.brmp"));
+        let bad_loot_brmp = dir.join(format!("{stamp}-badloot.brmp"));
         let corrupt_brmp = dir.join(format!("{stamp}-corrupt.brmp"));
         let spawnfile = dir.join(format!("{stamp}-spawns.txt"));
 
@@ -2119,6 +2436,25 @@ mod tests {
             shared::map_format::encode_map(&bad_spawn_data),
         )
         .unwrap();
+
+        // Good embedded spawn but embedded loot inside a wall solid:
+        // loot validation must fail the CLI (exit 1) even though the
+        // spawn/structure are clean, and even when a good spawnfile
+        // overrides the spawns (the server consumes embedded loot
+        // regardless of a mapcheck spawnfile).
+        let wall_loot = spawn_at(IVec3::new(0, 1, 8));
+        let mut bad_loot_data = shared::map_format::MapData::from_grid(
+            &arena(),
+            "arena-brmp-bad-loot",
+            test_palette(),
+            vec![good_spawn],
+        );
+        bad_loot_data.loot_points = vec![[wall_loot.x, wall_loot.y, wall_loot.z]];
+        std::fs::write(
+            &bad_loot_brmp,
+            shared::map_format::encode_map(&bad_loot_data),
+        )
+        .unwrap();
         std::fs::write(&corrupt_brmp, &good_bytes[..10]).unwrap();
         std::fs::write(&spawnfile, "2.125 0.375 2.125\n").unwrap();
 
@@ -2128,8 +2464,12 @@ mod tests {
         assert_eq!(run_cli(&[s(&good_bin)]), 0);
         assert_eq!(run_cli(&[s(&bad_brmp)]), 1);
         assert_eq!(run_cli(&[s(&bad_spawn_brmp)]), 1);
+        // Embedded bad loot fails validation (LootInsideSolid).
+        assert_eq!(run_cli(&[s(&bad_loot_brmp)]), 1);
         // Explicit spawnfile overrides the embedded spawns.
         assert_eq!(run_cli(&[s(&bad_spawn_brmp), s(&spawnfile)]), 0);
+        // ...but does not excuse embedded bad loot.
+        assert_eq!(run_cli(&[s(&bad_loot_brmp), s(&spawnfile)]), 1);
         // Truncated BRMP is a format error (2), not a validation failure.
         assert_eq!(run_cli(&[s(&corrupt_brmp)]), 2);
 
@@ -2138,6 +2478,7 @@ mod tests {
             &good_bin,
             &bad_brmp,
             &bad_spawn_brmp,
+            &bad_loot_brmp,
             &corrupt_brmp,
             &spawnfile,
         ] {

@@ -75,11 +75,33 @@ A spawn `Vec3` is a **feet position** in metres
 | `SpawnInsideSolid` | Error | Feet cell is solid (ground/headroom skipped for that spawn) |
 | `SpawnNoGround` | Error | No in-grid solid within 4 voxels (1 m) below the feet cell; the implicit `y < 0` world floor does not count, so maps validate standalone |
 | `SpawnLowHeadroom` | Error | Solid within the first 8 voxels (2 m; capsule is 1.8 m) from the feet cell upward; cells above the grid top are open sky |
+| `LootOutOfBounds` | Error | Loot cell (`world_to_voxel` of the authored point) outside `[0, dims)` |
+| `LootInsideSolid` | Error | Loot cell is solid (ground check skipped for that point) |
+| `LootNoGround` | Error | No in-grid solid within 4 voxels (1 m) below the loot cell; the implicit `y < 0` world floor does not count, so maps validate standalone |
 | `BorderOpen` | Error | Every perimeter column solid for all `y in [0, min(border_wall_voxels, dims.y))` — continuous wall stack from `y=0` (default 8 voxels = 2 m, configurable per-map via `MapValidationConfig::border_wall_voxels`; 0 or negative clamps to 0 and effectively disables the height requirement, `check_border: false` is the explicit off switch); one summarised issue |
 | `ExcessNoGrapple` | Warning | No-grapple solids / all solids > 0.5 (global ratio only) |
 | `SparseGrappleAnchors` | Warning | Per spawn: exposed grappleable solids within `grapple_range_m` (default 25 m) of the feet cell that are raycast-reachable from eye height (feet + 1.62 m; first DDA hit must be the anchor) < `min_grapple_anchors_per_spawn` (default 100, counting stops there). Grapple arcs/mantle not modelled; skipped for non-positive/non-finite range, a zero minimum, or grids above 64M cells (shared guard with reachability) |
 | `UnreachableVoid` | Warning | Non-solid cells reached by neither the 6-neighbourhood BFS from the first spawn nor a BFS from boundary cells (fully enclosed air); one summarised issue. Skipped with a warning above 64M cells |
 | `FloatingVoxel` | Warning | Columns whose lowest solid is above `y=0`; one summarised issue (heuristic — intended floating platforms false-positive) |
+
+Loot checks mirror the spawn ground/bounds/solid checks per authored
+point, with **no headroom check** (loot is a small pickup, not a
+1.8 m capsule) and no grapple coverage. They apply only where
+embedded loot exists — the BRMP paths (`validate_map_data`,
+`mapcheck <file.brmp>`, and `--active` under `BR_MAP_FILE`, the latter
+via the single-load `build_active_map_with_spawns_and_loot`); the dump
+path and generated `--active` kinds have no embedded loot and are
+unchanged. Loot issues are appended after all spawn/structure issues
+(`validate_map_with_loot`; `validate_map`'s signature is unchanged).
+Points are validated **as authored**, before the server snap
+(`snap_loot_to_grid` re-derives Y from the column top surface + 0.5 m,
+discarding authored Y): a correctly snapped authored point's top
+solid sits 3 voxels below its cell, inside the 4-voxel search, so
+snapped authorship passes, while a point authored inside solid,
+outside the grid, or floating >1 m above any surface is flagged at
+mapcheck time instead of being silently relocated by the snap to
+whatever surface tops its column (roof, wall top, or the floor below a
+missing platform).
 
 Complexity `O(N)` scans/floods over `N` cells, `O(S)` spawn checks.
 Reachability is voxel-air connectivity, **not** capsule pathing: a
@@ -142,19 +164,23 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   the identity on the remapped procedural grid, whose solid set is
   unchanged by the palette remap), large400 uses the shared wide
   centre-spiral spawns; under `BR_MAP_FILE`, `active` uses
-  the BRMP's embedded spawn points from the shared single-load
-  construction (`shared::voxel::build_active_map_with_spawns` — the
-  same authored set the server joins and startup validation use,
-  unrounded by any snap, exactly as the `mapcheck <file.brmp>` path
-  below validates them; an embedded-empty file stays
-  structure-only here). Combinable with `--json` (source
+  the BRMP's embedded spawn and loot points from the shared
+  single-load construction
+  (`shared::voxel::build_active_map_with_spawns_and_loot` — the
+  same authored sets the server joins/startup-validates and places
+  loot from, unrounded by any snap, exactly as the
+  `mapcheck <file.brmp>` path below validates them; loot issues are
+  appended after spawn/structure issues, and an embedded-empty file
+  stays structure-only here). Combinable with `--json` (source
   label `active:<kind>`, or `active:brmp:<path>` under `BR_MAP_FILE`);
   exit codes unchanged.
 - Spawnfile format (tools CLI interim; BRMP embedded spawns are
   preferred for BRMP inputs): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
-  non-`#` line. In-process callers should prefer passing the server's
-  spawn list directly to `validate_map`.
+  non-`#` line. A spawnfile overrides only the embedded spawns; BRMP
+  embedded loot is still validated. In-process callers should prefer
+  passing the server's spawn list directly to `validate_map` (or
+  `validate_map_with_loot` where embedded loot exists).
 
 ## Remaining gaps (milestone 0B)
 
@@ -205,9 +231,16 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    the column surface + 0.5 m like derived snapped loot, weapons
    cycled catalog-minus-starter exactly as derived loot); a file
    embedding none, and all generated modes, keep the derived grid
-   loot unchanged. Loot points are not spawn-validated by
-   `mapcheck` (only the format's finite-coordinate check covers
-   them).
+   loot unchanged. Loot points are validated by `mapcheck` on the
+   BRMP paths (`validate_map_data`, `mapcheck <file.brmp>`, and
+   `--active` under `BR_MAP_FILE` via the same single-load seam):
+   per authored point, out-of-bounds / inside-solid / no-ground
+   within 4 voxels below are errors (`LootOutOfBounds` /
+   `LootInsideSolid` / `LootNoGround`, no headroom check), appended
+   after spawn/structure issues; generated modes and the dump path
+   embed no loot, so they are unchanged. This is an authoring gate
+   on the points as authored — the runtime snap still re-derives Y
+   from the column top surface (see Validation rules).
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.
