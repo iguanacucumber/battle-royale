@@ -113,6 +113,27 @@ Consistent with the earlier AA spot checks (SMAA ~6.1 ms). This is
 dev-hardware evidence only — the table below stays UNKNOWN until run
 on UHD 620-class hardware with the script above.
 
+## Headless map stats (`mapbench`, PR #25) — 2026-12-11
+
+`cargo run -p tools -- mapbench [fixed|procedural]` measures map
+geometry without a GPU: nonempty voxels/chunks, exact exposed-face
+count (6-neighbourhood — the naive mesher's face count), estimated
+draw calls (1 per nonempty chunk, the current renderer's rule), and
+BRMP encoded size. Reproduced by the integrator on the dev machine
+(this is geometry accounting, not frame-time evidence):
+
+| Map | Dims | Est. draw calls | Exposed faces | BRMP bytes |
+|---|---|---|---|---|
+| fixed (`build_test_map`) | 256×40×256 (64×10×64 m) | 64 | 153,708 | 364,749 |
+| procedural (`BR_MAP=procedural`) | 256×48×256 (64×12×64 m) | 97 | 239,018 | 695,545 |
+
+Caveats: greedy meshing emits far fewer triangles than the naive
+face count (client `mesh_chunk` is the truth); draw calls here are
+spawned-chunk counts before any culling/streaming, so per-frame
+counts at spawn view will be lower. Both maps are 64 m wide — these
+numbers say nothing yet about the 400×400 m / <1500-draw-call budget
+below, which needs a full-size map plus chunk streaming/LOD.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |
