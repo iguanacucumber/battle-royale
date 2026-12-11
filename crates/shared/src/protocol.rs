@@ -1409,6 +1409,16 @@ mod tests {
     }
 
     #[test]
+    fn loot_spawn_empty_exact_bytes() {
+        // Reliable(LootSpawn): server tag + Reliable variant (4) +
+        // LootSpawn variant (14) + empty items vec len = [2, 4, 14, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::LootSpawn { items: vec![] });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 14, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
