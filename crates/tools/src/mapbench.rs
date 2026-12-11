@@ -46,10 +46,11 @@
 //!   chunk streaming load/unload/LOD state machine (see the stream-sim
 //!   section below; tools cannot import the client crate, so the
 //!   `chunk_stream.rs` formulas are mirrored by hand with citations).
-//!   `--stream-sim-path circle` (implying `--stream-sim`) swaps the
-//!   default centre-row straight camera path for a closed circular
-//!   loop; with the flag absent the straight outputs (text, JSON and
-//!   footers) are byte-identical to before. The positional sim needs
+//!   `--stream-sim-path circle|diagonal` (implying `--stream-sim`)
+//!   swaps the default centre-row straight camera path for a closed
+//!   circular loop or the main-diagonal walk; with the flag absent
+//!   the straight outputs (text, JSON and footers) are byte-identical
+//!   to before. The positional sim needs
 //!   only grid dims, but the nonempty-aware
 //!   bound (managed ∩ nonempty — the client spawns only mesh-nonempty
 //!   chunks) needs the nonempty chunk coords, so `fixed`/`procedural`
@@ -81,7 +82,7 @@ use shared::{
 pub const BRMP_NAME: &str = "mapbench";
 
 pub const USAGE: &str = "\
-usage: tools mapbench [--json] [--chunks|--stream-sim [--stream-sim-path circle|straight]] [active|fixed|procedural|large400|all]
+usage: tools mapbench [--json] [--chunks|--stream-sim [--stream-sim-path circle|diagonal|straight]] [active|fixed|procedural|large400|all]
   --chunks    list per-chunk stats (coord, nonempty voxels, exposed
               faces) for one map kind instead of the totals report;
               cannot combine with `all` or `--stream-sim`
@@ -94,7 +95,7 @@ usage: tools mapbench [--json] [--chunks|--stream-sim [--stream-sim-path circle|
               grid for it, while explicit `large400` stays grid-free
               (dims from LARGE_MAP_DIMS, nonempty truth from a
               voxel_at scan — no ~246 MB grid built)
-  --stream-sim-path <circle|straight>
+  --stream-sim-path <circle|diagonal|straight>
               camera path for `--stream-sim` (implies `--stream-sim`;
               unknown/missing value is a usage error, exit 2). Default
               `straight` (centre-row walk) when absent, with
@@ -102,9 +103,14 @@ usage: tools mapbench [--json] [--chunks|--stream-sim [--stream-sim-path circle|
               of ceil(2*pi*R) steps at 1-chunk arc spacing, R =
               min(load_radius_chunks from the mirrored 150 m config
               (=19), (min(chunks_x, chunks_z)-1)/2); grids too small
-              for R >= 1 degenerate to a single centre step. With
-              `--json` the summary gains `\"path\": \"circle\"` (or
-              `\"straight\"` when the flag is given explicitly)
+              for R >= 1 degenerate to a single centre step.
+              `diagonal` walks the main diagonal from (0, centre_y, 0)
+              to (chunks_x-1, centre_y, chunks_z-1) in
+              max(chunks_x, chunks_z) single-chunk steps (each step
+              advances x and z together, rounded to the chunk grid;
+              a 1x1 chunk grid is a single step). With `--json` the
+              summary gains `\"path\": \"circle\"` (or `\"diagonal\"`,
+              or `\"straight\"` when given explicitly)
   active      shared::build_active_map() (default; honors BR_MAP_FILE, \
 then BR_MAP=large400/procedural, else the fixed test map)
   fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
@@ -753,8 +759,8 @@ pub fn render_json_array(objects: &[String]) -> String {
 //
 // Camera paths are sim inputs, not client behaviour, so they are not
 // mirrored from the client — but every constant they reuse is:
-// the straight path's centre y/z and the circle path's centre y are
-// `stream_sim_chunk_coord_of` of the world centre (client
+// the straight path's centre y/z and the circle/diagonal paths'
+// centre y are `stream_sim_chunk_coord_of` of the world centre (client
 // `chunk_coord_of`, lines 291-298, via [`stream_sim_centre_chunk`]),
 // and the circle radius is capped by the mirrored config's
 // `load_radius_chunks` (`config_for_view_distance`, client lines
@@ -1275,7 +1281,8 @@ pub fn simulate_stream_path(
 
 /// Camera path sampled by `--stream-sim` (`--stream-sim-path`).
 /// `Straight` is the original centre-row walk and the default when
-/// the flag is absent; `Circle` is the closed-loop walk below.
+/// the flag is absent; `Circle` is the closed-loop walk and
+/// `Diagonal` the main-diagonal walk below.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StreamSimPathKind {
     /// Centre-row walk along +x ([`stream_sim_camera_path`]).
@@ -1283,14 +1290,17 @@ pub enum StreamSimPathKind {
     Straight,
     /// Closed circular loop ([`stream_sim_circle_path_chunks`]).
     Circle,
+    /// Main-diagonal walk ([`stream_sim_diagonal_path_chunks`]).
+    Diagonal,
 }
 
 impl StreamSimPathKind {
-    /// CLI / JSON label (`straight` / `circle`).
+    /// CLI / JSON label (`straight` / `circle` / `diagonal`).
     pub fn label(self) -> &'static str {
         match self {
             StreamSimPathKind::Straight => "straight",
             StreamSimPathKind::Circle => "circle",
+            StreamSimPathKind::Diagonal => "diagonal",
         }
     }
 
@@ -1299,6 +1309,7 @@ impl StreamSimPathKind {
         match s {
             "straight" => Some(StreamSimPathKind::Straight),
             "circle" => Some(StreamSimPathKind::Circle),
+            "diagonal" => Some(StreamSimPathKind::Diagonal),
             _ => None,
         }
     }
@@ -1437,10 +1448,59 @@ pub fn stream_sim_circle_path_chunks(grid_dims: IVec3, radius_chunks: i32) -> Ve
         .collect()
 }
 
+/// Main-diagonal camera path over `grid_dims`: the camera chunk
+/// walks from `(0, centre_y, 0)` to `(chunks_x - 1, centre_y,
+/// chunks_z - 1)` in single-chunk steps advancing x and z together.
+/// `centre_y` mirrors the straight/circle centre-row height
+/// ([`stream_sim_centre_chunk`].y, the world-centre chunk via the
+/// [`stream_sim_chunk_coord_of`] mirror of the client's
+/// `chunk_coord_of`), so LOD band distances stay comparable across
+/// paths on the same map. Pure and deterministic (integer
+/// arithmetic, no env).
+///
+/// Step formula (Bresenham-style rounding): with
+/// `steps = max(chunks_x, chunks_z)`, step `i` (`0 <= i < steps`) is
+/// at `x = round(i * (chunks_x - 1) / (steps - 1))` and
+/// `z = round(i * (chunks_z - 1) / (steps - 1))`, rounding half up,
+/// computed in integers as `(2*numerator + denom) / (2*denom)` with
+/// `numerator = i * (extent - 1)` and `denom = steps - 1`. The axis
+/// attaining `steps` therefore advances by exactly 1 per step
+/// (`x = i` when `chunks_x >= chunks_z`), the other by 0 or 1, so
+/// consecutive steps differ by at most 1 chunk per axis, never
+/// repeat a chunk and never move backwards on either axis. Length
+/// is exactly `steps = max(chunks_x, chunks_z)`.
+///
+/// Degenerate cases: non-positive dims yield an empty path (as the
+/// straight/circle paths); a 1x1 chunk grid (`steps == 1`) yields
+/// the single step `(0, centre_y, 0)` — handled explicitly because
+/// the formula's `steps - 1` denominator would be zero.
+pub fn stream_sim_diagonal_path_chunks(grid_dims: IVec3) -> Vec<IVec3> {
+    let chunks = VoxelGrid::chunks_for_dims(grid_dims);
+    if chunks.x <= 0 || chunks.y <= 0 || chunks.z <= 0 {
+        return Vec::new();
+    }
+    let centre_y = stream_sim_centre_chunk(grid_dims, chunks).y;
+    let steps = chunks.x.max(chunks.z);
+    if steps == 1 {
+        return vec![IVec3::new(0, centre_y, 0)];
+    }
+    let denom = i64::from(steps - 1);
+    // Round half up of `i * (extent - 1) / denom` in integers:
+    // floor((2*numerator + denom) / (2*denom)) for numerator >= 0.
+    let coord = |i: i32, extent: i32| -> i32 {
+        let numerator = i64::from(i) * i64::from(extent - 1);
+        ((2 * numerator + denom) / (2 * denom)) as i32
+    };
+    (0..steps)
+        .map(|i| IVec3::new(coord(i, chunks.x), centre_y, coord(i, chunks.z)))
+        .collect()
+}
+
 /// Camera path for `path_kind` under `cfg`: straight is
 /// [`stream_sim_camera_path`] unchanged; circle derives its radius
 /// from `cfg` via [`stream_sim_circle_radius_chunks`] (single
-/// centre step when that radius is 0 on a tiny grid).
+/// centre step when that radius is 0 on a tiny grid); diagonal is
+/// [`stream_sim_diagonal_path_chunks`] and ignores `cfg`.
 pub fn stream_sim_camera_path_for_kind(
     grid_dims: IVec3,
     cfg: &StreamSimConfig,
@@ -1452,6 +1512,7 @@ pub fn stream_sim_camera_path_for_kind(
             grid_dims,
             stream_sim_circle_radius_chunks(grid_dims, cfg),
         ),
+        StreamSimPathKind::Diagonal => stream_sim_diagonal_path_chunks(grid_dims),
     }
 }
 
@@ -1523,21 +1584,23 @@ pub struct StreamSimGridReport {
     /// otherwise.
     pub nonempty_chunks: Option<u64>,
     /// Camera path actually walked (straight centre-row by default,
-    /// circle loop when [`StreamSimPathKind::Circle`] was selected).
+    /// circle loop when [`StreamSimPathKind::Circle`] was selected,
+    /// main diagonal when [`StreamSimPathKind::Diagonal`] was).
     pub path: Vec<IVec3>,
     /// Which camera path `path` is. `Straight` for the original
     /// builders ([`stream_sim_for_grid`] / [`stream_sim_for_dims`]).
     pub path_kind: StreamSimPathKind,
     /// Circle radius (chunks) when `path_kind` is `Circle`
     /// (`Some(0)` on the tiny-grid single-centre-step fallback);
-    /// `None` for straight.
+    /// `None` for straight and diagonal.
     pub path_radius_chunks: Option<i32>,
     /// Whether the caller selected the path explicitly (CLI
     /// `--stream-sim-path`, or the `*_with_path_kind` builders).
     /// Controls one legacy-compatibility detail in the JSON
     /// renderer: the additive summary `"path"` field is emitted only
-    /// when this is set (or the path is a circle), so output with the
-    /// flag absent stays byte-identical to the pre-circle shape.
+    /// when this is set (or the path is non-default: circle/diagonal),
+    /// so output with the flag absent stays byte-identical to the
+    /// pre-circle shape.
     pub path_explicit: bool,
     pub result: StreamSimResult,
 }
@@ -1556,7 +1619,7 @@ fn stream_sim_report_for_dims(
         * (chunks_dims.z.max(0) as u64);
     let path = stream_sim_camera_path_for_kind(grid_dims, cfg, path_kind);
     let path_radius_chunks = match path_kind {
-        StreamSimPathKind::Straight => None,
+        StreamSimPathKind::Straight | StreamSimPathKind::Diagonal => None,
         StreamSimPathKind::Circle => Some(stream_sim_circle_radius_chunks(grid_dims, cfg)),
     };
     let result = simulate_stream_path(&path, chunks_dims, cfg, nonempty);
@@ -1634,7 +1697,8 @@ pub fn stream_sim_for_dims(grid_dims: IVec3, cfg: &StreamSimConfig) -> StreamSim
 
 /// [`stream_sim_for_dims`] along an explicitly selected camera path
 /// (`path_explicit = true`; see [`StreamSimGridReport`]). The circle
-/// radius derives from `cfg` via [`stream_sim_circle_radius_chunks`].
+/// radius derives from `cfg` via [`stream_sim_circle_radius_chunks`];
+/// the diagonal path ignores `cfg`.
 pub fn stream_sim_for_dims_with_path_kind(
     grid_dims: IVec3,
     cfg: &StreamSimConfig,
@@ -1686,8 +1750,9 @@ pub fn render_stream_sim_text(
     );
     // Path line: straight wording is the original byte-for-byte
     // (explicit-straight text output is identical to absent-flag
-    // output); circle describes the closed loop instead. Aggregate
-    // footers below are shared unchanged for both kinds.
+    // output); circle describes the closed loop and diagonal the
+    // main-diagonal walk instead. Aggregate footers below are shared
+    // unchanged for all kinds.
     match report.path_kind {
         StreamSimPathKind::Straight => match (report.path.first(), report.path.last()) {
             (Some(first), Some(last)) => {
@@ -1719,6 +1784,23 @@ pub fn render_stream_sim_text(
                 }
             }
             None => out.push_str("path: empty (no chunks)\n"),
+        },
+        StreamSimPathKind::Diagonal => match (report.path.first(), report.path.last()) {
+            (Some(first), Some(last)) => {
+                out.push_str(&format!(
+                    "path: camera chunk diagonal ({},{},{})..=({},{},{}) steps={} main diagonal at \
+                     centre-row y={}; camera pos = camera chunk centre\n",
+                    first.x,
+                    first.y,
+                    first.z,
+                    last.x,
+                    last.y,
+                    last.z,
+                    report.path.len(),
+                    first.y
+                ));
+            }
+            _ => out.push_str("path: empty (no chunks)\n"),
         },
     }
     // Ground truth when a truth set was supplied (grid path or
@@ -1822,10 +1904,11 @@ pub fn render_stream_sim_text(
 /// always present, so the schema is stable apart from those
 /// nullable fields — with one documented additive exception: when
 /// the camera path was selected explicitly (CLI
-/// `--stream-sim-path`, or the `*_with_path_kind` builders) or is a
-/// circle, the summary gains a first `"path": "circle"|"straight"`
-/// key. With the flag absent the straight JSON is byte-identical
-/// to the pre-circle shape (no `path` key).
+/// `--stream-sim-path`, or the `*_with_path_kind` builders) or is
+/// non-default (circle/diagonal), the summary gains a first
+/// `"path": "circle"|"diagonal"|"straight"` key. With the flag
+/// absent the straight JSON is byte-identical to the pre-circle
+/// shape (no `path` key).
 pub fn render_stream_sim_json(
     kind: MapKind,
     source: &str,
@@ -1873,9 +1956,10 @@ pub fn render_stream_sim_json(
         None => "null".to_string(),
     };
     // Additive summary key (see doc comment): present only for an
-    // explicitly selected path or a circle, absent (empty string,
-    // byte-identical legacy shape) for the default straight path.
-    let path_field = if report.path_explicit || report.path_kind == StreamSimPathKind::Circle {
+    // explicitly selected path or a non-default path (circle/diagonal),
+    // absent (empty string, byte-identical legacy shape) for the default
+    // straight path.
+    let path_field = if report.path_explicit || report.path_kind != StreamSimPathKind::Straight {
         format!("\"path\": \"{}\", ", report.path_kind.label())
     } else {
         String::new()
@@ -2002,7 +2086,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let chunks_mode = args.iter().any(|a| a == "--chunks");
     let stream_sim_flag = args.iter().any(|a| a == "--stream-sim");
-    // `--stream-sim-path <circle|straight>` (also `=value` form) is a
+    // `--stream-sim-path <circle|diagonal|straight>` (also `=value` form) is a
     // valued flag, unlike the booleans above, so it is consumed in
     // the same pass that strips `--json`/`--chunks`/`--stream-sim`
     // from the positional args. A repeated valid occurrence
@@ -2033,10 +2117,10 @@ pub fn run_cli(args: &[String]) -> i32 {
                     stream_path_error = Some(match &value {
                         Some(v) => {
                             format!(
-                                "unknown --stream-sim-path value `{v}` (expected circle|straight)"
+                                "unknown --stream-sim-path value `{v}` (expected circle|diagonal|straight)"
                             )
                         }
-                        None => "missing value for --stream-sim-path (expected circle|straight)"
+                        None => "missing value for --stream-sim-path (expected circle|diagonal|straight)"
                             .to_string(),
                     });
                 }
@@ -3473,5 +3557,346 @@ mod tests {
             2
         );
         assert!(USAGE.contains("--stream-sim-path"), "{USAGE}");
+    }
+
+    #[test]
+    fn stream_sim_diagonal_path_invariants_and_parse() {
+        // Path-kind parsing/labels.
+        assert_eq!(
+            StreamSimPathKind::parse("diagonal"),
+            Some(StreamSimPathKind::Diagonal)
+        );
+        assert_eq!(StreamSimPathKind::Diagonal.label(), "diagonal");
+        assert_eq!(StreamSimPathKind::parse("diagonals"), None);
+        assert_eq!(StreamSimPathKind::parse("diag"), None);
+
+        // Generic invariants over synthetic dims: length is exactly
+        // max(chunks_x, chunks_z), endpoints are the grid corners at
+        // the straight/circle centre-row y, every step advances each
+        // axis by 0 or 1 (never backwards, y fixed), and no chunk
+        // repeats (the max axis advances by exactly 1 per step).
+        let cases: [IVec3; 8] = [
+            IVec3::new(32, 32, 32),         // 1x1x1 chunks (steps == 1)
+            IVec3::new(32, 32, 256),        // 1x1x8 chunks
+            IVec3::new(256, 32, 32),        // 8x1x1 chunks
+            TEST_MAP_DIMS,                  // 8x2x8 chunks (fixed map)
+            IVec3::new(1600, 48, 256),      // 50x2x8 chunks (large400-like, non-square)
+            IVec3::new(256, 48, 1600),      // 8x2x50 chunks (transposed non-square)
+            IVec3::new(160, 32, 96),        // 5x1x3 chunks (rounding pin below)
+            shared::mapgen::LARGE_MAP_DIMS, // 50x2x50 chunks
+        ];
+        for dims in cases {
+            let chunks = VoxelGrid::chunks_for_dims(dims);
+            let centre_y = stream_sim_centre_chunk(dims, chunks).y;
+            let path = stream_sim_diagonal_path_chunks(dims);
+            assert_eq!(
+                path.len() as i32,
+                chunks.x.max(chunks.z),
+                "len for dims {dims:?}"
+            );
+            assert_eq!(path[0], IVec3::new(0, centre_y, 0), "dims {dims:?}");
+            assert_eq!(
+                *path.last().expect("steps >= 1 for positive dims"),
+                IVec3::new(chunks.x - 1, centre_y, chunks.z - 1),
+                "dims {dims:?}"
+            );
+            assert!(
+                path.iter().all(|p| p.y == centre_y
+                    && (0..chunks.x).contains(&p.x)
+                    && (0..chunks.y).contains(&p.y)
+                    && (0..chunks.z).contains(&p.z)),
+                "dims {dims:?} out of bounds or off centre-row: {path:?}"
+            );
+            for w in path.windows(2) {
+                let (dx, dy, dz) = (w[1].x - w[0].x, w[1].y - w[0].y, w[1].z - w[0].z);
+                assert!(
+                    (0..=1).contains(&dx) && (0..=1).contains(&dz) && dy == 0,
+                    "dims {dims:?} bad step {:?} -> {:?}",
+                    w[0],
+                    w[1]
+                );
+                assert!(
+                    dx + dz >= 1,
+                    "dims {dims:?} repeated chunk {:?} -> {:?}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+        // 1x1 chunk grid: single corner step, no division by zero.
+        assert_eq!(
+            stream_sim_diagonal_path_chunks(IVec3::new(32, 32, 32)),
+            vec![IVec3::new(0, 0, 0)]
+        );
+        // Square fixed dims: plain (i, centre_y, i) diagonal.
+        assert_eq!(
+            stream_sim_diagonal_path_chunks(TEST_MAP_DIMS),
+            (0..8).map(|i| IVec3::new(i, 0, i)).collect::<Vec<_>>()
+        );
+        // Rounding pin (half up): chunks 5x1x3, steps = 5, z =
+        // round(i * 2 / 4) = 0, 1, 1, 2, 2 for i = 0..5.
+        assert_eq!(
+            stream_sim_diagonal_path_chunks(IVec3::new(160, 32, 96)),
+            vec![
+                IVec3::new(0, 0, 0),
+                IVec3::new(1, 0, 1),
+                IVec3::new(2, 0, 1),
+                IVec3::new(3, 0, 2),
+                IVec3::new(4, 0, 2),
+            ]
+        );
+        // Non-square analog: 50x2x8 chunks walk 50 steps, x = i.
+        let rect = stream_sim_diagonal_path_chunks(IVec3::new(1600, 48, 256));
+        assert_eq!(rect.len(), 50);
+        assert_eq!(rect[0], IVec3::new(0, 0, 0));
+        assert_eq!(rect[49], IVec3::new(49, 0, 7));
+        // Degenerate dims: empty, as straight/circle.
+        assert!(stream_sim_diagonal_path_chunks(IVec3::ZERO).is_empty());
+        // Dispatch helper: diagonal ignores cfg, straight unchanged.
+        let cfg = StreamSimConfig::default();
+        assert_eq!(
+            stream_sim_camera_path_for_kind(TEST_MAP_DIMS, &cfg, StreamSimPathKind::Diagonal),
+            stream_sim_diagonal_path_chunks(TEST_MAP_DIMS)
+        );
+        assert_eq!(
+            stream_sim_camera_path_for_kind(TEST_MAP_DIMS, &cfg, StreamSimPathKind::Straight),
+            stream_sim_camera_path(TEST_MAP_DIMS)
+        );
+    }
+
+    #[test]
+    fn stream_sim_diagonal_sim_renderers_and_cli_path_flag() {
+        let cfg = StreamSimConfig::default();
+        let built = build_map(MapKind::Fixed);
+        let report =
+            stream_sim_for_grid_with_path_kind(&built.grid, &cfg, StreamSimPathKind::Diagonal);
+        assert_eq!(report.path_kind, StreamSimPathKind::Diagonal);
+        assert!(report.path_explicit);
+        assert_eq!(report.path_radius_chunks, None);
+        assert_eq!(report.chunks_dims, IVec3::new(8, 2, 8));
+        assert_eq!(report.path, stream_sim_diagonal_path_chunks(TEST_MAP_DIMS));
+        assert_eq!(report.path[0], IVec3::new(0, 0, 0));
+        assert_eq!(report.path[7], IVec3::new(7, 0, 7));
+        let r = &report.result;
+        assert_eq!(r.steps.len(), 8);
+        // Characterization pins (observed from the first diagonal
+        // fixed smoke; deterministic, not invariants): the 64 m map
+        // fits inside one load disc from every camera chunk, so
+        // step 0 loads all 128 positional chunks (64 ground-truth
+        // nonempty) and nothing ever unloads — the same totals as
+        // straight on this small map, which says nothing about
+        // larger grids (see the large400 pins below).
+        assert_eq!(r.steps[0].chunk, IVec3::new(0, 0, 0));
+        assert_eq!(r.steps[0].managed, 128);
+        assert_eq!(r.steps[0].nonempty_managed, Some(64));
+        assert_eq!(r.peak_managed, 128);
+        assert_eq!(r.peak_managed_columns, 64);
+        assert_eq!(r.peak_decimated, 0);
+        assert_eq!(r.peak_visible, 128);
+        assert_eq!(r.total_spawned, 128);
+        assert_eq!(r.total_despawned, 0);
+        assert_eq!(r.churn, 128);
+        assert_eq!(r.total_category_changes, 0);
+        assert_eq!(r.final_managed, 128);
+        assert_eq!(report.nonempty_chunks, Some(64));
+        assert_eq!(r.peak_nonempty_managed, Some(64));
+        assert_eq!(r.peak_nonempty_visible, Some(64));
+        assert_eq!(r.peak_nonempty_decimated, Some(0));
+        assert_eq!(r.total_nonempty_spawned, Some(64));
+        assert_eq!(r.nonempty_churn, Some(64));
+        assert_eq!(r.final_nonempty_managed, Some(64));
+        // Text renderer: diagonal path line, shared footers.
+        let text = render_stream_sim_text(MapKind::Fixed, "src", &report, &cfg);
+        assert!(
+            text.contains(
+                "path: camera chunk diagonal (0,0,0)..=(7,0,7) steps=8 main diagonal at \
+                 centre-row y=0"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("stream-sim steps: 8"), "{text}");
+        assert!(text.contains("churn (spawn+despawn): 128"), "{text}");
+        assert!(
+            text.contains("nonempty-aware: peak nonempty managed: 64"),
+            "{text}"
+        );
+        // JSON renderer: additive summary `path` key (explicit /
+        // non-default), steps shape unchanged.
+        let json = render_stream_sim_json(MapKind::Fixed, "src", &report, &cfg);
+        assert!(
+            json.contains("\"summary\": {\"path\": \"diagonal\""),
+            "{json}"
+        );
+        assert!(json.contains("\"chunk\": [0, 0, 0]"), "{json}");
+        assert!(json.contains("\"chunk\": [7, 0, 7]"), "{json}");
+        assert!(json.contains("\"steps\": 8"), "{json}");
+        assert!(json.contains("\"nonempty_chunks\": 64"), "{json}");
+        assert!(!json.contains("\"nonempty_chunks\": null"), "{json}");
+        // Dims-only diagonal: same positional core, truth suppressed.
+        let dims_report =
+            stream_sim_for_dims_with_path_kind(TEST_MAP_DIMS, &cfg, StreamSimPathKind::Diagonal);
+        assert_eq!(dims_report.path, report.path);
+        assert_eq!(dims_report.result.peak_managed, r.peak_managed);
+        assert_eq!(dims_report.result.churn, r.churn);
+        assert_eq!(dims_report.result.final_managed, r.final_managed);
+        assert_eq!(dims_report.nonempty_chunks, None);
+        assert_eq!(dims_report.result.peak_nonempty_managed, None);
+        assert_eq!(dims_report.result.nonempty_churn, None);
+        let dims_json = render_stream_sim_json(MapKind::Fixed, "src", &dims_report, &cfg);
+        assert!(
+            dims_json.contains("\"summary\": {\"path\": \"diagonal\""),
+            "{dims_json}"
+        );
+        assert!(
+            dims_json.contains("\"nonempty_chunks\": null"),
+            "{dims_json}"
+        );
+        // CLI: space and `=value` forms accepted (implies
+        // --stream-sim; fixed map only, cheap), unknown values and
+        // --chunks combinations still exit 2 before building.
+        assert_eq!(
+            run_cli(&[
+                "--stream-sim-path".to_string(),
+                "diagonal".to_string(),
+                "fixed".to_string()
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "--stream-sim-path=diagonal".to_string(),
+                "fixed".to_string()
+            ]),
+            0
+        );
+        assert_eq!(
+            run_cli(&[
+                "--stream-sim-path".to_string(),
+                "diagonalx".to_string(),
+                "fixed".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "--stream-sim-path=diagonalx".to_string(),
+                "fixed".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "--stream-sim-path".to_string(),
+                "diagonal".to_string(),
+                "bogus".to_string()
+            ]),
+            2
+        );
+        assert_eq!(
+            run_cli(&[
+                "--chunks".to_string(),
+                "--stream-sim-path".to_string(),
+                "diagonal".to_string(),
+                "fixed".to_string()
+            ]),
+            2
+        );
+        assert!(USAGE.contains("circle|diagonal|straight"), "{USAGE}");
+    }
+
+    #[test]
+    fn large400_stream_sim_diagonal_truth_via_voxel_at_scan() {
+        // Explicit large400 diagonal CLI path: no grid built, truth
+        // from the voxel_at scan, diagonal path through the same
+        // shared core. Characterization pins below are the first
+        // diagonal large400 smoke numbers (deterministic for
+        // TEST_MAP_SEED); positional results must match the
+        // dims-only diagonal report exactly.
+        let cfg = StreamSimConfig::default();
+        let (source, report) = stream_sim_source_and_report(
+            MapKind::Large400,
+            &cfg,
+            StreamSimPathKind::Diagonal,
+            true,
+        );
+        assert!(
+            source.contains("nonempty_chunk_set_via_voxel_at"),
+            "{source}"
+        );
+        assert_eq!(report.path_kind, StreamSimPathKind::Diagonal);
+        assert_eq!(report.path_radius_chunks, None);
+        assert_eq!(report.chunks_dims, IVec3::new(50, 2, 50));
+        assert_eq!(report.total_chunks, 5000);
+        assert_eq!(report.nonempty_chunks, Some(2759));
+        assert_eq!(report.path.len(), 50);
+        assert_eq!(report.path[0], IVec3::new(0, 0, 0));
+        assert_eq!(report.path[49], IVec3::new(49, 0, 49));
+        let r = &report.result;
+        assert_eq!(r.steps.len(), 50);
+        assert_eq!(r.steps[0].managed, 604);
+        assert_eq!(r.steps[0].nonempty_managed, Some(341));
+        assert_eq!(r.peak_managed, 2448);
+        assert_eq!(r.peak_managed_columns, 1224);
+        assert_eq!(r.peak_decimated, 1470);
+        assert_eq!(r.peak_visible, 2202);
+        assert_eq!(r.total_spawned, 3896);
+        assert_eq!(r.total_despawned, 3166);
+        assert_eq!(r.churn, 7062);
+        assert_eq!(r.total_category_changes, 5236);
+        assert_eq!(r.final_managed, 730);
+        assert_eq!(r.peak_nonempty_managed, Some(1301));
+        assert_eq!(r.peak_nonempty_visible, Some(1170));
+        assert_eq!(r.peak_nonempty_decimated, Some(796));
+        assert_eq!(r.total_nonempty_spawned, Some(2117));
+        assert_eq!(r.total_nonempty_despawned, Some(1697));
+        assert_eq!(r.nonempty_churn, Some(3814));
+        assert_eq!(r.final_nonempty_managed, Some(420));
+        assert_eq!(r.final_nonempty_visible, Some(342));
+        assert_eq!(r.final_nonempty_decimated, Some(258));
+        // Positional identity with the truth-suppressed dims-only
+        // diagonal report (same dims/path, shared core).
+        let dims_report = stream_sim_for_dims_with_path_kind(
+            shared::mapgen::LARGE_MAP_DIMS,
+            &cfg,
+            StreamSimPathKind::Diagonal,
+        );
+        assert_eq!(dims_report.nonempty_chunks, None);
+        assert_eq!(dims_report.path, report.path);
+        let d = &dims_report.result;
+        assert_eq!(d.peak_managed, r.peak_managed);
+        assert_eq!(d.peak_managed_columns, r.peak_managed_columns);
+        assert_eq!(d.peak_decimated, r.peak_decimated);
+        assert_eq!(d.peak_visible, r.peak_visible);
+        assert_eq!(d.churn, r.churn);
+        assert_eq!(d.total_category_changes, r.total_category_changes);
+        assert_eq!(d.final_managed, r.final_managed);
+        assert_eq!(d.peak_nonempty_managed, None);
+        assert_eq!(d.nonempty_churn, None);
+        // Renderers emit the diagonal path with numbers, never null.
+        let text = render_stream_sim_text(MapKind::Large400, &source, &report, &cfg);
+        assert!(
+            text.contains(
+                "path: camera chunk diagonal (0,0,0)..=(49,0,49) steps=50 main diagonal at \
+                 centre-row y=0"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("nonempty_chunks=2759 (ground truth)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("nonempty-aware: peak nonempty managed: 1301"),
+            "{text}"
+        );
+        assert!(!text.contains("nonempty_chunks=null"), "{text}");
+        let json = render_stream_sim_json(MapKind::Large400, &source, &report, &cfg);
+        assert!(
+            json.contains("\"summary\": {\"path\": \"diagonal\""),
+            "{json}"
+        );
+        assert!(json.contains("\"nonempty_chunks\": 2759"), "{json}");
+        assert!(json.contains("\"peak_nonempty_managed\": 1301"), "{json}");
+        assert!(!json.contains("\"nonempty_chunks\": null"), "{json}");
     }
 }

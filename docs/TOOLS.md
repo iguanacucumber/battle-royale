@@ -65,7 +65,7 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   crate) driven along a centre-row camera path (chunk x across the
   map at the world-centre y/z chunk, camera at the camera-chunk
   centre), one path step per throttled 0.25 s pass.
-  `--stream-sim-path circle|straight` (also `=value` form; implies
+  `--stream-sim-path circle|diagonal|straight` (also `=value` form; implies
   `--stream-sim`, usable with `--json` and with `all` — both kinds
   loop; unknown/missing value is a usage error, exit 2) selects the
   camera path. Absent, the default straight centre-row output is
@@ -79,8 +79,17 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   `R = min(load_radius_chunks, (min(chunks_x, chunks_z)-1)/2)` where
   `load_radius_chunks` is the mirrored config's (19 at Low 150 m) —
   no separate magic radius. Grids with a chunk axis of ≤2 degenerate
-  to a single centre step. The JSON steps array is unchanged; the
-  summary gains a first `"path": "circle"` key (`"straight"` when
+  to a single centre step. `diagonal` walks the main diagonal from
+  `(0, centre_y, 0)` to `(chunks_x-1, centre_y, chunks_z-1)` —
+  `centre_y` is the straight path's centre-row y (`chunk_coord_of`
+  of the world centre, mirrored) — in `max(chunks_x, chunks_z)`
+  single-chunk steps advancing x and z together: step `i` is at
+  `round(i*(chunks_x-1)/(steps-1))`, `round(i*(chunks_z-1)/(steps-1))`
+  (half up; a 1x1 chunk grid is a single step). Consecutive steps
+  differ by at most 1 chunk per axis, never repeat, and never move
+  backwards. The JSON steps array is unchanged; the
+  summary gains a first `"path": "circle"` key (`"diagonal"` for the
+  diagonal walk; `"straight"` when
   the flag is given explicitly; absent straight omits the key).
   First `large400` circle smoke: 120 steps (R=19), peak managed
   1852 (926 columns; straight 2474/1237), peak decimated 1012
@@ -91,6 +100,14 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   initial is the provable invariant). Nonempty-aware circle peaks:
   managed 996 / visible 923 / decimated 551, churn 6278, final
   managed 920 (straight: 1297 / 1156 / 789, churn 3402, final 764).
+  First `large400` diagonal smoke: 50 steps corner-to-corner, peak
+  managed 2448 (1224 columns; straight 2474/1237), peak decimated
+  1470 (1496), churn 7062 (6416) plus 5236 category changes, final
+  managed 730 vs step-0 604 (both corner cameras clip the load disc
+  to a quarter disc; hysteresis retention explains final ≥ initial).
+  Nonempty-aware diagonal peaks: managed 1301 / visible 1170 /
+  decimated 796, churn 3814, final managed 420 (straight: 1297 /
+  1156 / 789, churn 3402, final 764).
   Per step it
   reports managed/decimated counts plus spawned/despawned events
   (load within radius 19, unload strictly beyond 21 at the Low
