@@ -6,17 +6,20 @@ asset scripts) are documented in `docs/TOOLS.md` and are not duplicated
 here. Performance claims live in `docs/PERF.md`; nothing here claims the
 0B 400 m / 60 FPS / <1500-draw-call test has been measured.
 
-## Status (2026-12-11, main `4849530`)
+## Status (2026-12-11)
 
-Merged since the validator landed: PR #12 (voxel chunk helpers +
-`ground_height_within`), PR #13 (procedural `mapgen` + BRMP format), and
-this validator (PR #14). The procedural map is **live behind
-`BR_MAP=procedural`** (see the active-map seam below); the default map is
-still `build_test_map`. In flight on review branches: chunk
-streaming/LOD for the client mesher, spawn unification across
-server/client/mapgen, a headless `mapbench` harness, and BRMP support in
-`mapcheck` plus pinned validation of the procedural map. Nothing below
-claims those have landed — check the PR list.
+Merged map work: PR #12 (voxel chunk helpers + `ground_height_within`),
+PR #13 (procedural `mapgen` + BRMP format, live behind
+`BR_MAP=procedural`/`large400`; default is still `build_test_map`),
+PR #14 (this validator), PR #25/#31/#33 (`mapbench` incl. `--json` and
+the large400 kind), PR #26 (BRMP support in `mapcheck` + procedural
+outcome pinned clean), PR #28 (per-spawn grapple-anchor coverage),
+PR #29 (`BR_MAP_FILE` loading in the active-map seam), PR #30
+(`mapcheck --json`), PR #32 (`vox` BRMP output), PR #34 (finite
+spawn/loot validation). Still in flight on review branches: chunk
+streaming/LOD for the client mesher and spawn unification across
+server/client/mapgen. Nothing below claims those have landed — check
+the PR list.
 
 ## What already exists on main (not changed here, except where noted)
 
