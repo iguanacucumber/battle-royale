@@ -71,10 +71,21 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   `uses_decimated_mesh`, while `visible` excludes Beyond, which the
   client culls with an empty visibility range). Managed counts are
   positional upper bounds — every Y layer of a desired column counts,
-  whereas the client spawns only mesh-nonempty chunks — so compare
-  against the reported nonempty-chunk ground truth. Full↔decimated
-  category respawns are counted separately (`category_changes`), not
-  folded into churn. Latest numbers + caveats in `docs/PERF.md`.
+  whereas the client spawns only mesh-nonempty chunks. The positional
+  sim needs only grid dims, so explicit kinds (`fixed` /
+  `procedural` / `large400`, and `all`) run dims-only from the shared
+  dims constants (`shared::TEST_MAP_DIMS`, `shared::mapgen::MAP_DIMS`,
+  `shared::mapgen::LARGE_MAP_DIMS`): no grid is built (so `large400`
+  no longer pays its ~246 MB / seconds-long generation just to be
+  simulated) and positional numbers are identical to the grid path.
+  The nonempty-chunk ground truth cannot be known without a grid, so
+  dims-only reports carry `nonempty_chunks` as `null` (JSON) /
+  skipped (text); only `active` builds its (env-selected) grid in
+  stream-sim mode and reports the ground truth to compare against —
+  get truth for explicit kinds from the plain/`--chunks` reports,
+  which still build. Full↔decimated category respawns are counted
+  separately (`category_changes`), not folded into churn. Latest
+  numbers + caveats in `docs/PERF.md`.
 - `replay [--json] --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
