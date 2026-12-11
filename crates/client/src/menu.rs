@@ -874,6 +874,156 @@ struct CreditsPanel;
 struct LobbyStatusText;
 #[derive(Component)]
 struct SettingsText;
+// Lobby-flow presentation (menus #2): roster / match-end lines under the
+// lobby status in the main panel, fed from game.rs HUD-state fields.
+#[derive(Component)]
+struct LobbyListText;
+#[derive(Component)]
+struct MatchEndText;
+#[derive(Component)]
+struct CreditsPageText;
+
+/// Credits pagination state (credits block only; page text is rebuilt
+/// only when the page changes).
+#[derive(Resource, Default)]
+struct CreditsState {
+    page: usize,
+    /// Lazily built once (embedded text is static); empty = unbuilt.
+    pages_cache: Vec<String>,
+    rendered_page: Option<usize>,
+}
+
+/// Roster line block from `LobbyUpdate` data. The protocol broadcasts
+/// only the *ready* player ids plus a total count, so still-waiting
+/// players are shown as a count (their ids are not sent). Pure.
+fn format_lobby_list(ready: &[u16], total: u16, self_id: Option<u16>) -> String {
+    if total == 0 {
+        return "No lobby yet - waiting for the server...".to_string();
+    }
+    let mut sorted: Vec<u16> = ready.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = format!("Players ({total}):");
+    for id in sorted.iter().take(12) {
+        out.push_str(&format!("\n* #{id}"));
+        if self_id == Some(*id) {
+            out.push_str(" (you)");
+        }
+    }
+    if sorted.len() > 12 {
+        out.push_str(&format!("\n... +{} more ready", sorted.len() - 12));
+    }
+    let waiting = (total as usize).saturating_sub(sorted.len());
+    if waiting > 0 {
+        out.push_str(&format!("\n- {waiting} waiting"));
+    }
+    out
+}
+
+/// Match-end summary line (main panel, shown once MatchEnd landed).
+/// Placement is the snapshot-based estimate from game.rs, labelled ~.
+/// Pure (unit-tested).
+fn match_end_line(
+    winner: Option<u16>,
+    self_id: Option<u16>,
+    placement: Option<u32>,
+    kills: u32,
+) -> Option<String> {
+    let w = winner?;
+    if Some(w) == self_id {
+        Some(format!(
+            "#1 WINNER | {kills} kills | press Play for a rematch"
+        ))
+    } else {
+        match placement {
+            Some(p) => Some(format!(
+                "Winner #{w} | you placed ~#{p} | {kills} kills | press Play for a rematch"
+            )),
+            None => Some(format!(
+                "Winner #{w} | {kills} kills | press Play for a rematch"
+            )),
+        }
+    }
+}
+
+const CREDITS_PATH: &str = include_str!("../../../assets/CREDITS.md");
+const CREDITS_WRAP_CHARS: usize = 92;
+/// 15 visual lines: heading + subline + page + 3 buttons must fit 720p.
+const CREDITS_LINES_PER_PAGE: usize = 15;
+
+/// Wrap a credits line to `width` chars on word boundaries (long paths
+/// hard-split). Pure helper for pagination.
+fn wrap_line(line: &str, width: usize, out: &mut Vec<String>) {
+    if line.is_empty() {
+        out.push(String::new());
+        return;
+    }
+    let mut cur = String::new();
+    for word in line.split_whitespace() {
+        if word.chars().count() > width {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            let mut rest = word;
+            while rest.chars().count() > width {
+                let cut: usize = rest
+                    .char_indices()
+                    .nth(width)
+                    .map(|(i, _)| i)
+                    .unwrap_or(rest.len());
+                out.push(rest[..cut].to_string());
+                rest = &rest[cut..];
+            }
+            cur = rest.to_string();
+            continue;
+        }
+        if cur.is_empty() {
+            cur = word.to_string();
+        } else if cur.chars().count() + 1 + word.chars().count() <= width {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+}
+
+/// Paginate `assets/CREDITS.md` into wrapped pages: markdown headings
+/// become uppercase section titles, list markers are dropped. Pure
+/// (unit-tested); called on page changes only.
+fn credits_pages(text: &str) -> Vec<String> {
+    let mut visual: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cleaned = if let Some(h) = line.strip_prefix("## ") {
+            h.to_uppercase()
+        } else if let Some(h) = line.strip_prefix("# ") {
+            h.to_uppercase()
+        } else if let Some(b) = line.strip_prefix("- ") {
+            b.to_string()
+        } else {
+            line.to_string()
+        };
+        // Default UI font lacks em-dash/middot glyphs (tofu boxes in
+        // shots); ASCII-substitute those two in generated md content.
+        let cleaned = cleaned.replace('—', "-").replace('·', "|");
+        wrap_line(&cleaned, CREDITS_WRAP_CHARS, &mut visual);
+    }
+    if visual.is_empty() {
+        return vec![String::new()];
+    }
+    visual
+        .chunks(CREDITS_LINES_PER_PAGE)
+        .map(|c| c.join("\n"))
+        .collect()
+}
 
 /// Which settings row a value label shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -926,6 +1076,7 @@ fn btn_color(_primary: bool, selected: bool, hovered: bool, pressed: bool) -> Co
 
 pub fn install(app: &mut App) {
     app.init_resource::<MenuState>();
+    app.init_resource::<CreditsState>();
     // Load BEFORE the first Update - i.e. before render.rs's adapter
     // probe system can overwrite QualitySettings - and apply to the
     // resources render/audio install() already inserted (main.rs wires
@@ -1463,6 +1614,27 @@ fn spawn_menu(mut commands: Commands, mut images: ResMut<Assets<BevyImage>>) {
         2.0,
     );
     commands.entity(lobby).insert(LobbyStatusText);
+    // Lobby roster + match-end summary (menus #2 lobby block). The Play
+    // button below is the rematch action (Play -> Ready; server resets
+    // Ended -> Lobby when everyone readies again).
+    let roster = shadowed_label(
+        &mut commands,
+        main,
+        "",
+        14.0,
+        Color::srgb(0.8, 0.88, 0.95),
+        2.0,
+    );
+    commands.entity(roster).insert(LobbyListText);
+    let ended = shadowed_label(
+        &mut commands,
+        main,
+        "",
+        17.0,
+        Color::srgb(0.95, 0.85, 0.40),
+        2.0,
+    );
+    commands.entity(ended).insert(MatchEndText);
     // Breathing room between status line and the button column.
     commands.spawn((
         Node {
@@ -1634,20 +1806,60 @@ fn spawn_menu(mut commands: Commands, mut images: ResMut<Assets<BevyImage>>) {
         Color::WHITE,
         3.0,
     );
-    commands.spawn((
-        Text::new(include_str!("../../../assets/CREDITS.md").to_string()),
-        Node {
-            width: Val::Px(620.0),
-            ..default()
-        },
-        TextFont {
-            font_size: FontSize::Px(13.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.85, 0.85, 0.85)),
-        ChildOf(credits_panel),
-        Name::new("CreditsText"),
-    ));
+    shadowed_label(
+        &mut commands,
+        credits_panel,
+        "Asset attributions (assets/CREDITS.md) - page with Prev / Next",
+        13.0,
+        Color::srgb(0.7, 0.78, 0.88),
+        2.0,
+    );
+    let page_text = commands
+        .spawn((
+            Text::new(String::new()),
+            Node {
+                width: Val::Px(640.0),
+                ..default()
+            },
+            TextFont {
+                font_size: FontSize::Px(12.0),
+                ..default()
+            },
+            TextColor(Color::srgb(0.85, 0.85, 0.85)),
+            ChildOf(credits_panel),
+            Name::new("CreditsText"),
+        ))
+        .id();
+    commands.entity(page_text).insert(CreditsPageText);
+    // Page buttons: mouse-click observers only (keyboard row nav stays
+    // M1's single-row Credits screen; rows 1/2 are never "selected").
+    let prev_btn = menu_button(
+        &mut commands,
+        credits_panel,
+        "< Prev",
+        MenuScreen::Credits,
+        1,
+        false,
+    );
+    commands
+        .entity(prev_btn)
+        .observe(|_: On<Activate>, mut c: ResMut<CreditsState>| {
+            c.page = c.page.saturating_sub(1);
+        });
+    let next_btn = menu_button(
+        &mut commands,
+        credits_panel,
+        "Next >",
+        MenuScreen::Credits,
+        2,
+        false,
+    );
+    commands
+        .entity(next_btn)
+        .observe(|_: On<Activate>, mut c: ResMut<CreditsState>| {
+            let last = credits_pages(CREDITS_PATH).len().saturating_sub(1);
+            c.page = (c.page + 1).min(last);
+        });
     let credits_back = menu_button(
         &mut commands,
         credits_panel,
@@ -1791,14 +2003,49 @@ fn update_menu_texts(
     user: Option<Res<UserSettings>>,
     quality: Option<Res<QualitySettings>>,
     audio: Option<Res<AudioSettings>>,
+    local: Res<crate::game::LocalPlayer>,
+    net: Res<crate::game::NetClient>,
+    mut credits: ResMut<CreditsState>,
     mut texts: Query<(
         &mut Text,
         Option<&LobbyStatusText>,
         Option<&SettingsText>,
         Option<&SettingValueText>,
+        Option<&LobbyListText>,
+        Option<&MatchEndText>,
+        Option<&CreditsPageText>,
     )>,
 ) {
     let lobby_line = menu.lobby_status_line();
+    let roster_line = format_lobby_list(&local.lobby_ready, local.lobby_total, net.player_id);
+    let ended_line = match_end_line(
+        local.match_winner,
+        net.player_id,
+        local.placement_est,
+        local.kills,
+    );
+    // Credits pages built once, page line rebuilt only on page change.
+    if credits.pages_cache.is_empty() {
+        credits.pages_cache = credits_pages(CREDITS_PATH);
+    }
+    let page = credits
+        .page
+        .min(credits.pages_cache.len().saturating_sub(1));
+    let page_line = if credits.rendered_page == Some(page) {
+        String::new()
+    } else {
+        credits.rendered_page = Some(page);
+        format!(
+            "{}\n- page {}/{} -",
+            credits
+                .pages_cache
+                .get(page)
+                .map(|s| s.as_str())
+                .unwrap_or(""),
+            page + 1,
+            credits.pages_cache.len()
+        )
+    };
     let persisted = user.as_deref().map(|u| &u.persisted);
     let settings_line = match (quality.as_deref(), persisted) {
         (Some(q), Some(p)) => format!(
@@ -1824,13 +2071,33 @@ fn update_menu_texts(
             "Quality: F2 cycle preset, F3 cycle AA (F4 CAS, F5 wireframe, F6 fog)".to_string()
         }
     };
-    for (mut text, lobby, settings, value) in texts.iter_mut() {
+    for (mut text, lobby, settings, value, roster, ended, credits_page) in texts.iter_mut() {
         if lobby.is_some() {
-            **text = lobby_line.clone();
+            if **text != lobby_line {
+                **text = lobby_line.clone();
+            }
         } else if settings.is_some() {
-            **text = settings_line.clone();
+            if **text != settings_line {
+                **text = settings_line.clone();
+            }
         } else if let Some(v) = value {
-            **text = setting_value_text(v.0, persisted, quality.as_deref(), audio.as_deref());
+            let s = setting_value_text(v.0, persisted, quality.as_deref(), audio.as_deref());
+            if **text != s {
+                **text = s;
+            }
+        } else if roster.is_some() {
+            if **text != roster_line {
+                **text = roster_line.clone();
+            }
+        } else if ended.is_some() {
+            let s = ended_line.as_deref().unwrap_or("");
+            if **text != s {
+                **text = s.to_string();
+            }
+        } else if credits_page.is_some() && !page_line.is_empty() {
+            if **text != page_line {
+                **text = page_line.clone();
+            }
         }
     }
 }
@@ -2058,5 +2325,55 @@ mod tests {
         let p = btn_color(false, false, true, true);
         assert_ne!(n, h);
         assert_ne!(h, p);
+    }
+
+    #[test]
+    fn lobby_list_from_ready_ids() {
+        assert_eq!(
+            format_lobby_list(&[], 0, None),
+            "No lobby yet - waiting for the server..."
+        );
+        let s = format_lobby_list(&[3, 1, 1], 20, Some(3));
+        assert!(s.starts_with("Players (20):"), "{s}");
+        assert!(s.contains("* #1"), "{s}");
+        assert!(s.contains("* #3 (you)"), "{s}");
+        assert!(s.contains("- 18 waiting"), "{s}");
+        let full = format_lobby_list(&[1, 2], 2, None);
+        assert!(!full.contains("waiting"), "{full}");
+    }
+
+    #[test]
+    fn match_end_line_cases() {
+        assert_eq!(match_end_line(None, Some(1), None, 0), None);
+        let win = match_end_line(Some(1), Some(1), Some(1), 4).unwrap();
+        assert!(
+            win.contains("#1 WINNER") && win.contains("4 kills"),
+            "{win}"
+        );
+        let placed = match_end_line(Some(9), Some(1), Some(5), 2).unwrap();
+        assert!(placed.contains("Winner #9"), "{placed}");
+        assert!(placed.contains("~#5"), "{placed}");
+        let unknown = match_end_line(Some(9), Some(1), None, 0).unwrap();
+        assert!(
+            unknown.contains("Winner #9") && !unknown.contains('~'),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn credits_pagination_wraps_and_splits() {
+        let pages = credits_pages(CREDITS_PATH);
+        assert!(pages.len() > 1, "credits should paginate: {}", pages.len());
+        for p in &pages {
+            assert!(p.lines().count() <= CREDITS_LINES_PER_PAGE, "page overflow");
+        }
+        let all = pages.join("\n");
+        assert!(all.contains("CC-BY-3.0"), "license section kept");
+        assert!(all.contains("CC0"), "cc0 section kept");
+        assert!(all.contains("Vincent Sevedge"), "attribution kept");
+        assert!(all.contains("Kenney"), "attribution kept");
+        let mut out = Vec::new();
+        wrap_line(&"x".repeat(300), 92, &mut out);
+        assert!(out.len() >= 4 && out.iter().all(|l| l.chars().count() <= 92));
     }
 }

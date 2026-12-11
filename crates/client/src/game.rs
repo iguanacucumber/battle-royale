@@ -162,6 +162,24 @@ pub struct LocalPlayer {
     /// optimistically on switch keys and corrected by the server's
     /// `WeaponState`, which is authoritative.
     pub weapon: WeaponDef,
+    // HUD-state feed (menus #2): counters fed by reliable events in
+    // `net_recv`, consumed read-only by hud.rs / menu.rs lobby blocks.
+    /// Confirmed kills this match (HitConfirm `killed`).
+    pub kills: u32,
+    /// Last HitConfirm outcome, for hitmarker styling.
+    pub last_hit_killed: bool,
+    pub last_hit_damage: f32,
+    /// Latest server-sent zone target radius (ZoneWarning); starts at
+    /// `cfg.zone_start_radius`.
+    pub zone_radius: f32,
+    /// Last server-revealed token balance parsed from a ShopResult
+    /// reason ("insufficient funds: have N"); the protocol has no
+    /// balance field, so this stays `None` until a purchase fails.
+    pub token_balance: Option<u64>,
+    /// Approximate placement: alive count (self included) at death,
+    /// observed from snapshot health; 1 when MatchEnd names us winner.
+    pub placement_est: Option<u32>,
+    pub match_winner: Option<u16>,
     /// Full weapon catalog (`data/weapons.ron` when readable, else the
     /// built-in table mirroring it) for id -> def lookups.
     pub weapon_catalog: Vec<WeaponDef>,
@@ -473,6 +491,13 @@ pub fn install(app: &mut App) {
             loot_items: Vec::new(),
             interact_prompt: String::new(),
             weapon,
+            kills: 0,
+            last_hit_killed: false,
+            last_hit_damage: 0.0,
+            zone_radius: cfg.zone_start_radius,
+            token_balance: None,
+            placement_est: None,
+            match_winner: None,
             weapon_catalog: catalog,
         })
         .insert_resource(CameraState::default())
@@ -1246,6 +1271,11 @@ fn net_recv(
                     local.hitmarker_timer = HITMARKER_S;
                     local.tentative_hitmarker = false;
                     local.ammo = ammo_left;
+                    local.last_hit_killed = killed;
+                    local.last_hit_damage = damage;
+                    if killed {
+                        local.kills = local.kills.saturating_add(1);
+                    }
                     let wid = local.weapon.id.clone();
                     local.ammo_by_weapon.insert(wid, ammo_left);
                     audio_q.push_event(if killed {
@@ -1274,6 +1304,11 @@ fn net_recv(
                 }
                 ReliableServerEvent::MatchStart { seed } => {
                     local.match_seed = seed;
+                    // New match: reset the HUD per-match counters.
+                    local.kills = 0;
+                    local.placement_est = None;
+                    local.match_winner = None;
+                    local.zone_radius = world.cfg.zone_start_radius;
                     eprintln!("client: MatchStart seed={seed}");
                 }
                 ReliableServerEvent::AmmoUpdate {
@@ -1314,6 +1349,10 @@ fn net_recv(
                         vfx_q.death_puff(local.state.pos + Vec3::new(0.0, 0.9, 0.0));
                     }
                     audio_q.push_event(SfxEvent::Death);
+                    // Placement estimate: snapshot-alive remotes + self,
+                    // labelled approximate in the UI (20 Hz snapshots).
+                    local.placement_est =
+                        Some(remotes.health.values().filter(|h| **h > 0).count() as u32 + 1);
                     local.state.alive = false;
                     local.state.vel = Vec3::ZERO;
                     local.death_cause = Some(cause);
@@ -1330,6 +1369,10 @@ fn net_recv(
                     local.need_snap = false;
                 }
                 ReliableServerEvent::MatchEnd { winner_id } => {
+                    local.match_winner = Some(winner_id);
+                    if net.player_id == Some(winner_id) {
+                        local.placement_est = Some(1);
+                    }
                     eprintln!("client: MatchEnd winner={winner_id}");
                     // Back to the main menu for the next Play/Ready cycle.
                     menu.screen = MenuScreen::Main;
@@ -1338,6 +1381,7 @@ fn net_recv(
                     menu.lobby_state = 3;
                 }
                 ReliableServerEvent::ZoneWarning { new_radius } => {
+                    local.zone_radius = new_radius;
                     eprintln!("client: ZoneWarning radius={new_radius:.1}");
                 }
                 ReliableServerEvent::ShopResult {
@@ -1345,6 +1389,20 @@ fn net_recv(
                     ok,
                     reason,
                 } => {
+                    // No balance field in the protocol; a failed purchase
+                    // reason ("insufficient funds: have N, need M") is the
+                    // only server-revealed balance. Parse-digits only.
+                    if let Some(have) = reason.split("have ").nth(1) {
+                        if let Ok(b) = have
+                            .trim_start_matches(|c: char| c.is_whitespace())
+                            .split(|c: char| !c.is_ascii_digit())
+                            .next()
+                            .unwrap_or("")
+                            .parse::<u64>()
+                        {
+                            local.token_balance = Some(b);
+                        }
+                    }
                     audio_q.push_event(if ok {
                         SfxEvent::PurchaseSuccess
                     } else {
