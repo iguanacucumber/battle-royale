@@ -6,6 +6,18 @@ asset scripts) are documented in `docs/TOOLS.md` and are not duplicated
 here. Performance claims live in `docs/PERF.md`; nothing here claims the
 0B 400 m / 60 FPS / <1500-draw-call test has been measured.
 
+## Status (2026-12-11, main `4849530`)
+
+Merged since the validator landed: PR #12 (voxel chunk helpers +
+`ground_height_within`), PR #13 (procedural `mapgen` + BRMP format), and
+this validator (PR #14). The procedural map is **live behind
+`BR_MAP=procedural`** (see the active-map seam below); the default map is
+still `build_test_map`. In flight on review branches: chunk
+streaming/LOD for the client mesher, spawn unification across
+server/client/mapgen, a headless `mapbench` harness, and BRMP support in
+`mapcheck` plus pinned validation of the procedural map. Nothing below
+claims those have landed — check the PR list.
+
 ## What already exists on main (not changed here, except where noted)
 
 | Piece | Where | Notes |
@@ -13,6 +25,9 @@ here. Performance claims live in `docs/PERF.md`; nothing here claims the
 | `VoxelGrid` + `WorldQuery` | `crates/shared/src/{voxel,world}.rs` | Palette-indexed grid (`0` = empty), parallel `no_grapple`, row-major `x + y*dims.x + z*dims.x*dims.y`; `VOXEL_SIZE = 0.25 m`, `CHUNK_SIZE = 32` (32³ chunk = 8 m cube, 32,768 cells) |
 | Unified test map | `shared::build_test_map(TEST_MAP_SEED)` (seed 1337) | 256×40×256 voxels (64×10×64 m), fixed features + seeded cover scatter; server sim, client meshing and prediction all build this identical grid (c33be63) |
 | Test-map spawns | server `spawn_position_for` golden-angle spiral; client `LOCAL_SPAWN` | Index 0 == (32, 1, 32) m on the spawn plateau for both sides |
+| Procedural map + BRMP | `shared::mapgen::generate_test_map(seed)`; `shared::map_format` (PR #13) | Deterministic 256×48×256 procedural map (plateau, houses, tower, glass no-grapple) and the versioned BRMP v1 format (RLE voxels, packed no-grapple, palette, spawn/loot points). Live via the active-map seam below; lakes/rivers/trees detail added on main after the merge |
+| Active-map seam | `shared::build_active_map()` (`voxel.rs`) | `BR_MAP=procedural` selects the remapped procedural map, anything else the fixed test map. Server sim, client game and mesher all build through this one seam, so map identity cannot drift between them |
+| Chunk helpers | `shared::voxel` / `shared::world` (PR #12) | `chunk_of`, `chunks_for_dims`, `chunk_bounds` (+ clamped variant), chunk voxel iteration, cylinder/sphere fills, counts, and `ground_height_within` for probes deeper than `ground_height`'s 4 m |
 | `.vox` import | `tools::parse_vox` / `parse_vox_file` (lib.rs, e819d82) | First SIZE/XYZI model; typed `VoxError`, never panics. Axis mapping: `grid.x = vox.x`, `grid.y = vox.z`, `grid.z = (size_y − 1) − vox.y` (flip keeps the model unmirrored in a right-handed y-up frame); dims `(size_x, size_z, size_y)`. Palette: RGBA file entry `i` → `palette_rgba[i+1]`, entry 255 padding dropped, index 0 unused |
 | Mesher | client `render.rs` | Greedy per-chunk meshing with baked AO exists upstream |
 | Downloaded assets | `assets/MANIFEST.csv`, `docs/ASSETS_DOWNLOADED.md` (a7916d6) | CC0 voxel kit et al. are downloaded with a manifest; workflow in `docs/TOOLS.md` |
@@ -99,15 +114,22 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 
 ## Remaining gaps (milestone 0B)
 
-1. **No BRMP yet** (no BRMP/mapgen anywhere upstream): the dump above is
-   an interim tools-only interchange. When BRMP lands, swap the
-   reader/writer behind `parse_dump_bytes`/`dump_bytes`; `validate_map`
-   itself is format-agnostic.
-2. **No battle-royale mapgen**: `build_test_map` is a deterministic dev
-   arena (fixed features + seeded scatter), not a 400 m match map
-   assembled from the downloaded kit. Whatever generates/loads the real
-   map must pass `validate_map` (all 20 spawns, closed border) before
-   meshing; the mesher already exists upstream.
+1. **BRMP landed; `mapcheck` migration pending**: BRMP v1 and the
+   procedural map are on main (PR #13), but `mapcheck` still reads the
+   interim dump above. Swap the reader behind `parse_dump_bytes` to
+   `map_format::to_grid` (keeping the dump path for `.vox` output);
+   `validate_map` itself is format-agnostic. The procedural map's pinned
+   validation outcome (expected issues vs. the test map's `BorderOpen`)
+   is likewise still to be pinned.
+2. **Procedural map is live but opt-in, and not yet a 400 m match map**:
+   `build_active_map()` defaults to the deterministic dev arena;
+   `BR_MAP=procedural` (64 m) is the exception. A full-size match map
+   assembled from the downloaded kit still has to pass `validate_map`
+   (all 20 spawns, closed border) before meshing. Spawn sources also
+   still differ by mode (server golden spiral / procedural cells vs.
+   `mapgen::spawn_points`); unifying them behind the active-map seam is
+   in flight, since spawn #0 must stay identical on server and client in
+   both modes.
 3. **Grapple coverage is a global ratio** — a real check would measure
    anchorable surface within the 25 m grapple range of actual spawns.
 4. **Border rule vs. test-map-style maps**: retune `BORDER_WALL_VOXELS`
@@ -124,8 +146,13 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    list) so invalid maps fail before meshing; keep the CLI dump path as a
    CI/debug aid.
 2. Decide the spawnfile format (or drop the CLI argument and require
-   in-process spawns).
-3. Replace the interim dump with BRMP when it lands; keep exact-length
-   validation so format drift fails loudly.
-4. Decide whether `build_test_map` should grow a validator-closed border
+   in-process spawns). `mapgen::spawn_points` now exists in-process;
+   the text spawnfile format above remains an interim CLI convenience.
+3. Replace the interim dump reader with BRMP (landed in PR #13); keep
+   exact-length validation so format drift fails loudly.
+4. Close the streaming gap: the client mesher spawns every in-range
+   chunk once at startup (one draw call per chunk, no `VisibilityRange`
+   LOD yet). Chunk streaming/LOD around the camera is in flight; until
+   it lands, draw-call counts come from `RenderStats`, not culling.
+5. Decide whether `build_test_map` should grow a validator-closed border
    or stay a dev arena with the border check off.
