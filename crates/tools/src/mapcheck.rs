@@ -600,10 +600,16 @@ pub fn dump_bytes(grid: &VoxelGrid) -> Vec<u8> {
     out
 }
 
-/// Write [`dump_bytes`] for `grid` to `path`; returns the byte length.
+/// Write [`dump_bytes`] for `grid` to `path` atomically (sibling
+/// `.tmp` file + rename, like `save_map`); returns the byte length.
 pub fn write_dump(grid: &VoxelGrid, path: &std::path::Path) -> std::io::Result<usize> {
     let bytes = dump_bytes(grid);
-    std::fs::write(path, &bytes)?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(bytes.len())
 }
 
@@ -1713,6 +1719,26 @@ mod tests {
         assert_eq!(spawns.len(), 1);
         assert!(parse_spawns_text("1 2\n").is_err());
         assert!(parse_spawns_text("nan 0 0\n").is_err());
+    }
+
+    #[test]
+    fn write_dump_atomic_round_trip() {
+        let g = arena();
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("brmp-dump-write-test-{}.dump", std::process::id()));
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&tmp);
+        let len = write_dump(&g, &path).unwrap();
+        assert_eq!(len, dump_bytes(&g).len());
+        assert!(!tmp.exists(), "tmp sibling must be renamed away");
+        let back = parse_dump_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back, g);
+        // Overwrite replaces cleanly.
+        let empty = VoxelGrid::empty(IVec3::new(1, 1, 1));
+        write_dump(&empty, &path).unwrap();
+        assert!(!tmp.exists());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
