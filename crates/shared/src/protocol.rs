@@ -1255,6 +1255,17 @@ mod tests {
     }
 
     #[test]
+    fn zone_warning_exact_bytes() {
+        // Reliable(ZoneWarning): server tag + Reliable variant (4) +
+        // ZoneWarning variant (8) + new_radius f32 LE =
+        // [2, 4, 8, 0, 0, 0xC0, 0x3F] for radius 1.5.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::ZoneWarning { new_radius: 1.5 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 8, 0, 0, 0xC0, 0x3F]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
