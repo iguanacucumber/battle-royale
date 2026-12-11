@@ -3565,6 +3565,38 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_preserves_upward_velocity_out_of_floor() {
+        // Sunk spawn moving up: depenetration pushes straight up
+        // to the floor top and preserves vel.y (zeroing only fires
+        // for velocity into the exited solid); gravity then
+        // applies for the tick and the probe tolerance still
+        // reports grounded over the floor.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 0.8, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 3.0, 0.0);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        let want_vy = 3.0 - cfg.gravity * dt;
+        assert!(
+            (out.pos.y - (1.0 + want_vy * dt)).abs() < 1e-4,
+            "pos.y {} want {}",
+            out.pos.y,
+            1.0 + want_vy * dt
+        );
+        assert!(
+            (out.vel.y - want_vy).abs() < 1e-4,
+            "vel.y {} want {want_vy}",
+            out.vel.y
+        );
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn depenetrate_no_free_candidate_leaves_position() {
         // Full-map ceiling overhead: every depenetration push
         // candidate lands in a solid (down into floor, sideways
