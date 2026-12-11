@@ -1841,6 +1841,43 @@ mod tests {
     }
 
     #[test]
+    fn mantle_expiry_snaps_only_within_tenth_of_ledge() {
+        // Mantle expiry (slide_timer reaches zero this tick) snaps
+        // pos.y onto the ledge top stored in slide_boost_speed only
+        // when within 0.1 m; timers clear either way and the body
+        // then integrates one gravity tick from the snapped height.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let run = |y: f32| {
+            let mut s = PlayerState::spawn(Vec3::new(10.0, y, 10.0), 0.0, &cfg);
+            s.move_state = MoveState::Mantling;
+            s.slide_timer = dt;
+            s.slide_boost_speed = 2.0;
+            step(&s, &PlayerInput::neutral(1), dt, &w, &cfg)
+        };
+        let snapped = run(1.95);
+        assert_eq!(snapped.slide_timer, 0.0);
+        assert_eq!(snapped.slide_boost_speed, 0.0);
+        assert!(
+            (snapped.pos.y - (2.0 - cfg.gravity * dt * dt)).abs() < 1e-4,
+            "pos.y {} want {}",
+            snapped.pos.y,
+            2.0 - cfg.gravity * dt * dt
+        );
+        assert_eq!(snapped.move_state, MoveState::Airborne);
+
+        let unsnapped = run(1.85);
+        assert_eq!(unsnapped.slide_timer, 0.0);
+        assert!(
+            (unsnapped.pos.y - (1.85 - cfg.gravity * dt * dt)).abs() < 1e-4,
+            "pos.y {} want {}",
+            unsnapped.pos.y,
+            1.85 - cfg.gravity * dt * dt
+        );
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
