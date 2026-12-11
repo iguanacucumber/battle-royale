@@ -3366,6 +3366,39 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_one_tick_exact_push_out_floor_and_wall() {
+        // One-tick exact depenetration (cf. the loose multi-tick
+        // recovery test above): sunk 0.2 m into the floor pushes
+        // straight up to the floor top; overlapping the wall face
+        // by 0.2 m pushes straight back to face-minus-radius.
+        let cfg = Config::default();
+        let dt = cfg.tick_dt();
+
+        let w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        let mut w = w;
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        let sunk = PlayerState::spawn(Vec3::new(10.0, 0.8, 10.0), 0.0, &cfg);
+        let out = step(&sunk, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert!((out.pos.y - 1.0).abs() < 1e-4, "pos.y {} want 1.0", out.pos.y);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+
+        w.fill_box(IVec3::new(40, 4, 36), IVec3::new(43, 11, 43), 5);
+        let overlapped = PlayerState::spawn(Vec3::new(9.8, 1.0, 10.0), 0.0, &cfg);
+        let out = step(&overlapped, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert!(
+            (out.pos.x - 9.6).abs() < 1e-4,
+            "pos.x {} want 9.6",
+            out.pos.x
+        );
+        assert_eq!(out.pos.y, 1.0);
+        assert_eq!(out.pos.z, 10.0);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grapple_attach_pull_and_release_cancel() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
