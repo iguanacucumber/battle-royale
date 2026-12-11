@@ -1213,6 +1213,11 @@ mod tests {
         // In-storage cells still work.
         g.set(IVec3::new(0, 0, 0), 5);
         assert_eq!(g.get(IVec3::new(0, 0, 0)), 5);
+        // is_exposed reads through the same length-safe get(): the one
+        // stored solid sees truncated neighbours as empty (exposed),
+        // and out-of-storage cells are never exposed — no panic.
+        assert!(g.is_exposed(IVec3::new(0, 0, 0)));
+        assert!(!g.is_exposed(IVec3::new(1, 1, 1)));
         g.set_no_grapple(IVec3::new(0, 0, 0), true);
         assert!(g.is_no_grapple(IVec3::new(0, 0, 0)));
     }
