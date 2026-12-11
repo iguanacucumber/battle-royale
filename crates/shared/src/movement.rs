@@ -1790,6 +1790,35 @@ mod tests {
     }
 
     #[test]
+    fn spawn_defaults_match_config() {
+        // spawn() seeds health/shield from cfg (not literals), Walk
+        // state, ready grapple, zeroed motion/slide, ungrounded alive.
+        let mut cfg = Config::default();
+        cfg.max_health = 37.0;
+        cfg.max_shield = 11.0;
+        let s = PlayerState::spawn(Vec3::new(1.0, 2.0, 3.0), 0.7, &cfg);
+        assert_eq!(s.pos, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(s.vel, Vec3::ZERO);
+        assert_eq!(s.yaw, 0.7);
+        assert_eq!(s.pitch, 0.0);
+        assert_eq!(s.health, 37.0);
+        assert_eq!(s.shield, 11.0);
+        assert_eq!(s.move_state, MoveState::Walk);
+        assert_eq!(s.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(s.grapple.anchor, Vec3::ZERO);
+        assert_eq!(s.grapple.pull_timer, 0.0);
+        assert_eq!(s.grapple.cooldown_timer, 0.0);
+        assert!(!s.grounded);
+        assert!(s.alive);
+        assert_eq!(s.slide_timer, 0.0);
+        assert_eq!(s.slide_boost_speed, 0.0);
+        let eye = s.eye_pos();
+        assert_eq!(eye.x, 1.0);
+        assert!((eye.y - 3.62).abs() < 1e-6);
+        assert_eq!(eye.z, 3.0);
+    }
+
+    #[test]
     fn grapple_no_grapple_surface_rejected() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
