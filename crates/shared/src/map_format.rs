@@ -468,8 +468,7 @@ pub fn load_map(path: impl AsRef<Path>) -> Result<MapData, MapFormatError> {
 /// touched). Concurrent saves to the same path race on the shared
 /// `.tmp` sibling; last rename wins.
 pub fn save_map(path: impl AsRef<Path>, data: &MapData) -> Result<(), MapFormatError> {
-    data.validate()?;
-    let bytes = encode_map(data);
+    let bytes = try_encode_map(data)?;
     let dest = path.as_ref();
     let tmp = dest.with_extension("tmp");
     std::fs::write(&tmp, &bytes).map_err(|e| io_with_path(dest, e))?;
