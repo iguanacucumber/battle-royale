@@ -154,7 +154,7 @@ floors for 400 m startup time/RAM budgeting, not target claims.
 | Bandwidth/player | <15 KB/s down, <3 KB/s up avg | UNKNOWN — TO MEASURE (design bound only: protocol caps packets at 1200 B in `shared::protocol`; per-player rates unmeasured) |
 | Audio RAM (Low) | <100 MB | UNKNOWN — TO MEASURE |
 | Audio thread CPU (20 players, target CPU) | <3% of one core, 0 underruns/10 min | UNKNOWN — TO MEASURE |
-| Audio voices | 32 Low / 64 High, per-category caps | UNKNOWN — TO MEASURE |
+| Audio voices | 32 Low / 64 High, per-category caps | UNKNOWN — TO MEASURE (preset caps documented in the Low-preset section above; measured concurrent voices unmeasured) |
 | GPU ms per AA mode | table in AA_TEST_PLAN.md | TO MEASURE (empty) |
 
 ## Per-milestone perf note (template — copy into every PR/milestone report)
