@@ -1444,6 +1444,24 @@ mod tests {
     }
 
     #[test]
+    fn loot_spawn_one_zeroed_item_exact_bytes() {
+        // Reliable(LootSpawn) with one zeroed LootItem: tags + vec
+        // len 1 + item fields (loot_id 0, empty weapon_id, pos_cm
+        // zeros, ammo_left 0) = [2, 4, 14, 1, 0, 0, 0, 0, 0, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::LootSpawn {
+            items: vec![LootItem {
+                loot_id: 0,
+                weapon_id: String::new(),
+                pos_cm: [0, 0, 0],
+                ammo_left: 0,
+            }],
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 14, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
