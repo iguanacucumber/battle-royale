@@ -1712,6 +1712,33 @@ mod tests {
     }
 
     #[test]
+    fn air_control_one_tick_accelerates_toward_sprint_projection() {
+        // Airborne Quake-style projection acceleration: from rest
+        // with a sprint wish, one tick adds
+        // sprint_speed * (1 - exp(-air_control*10*dt)) along facing,
+        // while gravity applies undamped in the air.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        let rate = cfg.air_control * 10.0;
+        let want_z = -cfg.sprint_speed * (1.0 - (-rate * dt).exp());
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-4);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
