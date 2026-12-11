@@ -1509,6 +1509,24 @@ mod tests {
     }
 
     #[test]
+    fn hit_confirm_nonzero_exact_bytes() {
+        // Reliable(HitConfirm) nonzero: tags + seq varint 300 +
+        // damage 1.5 f32 LE + killed true + ammo_left varint 300.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::HitConfirm {
+            seq: 300,
+            damage: 1.5,
+            killed: true,
+            ammo_left: 300,
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(
+            bytes,
+            [2, 4, 4, 0xAC, 0x02, 0, 0, 0xC0, 0x3F, 1, 0xAC, 0x02]
+        );
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
