@@ -375,6 +375,26 @@ mod tests {
     }
 
     #[test]
+    fn stage13_target_floors_at_end_radius() {
+        // Target floor activation tick-wise: stage 12 target is
+        // 200*0.75^12 = 6.33 (above the 5.0 floor), stage 13 would
+        // be 4.75 but clamps to zone_end_radius exactly; by the
+        // end of its shrink window (1170 + 45 s) current settles
+        // at the floor.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1215.0);
+        assert_eq!(z.stage, 13);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert!(
+            (z.current_radius - cfg.zone_end_radius).abs() < 0.05,
+            "current {} want ~{}",
+            z.current_radius,
+            cfg.zone_end_radius
+        );
+    }
+
+    #[test]
     fn nan_position_is_not_outside() {
         // NaN XZ distance compares false against the radius, so a
         // non-finite position reads as inside (no zone damage);
