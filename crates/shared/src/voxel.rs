@@ -1249,6 +1249,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_grid_queries_are_empty() {
+        // Zero-dims grid: every query degenerates safely (no panic, no
+        // phantom voxels), except the WorldQuery implicit floor.
+        let g = VoxelGrid::empty(IVec3::ZERO);
+        assert_eq!(g.chunk_voxels(IVec3::ZERO).count(), 0);
+        assert_eq!(g.exposed_face_count(), 0);
+        assert_eq!(g.solid_count(), 0);
+        assert!(!g.is_exposed(IVec3::ZERO));
+        assert_eq!(g.get(IVec3::ZERO), 0);
+        assert_eq!(g.ground_height(Vec3::ZERO, 1.0), Some(0.0));
+    }
+
+    #[test]
     fn fill_box_inclusive_and_clipped() {
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
         // Inclusive corners: (1,1,1)..=(2,2,2) is 8 voxels.
