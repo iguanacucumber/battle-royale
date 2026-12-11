@@ -1227,7 +1227,11 @@ mod tests {
         // Out-of-dims coords (positive overflow side and negative):
         // writes dropped, reads empty/false, no panic.
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
-        for c in [IVec3::new(999, 0, 0), IVec3::new(-1, 0, 0), IVec3::new(0, 0, 999)] {
+        for c in [
+            IVec3::new(999, 0, 0),
+            IVec3::new(-1, 0, 0),
+            IVec3::new(0, 0, 999),
+        ] {
             g.set_no_grapple(c, true);
             assert!(!g.is_no_grapple(c));
             assert_eq!(g.palette_at(c), 0);
