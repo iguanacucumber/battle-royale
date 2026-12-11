@@ -43,8 +43,9 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   grapple anchors, floating voxels, enclosed-void reachability. Input
   auto-detects BRMP (`.brmp`/magic, embedded spawns unless a spawnfile
   overrides) vs the tools dump; `--active [fixed|procedural|large400|
-  active]` validates the live generated map in-process instead (large400
-  structure-only). `--json` anywhere switches to one JSON report object.
+  active]` validates the live generated map in-process instead (all
+  kinds validate with spawns; reachability still skips above 64M
+  cells). `--json` anywhere switches to one JSON report object.
   Exit codes: 0 pass (warnings allowed), 1 validation errors,
   2 usage/IO/format (stderr text even with `--json`).
 - `mapbench [--json] [active|fixed|procedural|large400|all]` — headless
@@ -54,14 +55,16 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   `all` benches fixed+procedural (`large400` separately: seconds +
   ~250 MB grid). `--chunks` lists per-chunk stats for one kind instead
   of the totals. Latest numbers + caveats in `docs/PERF.md`.
-- `replay --selftest` — runs the built-in scenario
+- `replay [--json] --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
   prints the FNV-1a digest over per-tick quantized states (pos/vel at
   0.01 m, yaw/pitch/slide at 0.001, plus move/grapple state and flags).
   Same inputs ⇒ same digest; use it as a determinism regression check.
-- `credits` — prints `assets/MANIFEST.csv` grouped by licence with
-  attribution flags (same grouping as `tools/gen_credits.py`).
+  `--json` prints inputs/digest/final_pos as one JSON object.
+- `credits [--json]` — prints `assets/MANIFEST.csv` grouped by licence
+  with attribution flags (same grouping as `tools/gen_credits.py`);
+  `--json` switches to structured licenses/entries JSON.
 
 ### Fake lag (`LagQueue`, skeleton API unchanged)
 
