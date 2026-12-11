@@ -237,6 +237,30 @@ mod tests {
     }
 
     #[test]
+    fn stage3_mid_shrink_radius_is_linear_midpoint() {
+        // Stage-3 midpoint (t = 270 + 22.5 s): prev_radius is
+        // 200 * 0.75^2 = 112.5, target is 200 * 0.75^3 = 84.375,
+        // halfway through the shrink window the radius sits at
+        // their linear midpoint, damage at stage 3.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 292.5);
+        assert_eq!(z.stage, 3);
+        assert!((z.target_radius - 84.375).abs() < 0.01);
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 98.4375).abs() < 0.05,
+            "current {} want ~98.4375",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 20.0); // 5 * (1 + 3)
+    }
+
+    #[test]
     fn large_dt_advances_multiple_stages() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
