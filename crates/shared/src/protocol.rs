@@ -814,6 +814,16 @@ mod tests {
     }
 
     #[test]
+    fn pickup_loot_exact_bytes() {
+        // Reliable(PickupLoot): client tag + Reliable variant (4) +
+        // PickupLoot variant (6) + loot_id varint 300 = [1,4,6,0xAC,0x02].
+        let msg = ClientMsg::Reliable(ReliableClientEvent::PickupLoot { loot_id: 300 });
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes, [1, 4, 6, 0xAC, 0x02]);
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
