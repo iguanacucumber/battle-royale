@@ -585,6 +585,55 @@ mod tests {
     }
 
     #[test]
+    fn stage6_shrink_settles_to_target_then_holds() {
+        // Stage-6 settled plateau (cf. stage-2/3/4/5 settle/hold):
+        // stage 6 starts at 540 s (6 * 90 s interval), target is
+        // max(200 * 0.75^6, 5) = 35.595703125, prev_radius is
+        // 200 * 0.75^(6-1) = 47.4609375, and the shrink window is
+        // interval * 0.5 = 45 s (2700 ticks at dt = 1/60, each adding
+        // dt/45 to progress, clamped by `.min(1.0)`), so at
+        // 540 + 45 = 585 s progress has clamped at 1.0 and
+        // current = 47.4609375 + (35.595703125 - 47.4609375) * 1.0
+        // = 35.595703125. `run` ticks `(secs / dt) as u64` times:
+        // 585 s is 35100 ticks, and a further 30 s (1800 ticks)
+        // reaches t=615, before stage 7 at 630 s. The > 0.99 /
+        // 0.05 m bounds only cover f32 accumulation over those
+        // 35100 ticks (one tick short of the clamp would be
+        // 2699/2700 ~= 0.9996 progress, ~(47.4609375 - 35.595703125)
+        // / 2700 ~= 0.004 m off target), mirroring the stage-4/5
+        // tolerance rationale.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 585.0);
+        assert_eq!(z.stage, 6);
+        assert!(
+            (z.target_radius - 35.5957).abs() < 0.01,
+            "target {} want ~35.5957",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 35.5957).abs() < 0.05,
+            "current {} want ~35.5957",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=615, before stage 7 at 630 s
+        assert_eq!(z.stage, 6);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 35.0); // 5 * (1 + 6)
+    }
+
+    #[test]
     fn nan_position_is_not_outside() {
         // NaN XZ distance compares false against the radius, so a
         // non-finite position reads as inside (no zone damage);
