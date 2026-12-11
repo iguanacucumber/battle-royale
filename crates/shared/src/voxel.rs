@@ -240,6 +240,17 @@ impl VoxelGrid {
         self.voxels.iter().filter(|&&v| v != 0).count()
     }
 
+    /// Number of solid voxels tagged no-grapple (flags on empty voxels
+    /// are not counted). Zips `voxels`/`no_grapple`, so malformed
+    /// shorter storage counts only the paired prefix.
+    pub fn no_grapple_solid_count(&self) -> usize {
+        self.voxels
+            .iter()
+            .zip(self.no_grapple.iter())
+            .filter(|(v, ng)| **v != 0 && **ng)
+            .count()
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -756,6 +767,23 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn no_grapple_solid_count_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        assert_eq!(g.no_grapple_solid_count(), 0);
+        g.set(IVec3::new(0, 0, 0), 1);
+        g.set(IVec3::new(1, 0, 0), 1);
+        g.set_no_grapple(IVec3::new(0, 0, 0), true);
+        // Flag on an empty voxel does not count.
+        g.set_no_grapple(IVec3::new(2, 0, 0), true);
+        assert_eq!(g.no_grapple_solid_count(), 1);
+        g.set_no_grapple(IVec3::new(1, 0, 0), true);
+        assert_eq!(g.no_grapple_solid_count(), 2);
+        // Clearing the voxel (id 0) drops it from the count.
+        g.set(IVec3::new(0, 0, 0), 0);
+        assert_eq!(g.no_grapple_solid_count(), 1);
     }
 
     #[test]

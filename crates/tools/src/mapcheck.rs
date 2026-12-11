@@ -303,12 +303,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
     }
 
     // -- no-grapple coverage ----------------------------------------------
-    let no_grapple_count = grid
-        .voxels
-        .iter()
-        .zip(grid.no_grapple.iter())
-        .filter(|pair| *pair.0 != 0 && *pair.1)
-        .count();
+    let no_grapple_count = grid.no_grapple_solid_count();
     let ratio = no_grapple_count as f32 / solid_count as f32;
     if ratio > cfg.max_no_grapple_ratio {
         issues.push(MapIssue {
