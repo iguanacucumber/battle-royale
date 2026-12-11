@@ -13,6 +13,8 @@ export CARGO_TARGET_DIR=/home/user/projects/battle-royale/target
 cargo test -p tools
 cargo run -q -p tools -- --help          # (also: no args)
 cargo run -q -p tools -- vox <file.vox>  # stats; graceful error + exit 1 if missing/bad
+cargo run -q -p tools -- mapcheck --active procedural   # validate live map (exit 1 = errors)
+cargo run -q -p tools -- mapbench --json large400       # headless stats as JSON
 cargo run -q -p tools -- replay --selftest
 cargo run -q -p tools -- credits [assets/MANIFEST.csv]
 cargo run -q -p tools -- bots            # points at the server-crate harness
@@ -29,6 +31,22 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   Optional `vox <path> <out.dump|.brmp>` writes the grid as a tools dump
   (for `mapcheck`) or, by `.brmp` extension, as BRMP v1 with the full
   palette (loadable via `BR_MAP_FILE`, validated by `mapcheck`).
+- `mapcheck [--json] [--active [kind]] <dump|.brmp> [spawnfile]` —
+  validates a map (rules/thresholds in `docs/MAP.md`): spawn
+  ground/headroom, border, no-grapple ratio, per-spawn raycast-reachable
+  grapple anchors, floating voxels, enclosed-void reachability. Input
+  auto-detects BRMP (`.brmp`/magic, embedded spawns unless a spawnfile
+  overrides) vs the tools dump; `--active [fixed|procedural|large400|
+  active]` validates the live generated map in-process instead (large400
+  structure-only). `--json` anywhere switches to one JSON report object.
+  Exit codes: 0 pass (warnings allowed), 1 validation errors,
+  2 usage/IO/format (stderr text even with `--json`).
+- `mapbench [--json] [active|fixed|procedural|large400|all]` — headless
+  map geometry stats (no GPU): dims, nonempty voxels/chunks, exact
+  exposed-face count, estimated draw calls (= nonempty chunks under the
+  current renderer), BRMP encoded size, grid memory, generation time.
+  `all` benches fixed+procedural (`large400` separately: seconds +
+  ~250 MB grid). Latest numbers + caveats in `docs/PERF.md`.
 - `replay --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
