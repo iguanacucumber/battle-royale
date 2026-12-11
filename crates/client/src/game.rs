@@ -45,7 +45,7 @@ use std::time::Instant;
 pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared-map plateau centre == server spawn #0
 const MOUSE_SENS: f32 = 0.0022;
 const TRACER_POOL: usize = 32;
-const TRACER_LIFE_S: f32 = 0.06;
+const TRACER_LIFE_S: f32 = 0.12;
 const HITMARKER_S: f32 = 0.1;
 const RECON_DECAY_S: f32 = 0.1;
 const INTERP_DELAY_S: f32 = 0.1;
@@ -448,9 +448,14 @@ fn setup_visuals(
         unlit: true,
         ..default()
     });
+    // Additive + unlit: tracer adds bloom-like heat over the world instead
+    // of occluding it (fade is the thickness shrink in update_tracers —
+    // the material is shared across the pool, so no per-tracer alpha).
     let tracer_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.85, 0.4),
-        emissive: Color::srgb(1.0, 0.7, 0.25).into(),
+        emissive: Color::srgb(1.6, 1.05, 0.35).into(),
+        alpha_mode: bevy::material::AlphaMode::Add,
+        unlit: true,
         ..default()
     });
     // Downloaded CC0 Blocky Characters (assets/models/blocky-characters):
@@ -629,6 +634,7 @@ fn fixed_tick(
     mut local: ResMut<LocalPlayer>,
     mut net: ResMut<NetClient>,
     mut audio_q: ResMut<AudioEventQueue>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     menu: Res<MenuState>,
 ) {
     let dt = world.cfg.tick_dt();
@@ -844,6 +850,9 @@ fn fixed_tick(
             local.hitmarker_timer = HITMARKER_S;
         }
         local.pending_tracers.push((origin + dir * 0.6, end));
+        if world_end.is_some() || remote_hit {
+            vfx_q.impact_burst(end, remote_hit);
+        }
         audio_q.push_event(SfxEvent::WeaponFire {
             weapon: WeaponKind::Rifle,
             far: false,
@@ -882,6 +891,7 @@ fn net_recv(
     mut net: ResMut<NetClient>,
     mut remotes: ResMut<RemotePlayers>,
     mut audio_q: ResMut<AudioEventQueue>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     mut menu: ResMut<MenuState>,
 ) {
     // Drain socket first so the borrow ends before processing mutates net.
@@ -972,6 +982,7 @@ fn net_recv(
                 }
                 if !ack.alive && local.death_cause.is_none() {
                     local.death_cause = Some("server".into());
+                    vfx_q.death_puff(local.state.pos + Vec3::new(0.0, 0.9, 0.0));
                 }
             }
             ServerMsg::Snapshot {
@@ -1044,6 +1055,7 @@ fn net_recv(
                     } else {
                         SfxEvent::HitMarker
                     });
+                    vfx_q.hit_pop(killed);
                     eprintln!("client: HitConfirm seq={seq} dmg={damage:.0} killed={killed}");
                 }
                 ReliableServerEvent::LobbyUpdate {
@@ -1090,6 +1102,7 @@ fn net_recv(
                     local.state.grapple.phase = GrapplePhase::Attached;
                     local.state.grapple.anchor = anchor;
                     audio_q.push_event(SfxEvent::GrappleAttach);
+                    vfx_q.grapple_spark(anchor);
                 }
                 ReliableServerEvent::GrappleReject => {
                     local.grapple_rejected_timer = 0.6;
@@ -1097,6 +1110,9 @@ fn net_recv(
                     local.state.grapple.cooldown_timer = world.cfg.grapple_cooldown;
                 }
                 ReliableServerEvent::Death { cause } => {
+                    if local.death_cause.is_none() {
+                        vfx_q.death_puff(local.state.pos + Vec3::new(0.0, 0.9, 0.0));
+                    }
                     audio_q.push_event(SfxEvent::Death);
                     local.state.alive = false;
                     local.state.vel = Vec3::ZERO;
@@ -1313,6 +1329,7 @@ fn update_remotes(
     world: Res<LocalWorld>,
     mut audio_q: ResMut<AudioEventQueue>,
     mut remotes: ResMut<RemotePlayers>,
+    mut vfx_q: ResMut<crate::vfx::VfxQueue>,
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
 ) {
@@ -1379,12 +1396,19 @@ fn update_remotes(
             tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, 0.0, 0.0);
         }
         let dead = remotes.health.get(&id).copied().unwrap_or(1) == 0;
+        let was_visible = visibility
+            .get(vis.root)
+            .map(|v| *v != Visibility::Hidden)
+            .unwrap_or(true);
         if let Ok(mut v) = visibility.get_mut(vis.root) {
             *v = if dead {
                 Visibility::Hidden
             } else {
                 Visibility::Inherited
             };
+        }
+        if dead && was_visible {
+            vfx_q.death_puff(pos + Vec3::new(0.0, 0.9, 0.0));
         }
         // Procedural limb swing scaled by speed (parts rotate about centre;
         // pivot-perfect voxel animation is a polish item).
@@ -1673,16 +1697,21 @@ fn update_tracers(
             }
             continue;
         }
-        let dir = tr.to - tr.from;
+        // Fade curve: thickness tapers 0.05 -> ~0.006 and the tail end
+        // recedes toward the target (shared additive material, so scale
+        // is the fade proxy). Reads faster than the old 0.03/0.06s streak.
+        let t01 = (tr.age / TRACER_LIFE_S).clamp(0.0, 1.0);
+        let from = tr.from.lerp(tr.to, t01 * 0.45);
+        let dir = tr.to - from;
         let len = dir.length().max(0.001);
         let up = if dir.normalize().abs().dot(Vec3::Y) > 0.99 {
             Vec3::X
         } else {
             Vec3::Y
         };
-        let mid = (tr.from + tr.to) * 0.5;
+        let mid = (from + tr.to) * 0.5;
         let mut tf = Transform::from_translation(mid).looking_at(tr.to, up);
-        let thick = 0.03 * (1.0 - tr.age / TRACER_LIFE_S).max(0.1);
+        let thick = 0.05 * (1.0 - t01).powf(1.5).max(0.12);
         tf.scale = Vec3::new(thick, thick, len);
         if let Ok(mut t) = transforms.get_mut(e) {
             *t = tf;
