@@ -127,26 +127,18 @@ pub struct BuiltMap {
 /// Source label for [`MapKind::Active`] given the env selection
 /// (`BR_MAP_FILE` path, `BR_MAP=large400`, `BR_MAP=procedural`). Pure
 /// for tests; mirrors `build_active_map` precedence (BRMP first).
-pub fn active_source_label(
-    brmp_path: Option<&str>,
-    large: bool,
-    procedural: bool,
-) -> String {
+pub fn active_source_label(brmp_path: Option<&str>, large: bool, procedural: bool) -> String {
     match (brmp_path, large, procedural) {
         (Some(p), _, _) => {
             format!("shared::build_active_map() -> BRMP file (BR_MAP_FILE={p})")
         }
-        (None, true, _) => {
-            "shared::build_active_map() -> large400 (BR_MAP=large400)".to_string()
-        }
+        (None, true, _) => "shared::build_active_map() -> large400 (BR_MAP=large400)".to_string(),
         (None, false, true) => {
             "shared::build_active_map() -> procedural (BR_MAP=procedural)".to_string()
         }
-        (None, false, false) => {
-            "shared::build_active_map() -> fixed test map \
+        (None, false, false) => "shared::build_active_map() -> fixed test map \
              (BR_MAP unset or not 'procedural'/'large400')"
-                .to_string()
-        }
+            .to_string(),
     }
 }
 
@@ -624,16 +616,9 @@ pub fn run_cli(args: &[String]) -> i32 {
     if chunks_mode {
         let chunks = per_chunk_stats(&built.grid);
         if json {
-            println!(
-                "{}",
-                render_json_array(&render_chunk_json_objects(&chunks))
-            );
+            println!("{}", render_json_array(&render_chunk_json_objects(&chunks)));
         } else {
-            println!(
-                "mapbench chunks: {} ({})",
-                kind.label(),
-                built.source
-            );
+            println!("mapbench chunks: {} ({})", kind.label(), built.source);
             let lines = render_chunk_lines(&chunks);
             if !lines.is_empty() {
                 println!("{lines}");
@@ -844,8 +829,14 @@ mod tests {
         let chunks = per_chunk_stats(&g);
         assert_eq!(chunks.len(), 2);
         let lines = render_chunk_lines(&chunks);
-        assert!(lines.contains("chunk (0,0,0): nonempty=1 faces=5"), "{lines}");
-        assert!(lines.contains("chunk (1,0,0): nonempty=1 faces=5"), "{lines}");
+        assert!(
+            lines.contains("chunk (0,0,0): nonempty=1 faces=5"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("chunk (1,0,0): nonempty=1 faces=5"),
+            "{lines}"
+        );
         assert_eq!(render_chunk_lines(&[]), "");
         let objects = render_chunk_json_objects(&chunks);
         assert_eq!(objects.len(), 2);
@@ -879,10 +870,7 @@ mod tests {
 
     #[test]
     fn bench_all_kinds_excludes_large400() {
-        assert_eq!(
-            bench_all_kinds(),
-            [MapKind::Fixed, MapKind::Procedural]
-        );
+        assert_eq!(bench_all_kinds(), [MapKind::Fixed, MapKind::Procedural]);
         let arr = render_json_array(&["{\"a\": 1}".to_string(), "{\"b\": 2}".to_string()]);
         assert!(arr.starts_with("[\n{"), "{arr}");
         assert!(arr.contains("},\n{"), "{arr}");
@@ -900,7 +888,10 @@ mod tests {
     #[test]
     fn active_source_label_precedence() {
         // BR_MAP_FILE beats both generated modes (build_active_map order).
-        assert!(active_source_label(Some("m.brmp"), true, true).contains("BRMP file (BR_MAP_FILE=m.brmp)"));
+        assert!(
+            active_source_label(Some("m.brmp"), true, true)
+                .contains("BRMP file (BR_MAP_FILE=m.brmp)")
+        );
         assert!(active_source_label(Some("m.brmp"), false, false).contains("BRMP file"));
         assert!(active_source_label(None, true, true).contains("large400"));
         assert!(active_source_label(None, false, true).contains("procedural"));
@@ -918,13 +909,19 @@ mod tests {
             Duration::from_millis(12),
         );
         assert!(json.contains("\"map\": \"fixed\""), "{json}");
-        assert!(json.contains("\"source\": \"src \\\"quoted\\\"\""), "{json}");
+        assert!(
+            json.contains("\"source\": \"src \\\"quoted\\\"\""),
+            "{json}"
+        );
         assert!(json.contains("\"dims\": [4, 4, 4]"), "{json}");
         assert!(json.contains("\"dims_m\": [1.00, 1.00, 1.00]"), "{json}");
         assert!(json.contains("\"nonempty_voxels\": 1"), "{json}");
         assert!(json.contains("\"palette_ids_used\": [1]"), "{json}");
         assert!(json.contains("\"exposed_faces\": 6"), "{json}");
-        assert!(json.contains(&format!("\"est_draw_calls\": {}", stats.est_draw_calls)), "{json}");
+        assert!(
+            json.contains(&format!("\"est_draw_calls\": {}", stats.est_draw_calls)),
+            "{json}"
+        );
         assert!(json.contains("\"generation_ms\": 12.0"), "{json}");
     }
 }

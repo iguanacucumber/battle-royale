@@ -963,10 +963,8 @@ mod tests {
     fn save_map_atomic_replaces_and_preserves_on_error() {
         let mut data = sample_map();
         data.spawn_points = vec![[0.0, 0.25, -1.23]];
-        let path = std::env::temp_dir().join(format!(
-            "brmp-map-atomic-test-{}.brmp",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("brmp-map-atomic-test-{}.brmp", std::process::id()));
         let tmp = path.with_extension("tmp");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&tmp);
@@ -1005,9 +1003,6 @@ mod tests {
         assert!(matches!(load_map(&missing), Err(MapFormatError::Io(_))));
         // The I/O error names the file that could not be read.
         let err = load_map(&missing).unwrap_err();
-        assert!(
-            err.to_string().contains("brmp-map-format-missing"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("brmp-map-format-missing"), "{err}");
     }
 }
