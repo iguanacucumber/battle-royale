@@ -234,7 +234,12 @@ pub struct MapData {
     pub no_grapple: Vec<u8>,
     /// Spawn point positions in metres (cm-quantized in the file).
     pub spawn_points: Vec<[f32; 3]>,
-    /// Loot point positions in metres. Reserved in v1; usually empty.
+    /// Loot point positions in metres. Empty in generated maps
+    /// ([`MapData::from_grid`] leaves it empty); in `BR_MAP_FILE`
+    /// mode a non-empty list is consumed by the server as the floor
+    /// loot placement source (snapped to the grid surface, weapons
+    /// cycled as for derived loot), falling back to grid-derived
+    /// loot when empty.
     pub loot_points: Vec<[f32; 3]>,
 }
 

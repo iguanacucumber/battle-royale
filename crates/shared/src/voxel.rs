@@ -756,7 +756,31 @@ pub fn brmp_map_path() -> Option<String> {
 pub fn build_map_from_brmp_bytes(
     bytes: &[u8],
 ) -> Result<VoxelGrid, crate::map_format::MapFormatError> {
-    crate::map_format::decode_map(bytes)?.to_grid()
+    Ok(build_map_with_spawns_and_loot_from_brmp_bytes(bytes)?.0)
+}
+
+/// [`build_map_from_brmp_bytes`] plus the file's embedded spawn and
+/// loot points as authored (feet/loot positions in metres, unsnapped,
+/// in file order; either list empty when the file embeds none). Pure
+/// core of [`build_active_map_with_spawns_and_loot`]; never panics on
+/// malformed input (typed [`crate::map_format::MapFormatError`]
+/// instead).
+pub fn build_map_with_spawns_and_loot_from_brmp_bytes(
+    bytes: &[u8],
+) -> Result<(VoxelGrid, Vec<Vec3>, Vec<Vec3>), crate::map_format::MapFormatError> {
+    let data = crate::map_format::decode_map(bytes)?;
+    let grid = data.to_grid()?;
+    Ok((
+        grid,
+        map_points_to_vec3(&data.spawn_points),
+        map_points_to_vec3(&data.loot_points),
+    ))
+}
+
+/// BRMP `[f32; 3]` points -> [`Vec3`], verbatim (cm quantization
+/// already applied by the format codec).
+fn map_points_to_vec3(points: &[[f32; 3]]) -> Vec<Vec3> {
+    points.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect()
 }
 
 /// The live map for server, renderer and prediction: the BRMP file named
@@ -792,7 +816,10 @@ pub fn build_active_map() -> VoxelGrid {
 /// [`build_active_map`] plus the BRMP file's embedded spawn points,
 /// loaded in the same single construction (one file load in
 /// `BR_MAP_FILE` mode, one generated grid otherwise; no caller needs
-/// to build/load the active map twice).
+/// to build/load the active map twice). Delegates to
+/// [`build_active_map_with_spawns_and_loot`], discarding the loot
+/// points: existing callers (client install, tools) keep this exact
+/// signature/behaviour and never re-read the file for spawns.
 ///
 /// The returned spawns are the file's embedded points **as authored**
 /// (feet positions in metres, unsnapped, in file order): in
@@ -806,20 +833,39 @@ pub fn build_active_map() -> VoxelGrid {
 /// unified [`spawn_points_for_map`] pure core. The grid part is
 /// identical to [`build_active_map`] in every mode.
 pub fn build_active_map_with_spawns() -> (VoxelGrid, Vec<Vec3>) {
+    let (grid, spawns, _loot) = build_active_map_with_spawns_and_loot();
+    (grid, spawns)
+}
+
+/// [`build_active_map_with_spawns`] plus the BRMP file's embedded
+/// loot points, from the same single construction (the new primary
+/// seam; [`build_active_map_with_spawns`] delegates here). Tuple
+/// shape mirrors it with a third element rather than a new struct:
+/// call sites destructure positionally everywhere today, and only
+/// the server consumes the loot list.
+///
+/// The loot points are **as authored** (`[f32; 3]` -> [`Vec3`]
+/// verbatim, unsnapped, in file order): in `BR_MAP_FILE` mode the
+/// server places floor loot at them (snapped to the grid surface
+/// there) when the list is non-empty. Following the spawn semantics,
+/// the list is empty when the file embeds no loot points, and always
+/// empty in generated modes (no file to embed points).
+pub fn build_active_map_with_spawns_and_loot() -> (VoxelGrid, Vec<Vec3>, Vec<Vec3>) {
     if let Some(path) = brmp_map_path() {
         let data = crate::map_format::load_map(&path)
             .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: failed to load BRMP map: {e}"));
         let grid = data
             .to_grid()
             .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: invalid BRMP map: {e}"));
-        let embedded = data
-            .spawn_points
-            .iter()
-            .map(|p| Vec3::new(p[0], p[1], p[2]))
-            .collect();
-        return (grid, embedded);
+        let spawns = map_points_to_vec3(&data.spawn_points);
+        let loot = map_points_to_vec3(&data.loot_points);
+        return (grid, spawns, loot);
     }
-    (build_map_for_kind(active_map_kind()), Vec::new())
+    (
+        build_map_for_kind(active_map_kind()),
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// Which generated map [`build_active_map`] produces under `BR_MAP`.
@@ -2015,6 +2061,74 @@ mod spawn_unify_tests {
             assert!(embedded.is_empty(), "generated modes embed no spawns");
             assert_eq!(grid, build_active_map());
             assert_eq!(grid, build_map_for_kind(active_map_kind()));
+        }
+    }
+
+    #[test]
+    fn brmp_bytes_seam_returns_embedded_loot_points() {
+        // Pure bytes core (no env): BRMP bytes carrying loot_points
+        // (set after from_grid, which starts them empty) round-trip
+        // through encode -> the spawns-and-loot loader, as authored.
+        // Coordinates are multiples of 0.25 m so the format's cm
+        // quantization is exact.
+        let mut g = VoxelGrid::empty(IVec3::new(16, 8, 16));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(15, 0, 15), 3);
+        let mut data = crate::map_format::MapData::from_grid(
+            &g,
+            "test-brmp-loot",
+            vec![[0, 0, 0, 0], [10, 20, 30, 255]],
+            vec![[1.25, 0.25, -2.5]],
+        );
+        data.loot_points = vec![[3.75, 0.5, 5.0], [-1.0, 2.25, 7.5]];
+        let bytes = crate::map_format::encode_map(&data);
+
+        let (grid, spawns, loot) =
+            build_map_with_spawns_and_loot_from_brmp_bytes(&bytes).expect("valid BRMP must decode");
+        assert_eq!(grid.dims, g.dims);
+        assert_eq!(grid.voxels, g.voxels);
+        assert_eq!(spawns, vec![Vec3::new(1.25, 0.25, -2.5)]);
+        assert_eq!(
+            loot,
+            vec![Vec3::new(3.75, 0.5, 5.0), Vec3::new(-1.0, 2.25, 7.5)]
+        );
+        // The grid-only bytes seam is the same grid (delegation).
+        assert_eq!(build_map_from_brmp_bytes(&bytes).expect("valid"), grid);
+    }
+
+    #[test]
+    fn brmp_bytes_seam_empty_loot_is_empty() {
+        // A file embedding spawns but no loot yields an empty loot
+        // list (not an error), spawns unaffected.
+        let mut g = VoxelGrid::empty(IVec3::new(4, 3, 4));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(3, 0, 3), 3);
+        let data = crate::map_format::MapData::from_grid(
+            &g,
+            "test-brmp-no-loot",
+            vec![[0, 0, 0, 0]],
+            vec![[1.0, 2.0, 3.0]],
+        );
+        assert!(data.loot_points.is_empty());
+        let bytes = crate::map_format::encode_map(&data);
+        let (_grid, spawns, loot) =
+            build_map_with_spawns_and_loot_from_brmp_bytes(&bytes).expect("valid BRMP must decode");
+        assert_eq!(spawns, vec![Vec3::new(1.0, 2.0, 3.0)]);
+        assert!(loot.is_empty(), "file embeds no loot points");
+    }
+
+    #[test]
+    fn with_spawns_and_loot_generated_modes_are_empty() {
+        // Generated modes have no file to embed points in: both lists
+        // empty, grid identical to build_active_map, and the
+        // spawns-only seam agrees (it delegates here). Guarded like
+        // the sibling test so an exported BR_MAP_FILE cannot skew it.
+        if brmp_map_path().is_none() {
+            let (grid, spawns, loot) = build_active_map_with_spawns_and_loot();
+            assert!(spawns.is_empty(), "generated modes embed no spawns");
+            assert!(loot.is_empty(), "generated modes embed no loot");
+            assert_eq!(grid, build_active_map());
+            let (grid2, spawns2) = build_active_map_with_spawns();
+            assert_eq!(grid2, grid);
+            assert_eq!(spawns2, spawns);
         }
     }
 }
