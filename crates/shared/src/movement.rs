@@ -2763,6 +2763,95 @@ mod tests {
     }
 
     #[test]
+    fn step_grapple_attaches_through_water_slab_to_lakebed() {
+        // Fresh attach through water (step()/validate_grapple
+        // composition): the validate ray from eye + aim*capsule_radius
+        // passes through non-solid water voxels and anchors on the
+        // solid lakebed top, and the same-tick pull survives the
+        // detach-distance and LOS cancel checks.
+        //
+        // Geometry (voxel = 0.25 m): floor y<4 tops at 1.0 m; water
+        // slab (32,4,96)-(47,7,103) spans x 8..12 m, y 1..2 m,
+        // z 24..26 m. Spawn (10,1,26) gives eye (10,2.62,26); aim
+        // (0,-1,-1) normalized is (0,-0.7071068,-0.7071068), so the
+        // validate origin is eye + aim*0.4 = (10, 2.3371573,
+        // 25.7171573). Reaching the lakebed top y=1.0 takes
+        // t = (2.3371573-1.0)/0.7071068 = 1.891026, hence anchor
+        // z = 25.7171573 - 0.7071068*1.891026 = 25.7171573-1.3371573
+        // = 24.38 (equal y/z slopes make dz == dy). The ray enters
+        // the water top y=2.0 at z=25.38 and crosses only non-solid
+        // water until the bed. Pre-move in_water is false: the torso
+        // probes (pos.y+0.3/+0.9) at z=26 land in voxel z=104, just
+        // outside the slab (96..=103), so dry gravity applies and no
+        // water drag scales the pull.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(
+            IVec3::new(32, 4, 96),
+            IVec3::new(47, 7, 103),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        // A voxel on the ray path inside the slab is water and
+        // pass-through; the bed voxel under the anchor is solid.
+        assert_eq!(
+            w.palette_at(IVec3::new(40, 6, 99)),
+            crate::voxel::WATER_PALETTE_ID
+        );
+        assert!(!w.is_solid(IVec3::new(40, 6, 99)));
+        assert!(w.is_solid(IVec3::new(40, 3, 97)));
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 1.0, 26.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::new(0.0, -1.0, -1.0).normalize();
+        inp.grapple_held = true;
+
+        let (v, anchor) = validate_grapple(&s, &inp, &w, &cfg);
+        assert_eq!(v, GrappleVerdict::Ok);
+        let a = anchor.expect("anchor on lakebed through water");
+        assert!((a.x - 10.0).abs() < 1e-3, "anchor x={}", a.x);
+        assert!((a.y - 1.0).abs() < 1e-3, "anchor y={}", a.y);
+        assert!((a.z - 24.38).abs() < 1e-3, "anchor z={}", a.z);
+
+        // No same-tick cancel: detach distance from pos+(0,1,0) is
+        // sqrt((1.0-2.0)^2 + (24.38-26.0)^2) = sqrt(1+1.62^2)
+        // = 1.904 > grapple_detach_dist (1.5), and the LOS ray from
+        // the eye hits the bed exactly at the anchor (1.62*sqrt(2)
+        // away), so hit.dist < dist-0.25 is false.
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert_eq!(out.grapple.anchor, a);
+        assert!((out.grapple.pull_timer - dt).abs() < 1e-6);
+
+        // Pull dir eye->anchor is (0,-0.7071068,-0.7071068); grapple
+        // accel adds dir*3*grapple_pull_speed*dt = dir*1.0 this tick
+        // (no water drag: in_water is false pre-move), then dry
+        // gravity subtracts 20*dt from vel.y. The grounded vel.y
+        // clamp is exempt while Attached, so pre-integration vel.y
+        // is -0.7071068-0.3333333 = -1.0404401; the Y integration is
+        // then blocked by the lakebed (move_axis clamps pos.y to
+        // the 1.0 m face and zeroes vel.y), while z moves freely.
+        assert_eq!(out.vel.x, 0.0);
+        let want_hs = -cfg.grapple_pull_speed * 3.0 * dt * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (out.vel.z - want_hs).abs() < 1e-3,
+            "vel.z {} want {want_hs}",
+            out.vel.z
+        );
+        assert_eq!(out.vel.y, 0.0);
+        assert!((out.pos.x - 10.0).abs() < 1e-3, "pos x={}", out.pos.x);
+        assert!((out.pos.y - 1.0).abs() < 1e-3, "pos y={}", out.pos.y);
+        let want_z = 26.0 + want_hs * dt;
+        assert!(
+            (out.pos.z - want_z).abs() < 1e-3,
+            "pos.z {} want {want_z}",
+            out.pos.z
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grounded_lakebed_jump_swimup_clamps_to_cap() {
         // Grounded jump on the lakebed: jump velocity is set, then
         // the water branch adds swim-up and clamps vel.y to exactly
