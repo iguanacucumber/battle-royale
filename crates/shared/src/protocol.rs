@@ -762,6 +762,25 @@ mod tests {
     }
 
     #[test]
+    fn fire_exact_byte_length_and_roundtrip() {
+        // Minimal Fire: client tag + Fire variant + seq varint +
+        // time f32 + origin f32x3 + dir f32x3 + weapon len varint:
+        // 1+1+1+4+12+12+1 = 32 bytes for seq 1 and empty weapon.
+        let msg = ClientMsg::Fire {
+            seq: 1,
+            server_time_estimate: 0.0,
+            origin: glam::Vec3::ZERO,
+            dir: glam::Vec3::NEG_Z,
+            weapon_id: String::new(),
+        };
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 2); // Fire variant index
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
