@@ -1419,6 +1419,16 @@ mod tests {
     }
 
     #[test]
+    fn loot_despawn_exact_bytes() {
+        // Reliable(LootDespawn): server tag + Reliable variant (4) +
+        // LootDespawn variant (15) + loot_id varint 300.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::LootDespawn { loot_id: 300 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 15, 0xAC, 0x02]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
