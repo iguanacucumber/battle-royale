@@ -431,6 +431,40 @@ mod tests {
         }
     }
     #[test]
+    fn preset_full_table_matches_plan_values() {
+        // Every field of every preset row, exact: render scale,
+        // textures, fog endpoints, view distance, lights, vfx
+        // density and voice limits (shadow rows already pinned in
+        // preset_shadows_and_fog_match_plan above).
+        let fields = |t: PresetTable| {
+            (
+                t.render_scale,
+                t.shadow_map_size,
+                t.shadow_cascades,
+                t.shadow_distance_m,
+                t.fog_start_m,
+                t.fog_end_m,
+                t.max_texture_size,
+                t.view_distance_m,
+                t.dynamic_lights,
+                t.vfx_density,
+                t.voice_limit,
+            )
+        };
+        assert_eq!(
+            fields(quality_preset(QualityPreset::Low)),
+            (0.70, 1024, 1, 40.0, 50.0, 130.0, 512, 150.0, 2, 0.5, 32)
+        );
+        assert_eq!(
+            fields(quality_preset(QualityPreset::Medium)),
+            (0.85, 1024, 2, 80.0, 85.0, 215.0, 1024, 250.0, 4, 0.75, 64)
+        );
+        assert_eq!(
+            fields(quality_preset(QualityPreset::High)),
+            (1.0, 2048, 3, 150.0, 140.0, 340.0, 2048, 400.0, 8, 1.0, 64)
+        );
+    }
+    #[test]
     fn jump_speed_matches_height() {
         let c = Config::default();
         let v = c.jump_speed();
