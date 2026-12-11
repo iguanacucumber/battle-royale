@@ -1266,6 +1266,21 @@ mod tests {
     }
 
     #[test]
+    fn chunk_voxels_out_of_range_yields_nothing() {
+        // chunk_bounds_clamped yields an empty range for fully
+        // out-of-range chunks (pinned in chunk_bounds_clamped_to_dims);
+        // the iterator surfaces that as zero items and the callback
+        // form never fires.
+        let grid = VoxelGrid::empty(IVec3::new(50, 32, 33));
+        assert_eq!(grid.chunk_voxels(IVec3::new(2, 1, 2)).count(), 0);
+        assert_eq!(grid.chunk_voxels(IVec3::new(-1, 0, -2)).count(), 0);
+        assert_eq!(grid.chunk_voxels(IVec3::new(999, 999, 999)).count(), 0);
+        let mut calls = 0;
+        grid.for_each_voxel_in_chunk(IVec3::new(2, 1, 2), |_, _| calls += 1);
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
     fn fill_box_inclusive_and_clipped() {
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
         // Inclusive corners: (1,1,1)..=(2,2,2) is 8 voxels.
