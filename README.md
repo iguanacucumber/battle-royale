@@ -168,9 +168,11 @@ Not there yet, honestly:
 - No UHD 620-class measurement exists (no such hardware here): dev
   numbers only (`docs/PERF.md`). Run `tools/bench_lowend.sh` on target
   hardware to fill the budget table.
-- The big 400 m map doesn't exist. The 64 m test map is the whole world
-  right now, and the zone start radius is overridden to 40 m in the
-  server to suit it.
+- The 400 m map exists behind `BR_MAP=large400` (1600² upscaled
+  procedural map; slower startup and ~246 MB grid payload — see
+  `docs/PERF.md`). The default remains the 64 m test map, with the
+  server zone start radius set to 40 m on the 64 m maps and 160 m on
+  large400.
 - Weapon switching (1/2/3, Q for previous) and floor-loot pickup
   (E, range + line-of-sight validated server-side, 3-slot inventory) are
   in, with per-weapon ammo/reload sync. Loot placement is a small fixed
@@ -258,8 +260,11 @@ target hardware — nobody here has a UHD 620 on the bench.
 
 What we can say from the dev machine (Ryzen 7 7840HS, Radeon 780M, RADV):
 the test map meshes to about 26k triangles across 64 chunks at startup,
-so chunk draw calls are nowhere near the budget on this map. That says
-little about the eventual 400 m map.
+so chunk draw calls are nowhere near the budget on this map. The
+400 m map now exists behind `BR_MAP=large400`: spawn-everything would
+need 2,759 chunk meshes (over the 1500 budget), chunk streaming/LOD
+has since landed, and per-frame counts on target hardware remain
+unmeasured (`docs/PERF.md`).
 
 To approximate a low-end machine:
 
