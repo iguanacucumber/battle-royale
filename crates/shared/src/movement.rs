@@ -1790,6 +1790,31 @@ mod tests {
     }
 
     #[test]
+    fn slide_friction_one_tick_linear_deceleration() {
+        // Sliding on flat ground: speed drops by the constant
+        // SLIDE_FRICTION (1.5 m/s^2) * dt in one tick, direction
+        // locked to velocity, timer ticking down, still Sliding.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - (-(7.0 - 1.5 * dt))).abs() < 1e-4,
+            "vel.z {} want {}",
+            out.vel.z,
+            -(7.0 - 1.5 * dt)
+        );
+        assert!((out.slide_timer - (0.5 - dt)).abs() < 1e-6);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sliding);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
