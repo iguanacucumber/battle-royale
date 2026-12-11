@@ -546,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn zeroed_ack_exact_byte_length_and_roundtrip() {
+        // Zeroed AckState: channel tag + Ack variant + varint-zero
+        // fields (seq, 3x pos_cm, 3x vel_q, yaw, move_state,
+        // grapple_phase, health, shield) + bool alive = 15 bytes.
+        let ack = ServerMsg::Ack(AckState {
+            last_seq: 0,
+            pos_cm: [0, 0, 0],
+            vel_q: [0, 0, 0],
+            yaw_q: 0,
+            move_state: 0,
+            grapple_phase: 0,
+            health: 0,
+            shield: 0,
+            alive: false,
+        });
+        let bytes = encode_server(&ack);
+        assert_eq!(bytes.len(), 15);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 1); // Ack variant index
+        assert_eq!(decode_server(&bytes).unwrap(), ack);
+    }
+
+    #[test]
     fn snapshot_worst_case_at_max_players_within_budget() {
         // Worst-case single-snapshot size at the entity cap. The server
         // admits at most `Config::max_players` concurrent players
