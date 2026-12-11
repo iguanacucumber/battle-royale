@@ -1384,6 +1384,16 @@ mod tests {
     }
 
     #[test]
+    fn match_start_exact_bytes() {
+        // Reliable(MatchStart): server tag + Reliable variant (4) +
+        // MatchStart variant (11) + seed varint 300 = [2,4,11,0xAC,0x02].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::MatchStart { seed: 300 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 11, 0xAC, 0x02]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
