@@ -53,15 +53,18 @@ pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // fixed-map plateau c
 
 /// Local player's initial spawn: shared spawn #0 for the active map
 /// (`shared::voxel::active_spawn_points(1)[0]`, the same derivation
-/// the server sim uses for join index 0 on generated maps). Fixed
-/// mode: exactly [`LOCAL_SPAWN`] `(32, 1, 32)`, unchanged. Behaviour
-/// change in procedural mode: previously the client snapped the fixed
-/// centre onto the procedural plateau, giving `(32, 3.25, 32)` while
-/// the server did the same snap over its spiral — now both sides take
+/// the server sim uses for join index 0 on generated maps and on
+/// BRMP maps with embedded spawns). Fixed mode: exactly
+/// [`LOCAL_SPAWN`] `(32, 1, 32)`, unchanged. Behaviour change in
+/// procedural mode: previously the client snapped the fixed centre
+/// onto the procedural plateau, giving `(32, 3.25, 32)` while the
+/// server did the same snap over its spiral — now both sides take
 /// the mapgen point `(33.875, 3.25, 26.875)` for seed 1337, so the
 /// first Ack still reconciles with ~zero error. Large mode: snapped
-/// grid centre `(200, y, 200)`, as before. BRMP-file mode: snapped
-/// grid centre, as before (see [`local_spawn_on_grid`]).
+/// grid centre `(200, y, 200)`, as before. BRMP-file mode: embedded
+/// spawn #0 when the file embeds any (snapped onto the grid, the
+/// same derivation the server snaps at join), else the snapped grid
+/// centre, as before (see [`local_spawn_on_grid`]).
 #[allow(dead_code)] // install uses `local_spawn_on_grid` (no grid rebuild); tests pin this env-based form
 pub fn local_spawn() -> Vec3 {
     shared::voxel::active_spawn_points(1)
@@ -70,23 +73,32 @@ pub fn local_spawn() -> Vec3 {
         .unwrap_or(LOCAL_SPAWN)
 }
 
-/// [`local_spawn`] on an already-built grid (avoids rebuilding the
-/// active map at install — material for large400): generated modes
-/// delegate to `shared::voxel::spawn_points_on_grid` with the env
-/// kind; BRMP-file mode snaps the grid centre onto `grid`, the
-/// client's historic derivation in that mode.
-pub fn local_spawn_on_grid(grid: &VoxelGrid) -> Vec3 {
+/// [`local_spawn`] on an already-built grid plus the embedded spawn
+/// set from the same single construction (avoids rebuilding the
+/// active map at install — material for large400, where the
+/// generated branch below derives spawn #0 from `grid` alone):
+/// generated modes delegate to `shared::voxel::spawn_points_on_grid`
+/// with the env kind; BRMP-file mode (non-empty `embedded_spawns`,
+/// which `build_active_map_with_spawns` only yields from the file)
+/// takes embedded spawn #0 via the shared pure core
+/// `spawn_points_for_map(grid, None, ..)` — the same centre-spiral
+/// snap as before when the set is empty, the authored point snapped
+/// onto `grid` when it is not.
+pub fn local_spawn_on_grid(grid: &VoxelGrid, embedded_spawns: &[Vec3]) -> Vec3 {
+    if !embedded_spawns.is_empty() {
+        return shared::voxel::spawn_points_for_map(grid, None, embedded_spawns, 1)
+            .into_iter()
+            .next()
+            .unwrap_or(LOCAL_SPAWN);
+    }
     if shared::voxel::brmp_map_path().is_some() {
-        let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
-        let centre = Vec3::new(
-            grid.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
-            LOCAL_SPAWN.y,
-            grid.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
-        );
-        return grid
-            .ground_height_within(centre, top_m, top_m)
-            .map(|y| Vec3::new(centre.x, y, centre.z))
-            .unwrap_or(centre);
+        // BRMP file embedding no spawns: shared fallback — grid-centre
+        // spiral #0 snapped onto `grid` (the client's historic
+        // derivation in this mode).
+        return shared::voxel::spawn_points_for_map(grid, None, embedded_spawns, 1)
+            .into_iter()
+            .next()
+            .unwrap_or(LOCAL_SPAWN);
     }
     shared::voxel::spawn_points_on_grid(grid, shared::voxel::active_map_kind(), 1)
         .into_iter()
@@ -126,6 +138,7 @@ pub struct ViewmodelCamera;
 // ---------------------------------------------------------------------------
 
 /// Flat floor + boxes/stairs/tower for collision/prediction only.
+#[allow(dead_code)] // install uses `build_active_map_with_spawns` (single load); tests pin this grid-only form
 pub fn build_game_map() -> VoxelGrid {
     // Unified at integration: identical grid to server + renderer.
     // BR_MAP=procedural swaps in the remapped procedural map everywhere.
@@ -541,14 +554,19 @@ pub fn install(app: &mut App) {
     let starter_id = weapon.id.clone();
     let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
     ammo_by_weapon.insert(starter_id.clone(), ammo);
-    let grid = Arc::new(build_game_map());
+    // One shared construction for grid + BRMP embedded spawns (the
+    // spawn set is empty in generated modes): install never builds
+    // the active map twice, on any mode.
+    let (grid_map, embedded_spawns) = shared::voxel::build_active_map_with_spawns();
+    let grid = Arc::new(grid_map);
     // Initial spawn from the shared source of truth (see
     // `local_spawn_on_grid`): fixed -> LOCAL_SPAWN (32, 1, 32)
     // unchanged; procedural -> mapgen spawn #0 (33.875, 3.25, 26.875);
-    // large400/BRMP -> snapped grid centre, as before. Same derivation
-    // as the server's on generated maps, so a lone client's first Ack
-    // reconciles with ~zero error.
-    let spawn_pos = local_spawn_on_grid(&grid);
+    // large400 -> snapped grid centre, as before; BRMP-file ->
+    // embedded spawn #0 when the file embeds any, else snapped grid
+    // centre, as before. Same derivation as the server's, so a lone
+    // client's first Ack reconciles with ~zero error.
+    let spawn_pos = local_spawn_on_grid(&grid, &embedded_spawns);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -2242,11 +2260,29 @@ mod tests {
         assert_eq!(local_spawn(), Vec3::new(32.0, 1.0, 32.0));
         assert_eq!(local_spawn(), shared::voxel::active_spawn_points(1)[0]);
         let grid = shared::voxel::build_map_for_kind(ActiveMapKind::Fixed);
-        assert_eq!(local_spawn_on_grid(&grid), LOCAL_SPAWN);
+        assert_eq!(local_spawn_on_grid(&grid, &[]), LOCAL_SPAWN);
         assert_eq!(
             shared::voxel::spawn_points_on_grid(&grid, ActiveMapKind::Fixed, 1)[0],
             LOCAL_SPAWN
         );
+    }
+
+    #[test]
+    fn local_spawn_on_grid_uses_brmp_embedded_zero() {
+        // Pure embedded path (no env mutation): a non-empty embedded
+        // set is only ever passed from `build_active_map_with_spawns`
+        // in BRMP mode, and spawn #0 is embedded #0 snapped onto the
+        // grid — authored on the surface here, so verbatim. This is
+        // the server's join #0 point, so first Ack stays ~zero-error.
+        let mut grid = VoxelGrid::empty(IVec3::new(256, 40, 256));
+        grid.fill_box(IVec3::new(0, 0, 0), IVec3::new(255, 0, 255), 1);
+        let embedded = [Vec3::new(8.0, 0.25, 8.0), Vec3::new(40.0, 0.25, 20.0)];
+        assert_eq!(local_spawn_on_grid(&grid, &embedded), embedded[0]);
+        assert_eq!(
+            local_spawn_on_grid(&grid, &embedded),
+            shared::voxel::spawn_points_for_map(&grid, None, &embedded, 1)[0]
+        );
+        assert_ne!(local_spawn_on_grid(&grid, &embedded), LOCAL_SPAWN);
     }
 
     #[test]

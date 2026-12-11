@@ -202,11 +202,28 @@ fn unix_day_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)] // grid-only seam; `build` uses `build_server_world_with_spawns` (single load)
 pub fn build_server_world() -> VoxelGrid {
     // One shared map for server sim, client meshing and client prediction
     // (integration unification; previously each binary built its own grid).
     // BR_MAP=procedural swaps in the remapped procedural map everywhere.
     shared::voxel::build_active_map()
+}
+
+/// [`build_server_world`] plus the BRMP embedded spawn set, from the
+/// same single shared construction ([`shared::voxel::build_active_map_with_spawns`]:
+/// one file load in `BR_MAP_FILE` mode, never a second build). The
+/// `Option` is `Some` exactly in `BR_MAP_FILE` mode (empty when the
+/// file embeds no spawns) and `None` in generated modes, where joins
+/// keep deriving from the generated-kind spirals.
+pub fn build_server_world_with_spawns() -> (VoxelGrid, Option<Vec<Vec3>>) {
+    let (grid, embedded) = shared::voxel::build_active_map_with_spawns();
+    let embedded = if shared::voxel::brmp_map_path().is_some() {
+        Some(embedded)
+    } else {
+        None
+    };
+    (grid, embedded)
 }
 
 /// Startup map validation with the default `tools::mapcheck` config.
@@ -655,6 +672,12 @@ impl PlayerEntry {
 pub struct ServerSim {
     pub cfg: Config,
     pub world: VoxelGrid,
+    /// BRMP embedded spawns as authored (feet positions, unsnapped):
+    /// `Some` exactly in `BR_MAP_FILE` mode (empty when the file
+    /// embeds none), `None` in generated modes. A non-empty set is
+    /// the join-order spawn source (index modulo len, see
+    /// `spawn_pos_yaw_impl`); startup validation checks the same set.
+    pub brmp_spawn_points: Option<Vec<Vec3>>,
     pub zone: ZoneState,
     /// BTreeMap: deterministic iteration order (bots reproducibility).
     pub players: BTreeMap<u16, PlayerEntry>,
@@ -748,7 +771,7 @@ impl ServerSim {
         store: SqliteStore,
         match_state: u8,
     ) -> Self {
-        let world = build_server_world();
+        let (world, brmp_spawn_points) = build_server_world_with_spawns();
         // Zone scale follows the map: 40 m start on the 64 m test maps;
         // 160 m on large400 (plan config's 200 m suits the final map).
         cfg.zone_start_radius = if is_large_grid(&world) { 160.0 } else { 40.0 };
@@ -756,13 +779,29 @@ impl ServerSim {
         let loot = build_loot_on_grid(&weapons, &world);
         // Warn-only startup validation (docs/MAP.md): log mapcheck
         // issues for the snapped join spawns; never abort startup.
-        let startup_spawns: Vec<Vec3> = (0..cfg.max_players)
-            .map(|i| snap_spawn_to_grid(&world, Self::spawn_pos_yaw_impl(&world, i).0))
-            .collect();
+        // In BRMP mode with embedded spawns the validated set is that
+        // same embedded set (snapped), not `max_players` spiral
+        // points; every other mode validates the `max_players`
+        // derivation exactly as before.
+        let startup_spawns: Vec<Vec3> = match &brmp_spawn_points {
+            Some(embedded) if !embedded.is_empty() => embedded
+                .iter()
+                .map(|p| snap_spawn_to_grid(&world, *p))
+                .collect(),
+            _ => (0..cfg.max_players)
+                .map(|i| {
+                    snap_spawn_to_grid(
+                        &world,
+                        Self::spawn_pos_yaw_impl(&world, brmp_spawn_points.as_deref(), i).0,
+                    )
+                })
+                .collect(),
+        };
         let _ = log_startup_map_validation(&world, &startup_spawns);
         Self {
             cfg,
             world,
+            brmp_spawn_points,
             zone,
             players: BTreeMap::new(),
             tick_count: 0,
@@ -816,7 +855,8 @@ impl ServerSim {
         let id = self.next_id;
         self.next_id += 1;
         let spawn_index = self.players.len();
-        let (pos, yaw) = Self::spawn_pos_yaw_impl(&self.world, spawn_index);
+        let (pos, yaw) =
+            Self::spawn_pos_yaw_impl(&self.world, self.brmp_spawn_points.as_deref(), spawn_index);
         let pos = snap_spawn_to_grid(&self.world, pos);
         let state = PlayerState::spawn(pos, yaw, &self.cfg);
         let weapons = self.weapons.clone();
@@ -916,7 +956,11 @@ impl ServerSim {
     fn reset_players_to_spawns(&mut self) {
         let weapons = self.weapons.clone();
         for entry in self.players.values_mut() {
-            let (pos, yaw) = Self::spawn_pos_yaw_impl(&self.world, entry.spawn_index);
+            let (pos, yaw) = Self::spawn_pos_yaw_impl(
+                &self.world,
+                self.brmp_spawn_points.as_deref(),
+                entry.spawn_index,
+            );
             let pos = snap_spawn_to_grid(&self.world, pos);
             entry.state = PlayerState::spawn(pos, yaw, &self.cfg);
             entry.ready = false;
@@ -2060,16 +2104,37 @@ impl ServerSim {
         out
     }
 
-    /// Spawn (pos, yaw) for a join-order index on the active grid:
-    /// large400 spirals wider (<=48 m) around the map centre; generated
-    /// 64 m maps use the shared unified spawns
-    /// (`shared::voxel::spawn_points_on_grid` — fixed golden spiral, or
-    /// mapgen plateau points under `BR_MAP=procedural`, spawn #0
-    /// `(32, 1, 32)` fixed / `(33.875, 3.25, 26.875)` procedural);
-    /// BRMP-file maps keep the historic fixed-centre spiral. Callers
-    /// snap Y (idempotent on the shared branch, which already snaps) —
-    /// including the warn-only startup validation in `Self::build`.
-    fn spawn_pos_yaw_impl(world: &VoxelGrid, index: usize) -> (Vec3, f32) {
+    /// Spawn (pos, yaw) for a join-order index on the active grid.
+    /// `brmp_embedded` is the mode + embedded set, explicitly
+    /// parameterized for tests: `Some(set)` in `BR_MAP_FILE` mode
+    /// (set may be empty), `None` in generated modes.
+    ///
+    /// - BRMP mode with a non-empty embedded set: the join source is
+    ///   the file's embedded spawns as authored, `index % len`,
+    ///   yaw facing the map centre (the large branch's yaw rule).
+    ///   This replaces the historic-spiral fallback and takes
+    ///   precedence over the large-grid spiral (a large BRMP map's
+    ///   authored spawns are its spawn source). Callers snap Y.
+    /// - Otherwise, unchanged: large400 spirals wider (<=48 m)
+    ///   around the map centre; generated 64 m maps use the shared
+    ///   unified spawns (`shared::voxel::spawn_points_on_grid` —
+    ///   fixed golden spiral, or mapgen plateau points under
+    ///   `BR_MAP=procedural`, spawn #0 `(32, 1, 32)` fixed /
+    ///   `(33.875, 3.25, 26.875)` procedural); BRMP-file maps with no
+    ///   embedded spawns keep the historic fixed-centre spiral.
+    ///   Callers snap Y (idempotent on the shared branch, which
+    ///   already snaps) — including the warn-only startup validation
+    ///   in `Self::build`.
+    fn spawn_pos_yaw_impl(
+        world: &VoxelGrid,
+        brmp_embedded: Option<&[Vec3]>,
+        index: usize,
+    ) -> (Vec3, f32) {
+        if let Some(embedded) = brmp_embedded.filter(|e| !e.is_empty()) {
+            let pos = embedded[index % embedded.len()];
+            let to_centre = zone_centre_for(world) - pos;
+            return (pos, (-to_centre.x).atan2(-to_centre.z));
+        }
         if is_large_grid(world) {
             let centre = zone_centre_for(world);
             let angle = index as f32 * 2.399_963;
@@ -2861,9 +2926,53 @@ mod tests {
         // Live impl path (default fixed test env, no BRMP file): the
         // same derivation the warn-only startup validation snaps in
         // `Self::build`, with the legacy centre yaw preserved verbatim.
-        let (pos, yaw) = ServerSim::spawn_pos_yaw_impl(&grid, 0);
+        let (pos, yaw) = ServerSim::spawn_pos_yaw_impl(&grid, None, 0);
         assert_eq!(snap_spawn_to_grid(&grid, pos), Vec3::new(32.0, 1.0, 32.0));
         assert_eq!(yaw, (-0.0f32).atan2(-0.0f32));
+    }
+
+    #[test]
+    fn spawn_pos_yaw_impl_uses_brmp_embedded_modulo_with_centre_yaw() {
+        // Pure BRMP-mode helper path (no env mutation): flat floors,
+        // authored points on the surface (caller snap is identity).
+        let mut grid = VoxelGrid::empty(glam::IVec3::new(256, 40, 256));
+        grid.fill_box(
+            glam::IVec3::new(0, 0, 0),
+            glam::IVec3::new(255, 0, 255),
+            1,
+        );
+        let embedded = [Vec3::new(8.0, 0.25, 8.0), Vec3::new(40.0, 0.25, 20.0)];
+        for index in [0usize, 1, 2, 3, 7] {
+            let (pos, yaw) = ServerSim::spawn_pos_yaw_impl(&grid, Some(&embedded), index);
+            let want = embedded[index % embedded.len()];
+            assert_eq!(pos, want, "index {index}");
+            assert_eq!(snap_spawn_to_grid(&grid, pos), want, "index {index}");
+            // Yaw faces the map centre (32, 32), as in the large branch.
+            let to_centre = Vec3::new(32.0, 0.0, 32.0) - want;
+            assert_eq!(yaw, (-to_centre.x).atan2(-to_centre.z), "index {index}");
+        }
+        // Spawn #0 is embedded #0, not the fixed centre spiral point.
+        let (pos0, _) = ServerSim::spawn_pos_yaw_impl(&grid, Some(&embedded), 0);
+        assert_eq!(pos0, embedded[0]);
+        assert_ne!(pos0, Vec3::new(32.0, 1.0, 32.0));
+
+        // Embedded wins over the large-grid spiral too: a >100 m grid
+        // would otherwise spiral around its centre (64, 64) here.
+        let mut large = VoxelGrid::empty(glam::IVec3::new(512, 8, 512));
+        large.fill_box(
+            glam::IVec3::new(0, 0, 0),
+            glam::IVec3::new(511, 0, 511),
+            1,
+        );
+        assert!(is_large_grid(&large));
+        let (pos, _) = ServerSim::spawn_pos_yaw_impl(&large, Some(&embedded), 0);
+        assert_eq!(pos, embedded[0]);
+
+        // Empty embedded set in BRMP mode falls through to the
+        // pre-existing derivations (generated branch in this env:
+        // fixed spawn #0 on the fixed grid).
+        let (pos, _) = ServerSim::spawn_pos_yaw_impl(&grid, Some(&[]), 0);
+        assert_eq!(snap_spawn_to_grid(&grid, pos), Vec3::new(32.0, 0.25, 32.0));
     }
 
     #[test]

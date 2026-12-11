@@ -19,9 +19,11 @@ PR #29 (`BR_MAP_FILE` loading in the active-map seam), PR #30
 spawn/loot validation). PR #66 unified spawns across
 shared/server/client, PR #76 landed camera chunk streaming/LOD, and
 PRs #27–#81 added the mapbench/mapcheck/vox JSON, atomic-write and
-shared-counter series. Still in flight: BRMP embedded spawns in the
-shared seam and streaming config following the quality preset. Nothing
-below claims those have landed — check the PR list.
+shared-counter series. BRMP embedded spawns are the live
+`BR_MAP_FILE` spawn source behind the shared seam (this change; see
+Remaining gaps). Still in flight: streaming config following the
+quality preset. Nothing below claims that has landed — check the PR
+list.
 
 ## What already exists on main (not changed here, except where noted)
 
@@ -29,7 +31,7 @@ below claims those have landed — check the PR list.
 |---|---|---|
 | `VoxelGrid` + `WorldQuery` | `crates/shared/src/{voxel,world}.rs` | Palette-indexed grid (`0` = empty), parallel `no_grapple`, row-major `x + y*dims.x + z*dims.x*dims.y`; `VOXEL_SIZE = 0.25 m`, `CHUNK_SIZE = 32` (32³ chunk = 8 m cube, 32,768 cells) |
 | Unified test map | `shared::build_test_map(TEST_MAP_SEED)` (seed 1337) | 256×40×256 voxels (64×10×64 m), fixed features + seeded cover scatter; server sim, client meshing and prediction all build this identical grid (c33be63) |
-| Test-map spawns | server `spawn_position_for` golden-angle spiral; client `LOCAL_SPAWN` | Index 0 == (32, 1, 32) m on the spawn plateau for both sides |
+| Test-map spawns | `shared::voxel::spawn_points_on_grid` / `spawn_points_for_map` (server sim, client local spawn, tools `--active`) | Index 0 == (32, 1, 32) m on the spawn plateau for both sides in fixed mode; per-mode spawn #0: fixed `(32, 1, 32)`, procedural mapgen `(33.875, 3.25, 26.875)`, large400 snapped centre `(200, y, 200)`, BRMP-file embedded #0 (see below) |
 | Procedural map + BRMP | `shared::mapgen::generate_test_map(seed)`; `shared::map_format` (PR #13) | Deterministic 256×48×256 procedural map (plateau, houses, tower, glass no-grapple) and the versioned BRMP v1 format (RLE voxels, packed no-grapple, palette, spawn/loot points). Live via the active-map seam below; lakes/rivers/trees detail added on main after the merge |
 | Active-map seam | `shared::build_active_map()` (`voxel.rs`) | `BR_MAP=procedural` selects the remapped procedural map, anything else the fixed test map; `BR_MAP_FILE=<path.brmp>` takes precedence over `BR_MAP` and loads that BRMP file through `map_format` (fail-loud panic on a missing/invalid file, so consumers cannot silently drift). Server sim, client game and mesher all build through this one seam, so map identity cannot drift between them |
 | Chunk helpers | `shared::voxel` / `shared::world` (PR #12) | `chunk_of`, `chunks_for_dims`, `chunk_bounds` (+ clamped variant), chunk voxel iteration, cylinder/sphere fills, counts, and `ground_height_within` for probes deeper than `ground_height`'s 4 m |
@@ -135,7 +137,12 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   the identity on the remapped procedural grid, whose solid set is
   unchanged by the palette remap), large400 uses the shared wide
   centre-spiral spawns; under `BR_MAP_FILE`, `active` uses
-  the BRMP's embedded spawn points. Combinable with `--json` (source
+  the BRMP's embedded spawn points from the shared single-load
+  construction (`shared::voxel::build_active_map_with_spawns` — the
+  same authored set the server joins and startup validation use,
+  unrounded by any snap, exactly as the `mapcheck <file.brmp>` path
+  below validates them; an embedded-empty file stays
+  structure-only here). Combinable with `--json` (source
   label `active:<kind>`, or `active:brmp:<path>` under `BR_MAP_FILE`);
   exit codes unchanged.
 - Spawnfile format (tools CLI interim; BRMP embedded spawns are
@@ -158,8 +165,21 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    assembled from the downloaded kit still has to pass `validate_map`
    (all 20 spawns, closed border) before meshing. Spawn sources are
    unified behind the active-map seam (`shared::voxel::spawn_points_on_grid`,
-   PR #66): server, client and `mapcheck --active` all derive spawns
-   from it, so spawn #0 stays identical across consumers in every mode.
+   PR #66; BRMP embedded spawns via
+   `shared::voxel::build_active_map_with_spawns` /
+   `spawn_points_for_map`): server, client and `mapcheck --active`
+   all derive spawns from it, so spawn #0 stays identical across
+   consumers in every mode. In `BR_MAP_FILE` mode the file's
+   embedded spawn points are the live spawn source end to end:
+   server joins cycle through them (`index % len`, yaw facing the
+   map centre, Y snapped at join/reset as before) and the warn-only
+   startup validation checks that same embedded set; the client's
+   local spawn is embedded #0 snapped onto its grid. Generated
+   modes are unchanged. A BRMP file embedding no spawns keeps the
+   pre-existing fallbacks (client/shared core: snapped grid-centre
+   spiral; server: historic fixed-centre spiral; tools `--active`:
+   structure-only) — embed spawns in shipped maps so all consumers
+   agree.
 3. **Grapple coverage is straight-line reachability only**: the
    per-spawn warning now counts raycast-reachable anchors from eye
    height, but grapple arcs, pull dynamics and mantle are not modelled.
@@ -174,8 +194,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 ## Integrator checklist
 
 1. Wire `validate_map` into map loading: server startup now logs
-   warn-only validation over the active map + 20 snapped spawns, and
-   `mapcheck --active` covers the same check from tools. Still open:
+   warn-only validation over the active map + snapped spawns (the
+   BRMP embedded set in `BR_MAP_FILE` mode, else 20 derived spawns),
+   and `mapcheck --active` covers the same check from tools. Still open:
    gating meshing/client loading on errors for shipped maps (dev maps
    intentionally fail `BorderOpen`, hence warn-only today).
 2. Decide the spawnfile format (or drop the CLI argument and require

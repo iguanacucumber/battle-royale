@@ -785,6 +785,39 @@ pub fn build_active_map() -> VoxelGrid {
     }
 }
 
+/// [`build_active_map`] plus the BRMP file's embedded spawn points,
+/// loaded in the same single construction (one file load in
+/// `BR_MAP_FILE` mode, one generated grid otherwise; no caller needs
+/// to build/load the active map twice).
+///
+/// The returned spawns are the file's embedded points **as authored**
+/// (feet positions in metres, unsnapped, in file order): in
+/// `BR_MAP_FILE` mode they are the live spawn source — server joins
+/// cycle through them (`index % len`), the client local spawn is
+/// #0 — with the callers' existing Y-snapping still applying on top
+/// where it always did. The list is empty when the file embeds none,
+/// and always empty in generated modes (no file to embed points):
+/// derive generated spawns from the returned grid via
+/// [`spawn_points_on_grid`] with [`active_map_kind`], or use the
+/// unified [`spawn_points_for_map`] pure core. The grid part is
+/// identical to [`build_active_map`] in every mode.
+pub fn build_active_map_with_spawns() -> (VoxelGrid, Vec<Vec3>) {
+    if let Some(path) = brmp_map_path() {
+        let data = crate::map_format::load_map(&path)
+            .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: failed to load BRMP map: {e}"));
+        let grid = data
+            .to_grid()
+            .unwrap_or_else(|e| panic!("BR_MAP_FILE={path:?}: invalid BRMP map: {e}"));
+        let embedded = data
+            .spawn_points
+            .iter()
+            .map(|p| Vec3::new(p[0], p[1], p[2]))
+            .collect();
+        return (grid, embedded);
+    }
+    (build_map_for_kind(active_map_kind()), Vec::new())
+}
+
 /// Which generated map [`build_active_map`] produces under `BR_MAP`.
 /// Factored out as a pure parameter so spawn selection can be tested
 /// for every kind without mutating the process-global env vars (racy
@@ -958,33 +991,78 @@ pub fn spawn_points_on_grid(grid: &VoxelGrid, kind: ActiveMapKind, count: usize)
         .collect()
 }
 
-/// Spawn points for the live active map (see [`build_active_map`]):
-/// builds that grid once, then delegates to [`spawn_points_on_grid`]
-/// with [`active_map_kind`]. Server sim and client local spawn both
-/// derive from here so they cannot disagree — in `Fixed` mode spawn
-/// #0 stays exactly `(32, 1, 32)`; in `Procedural` mode spawn #0 is
-/// the mapgen plateau point (not the fixed centre); in `Large` mode
-/// spawn #0 is the snapped grid centre `(200, y, 200)`.
+/// Spawn points for a map of an explicit mode: pure core of
+/// [`active_spawn_points`], parameterized so tests (and callers that
+/// already hold a grid + embedded set, avoiding a second build) never
+/// touch the `BR_MAP` / `BR_MAP_FILE` env vars.
 ///
-/// `BR_MAP_FILE` mode has no seed/kind to generate from: candidates
-/// are the grid-centre spiral (see `centre_spiral_candidates`) snapped
-/// onto the loaded grid, preserving the client's historic centre
-/// derivation. (The server's BRMP fallback in
-/// `sim::spawn_pos_yaw_impl` keeps its historic fixed-centre spiral —
-/// pre-existing upstream behaviour, unchanged here.)
+/// - `kind = Some(k)`: a generated map — exactly
+///   [`spawn_points_on_grid`] for `k`; `embedded_spawns` is ignored
+///   (generated modes are byte-identical to the spawn unification,
+///   spawn #0 `(32, 1, 32)` fixed / mapgen point procedural).
+/// - `kind = None`: a BRMP-file map (no generated kind exists). A
+///   non-empty `embedded_spawns` wins: the embedded points, cycled
+///   (`index % len`), each snapped onto `grid` (authored points on
+///   the surface are returned unchanged; the snap keeps the caller's
+///   xz and replaces y with the column surface — the same snap
+///   [`spawn_points_on_grid`] applies). An empty embedded set falls
+///   back to the grid-centre spiral (see `centre_spiral_candidates`)
+///   snapped onto `grid`, preserving the client's historic centre
+///   derivation in this mode.
+///
+/// Exactly `count` points are returned (`count == 0` yields none);
+/// for generated kinds and the empty-embedded fallback the first
+/// `n` points do not depend on `count`, and for the embedded branch
+/// the cycle makes larger counts reuse the same authored points.
+pub fn spawn_points_for_map(
+    grid: &VoxelGrid,
+    kind: Option<ActiveMapKind>,
+    embedded_spawns: &[Vec3],
+    count: usize,
+) -> Vec<Vec3> {
+    if count == 0 {
+        return Vec::new();
+    }
+    match kind {
+        Some(kind) => spawn_points_on_grid(grid, kind, count),
+        None if !embedded_spawns.is_empty() => (0..count)
+            .map(|i| snap_spawn_onto_grid(grid, embedded_spawns[i % embedded_spawns.len()]))
+            .collect(),
+        None => centre_spiral_candidates(grid, count)
+            .into_iter()
+            .map(|p| snap_spawn_onto_grid(grid, p))
+            .collect(),
+    }
+}
+
+/// Spawn points for the live active map (see [`build_active_map`]):
+/// builds that grid (and, in `BR_MAP_FILE` mode, loads its embedded
+/// spawns) once via [`build_active_map_with_spawns`], then delegates
+/// to [`spawn_points_for_map`]. Server sim and client local spawn
+/// both derive from here so they cannot disagree — in `Fixed` mode
+/// spawn #0 stays exactly `(32, 1, 32)`; in `Procedural` mode spawn
+/// #0 is the mapgen plateau point (not the fixed centre); in `Large`
+/// mode spawn #0 is the snapped grid centre `(200, y, 200)`.
+///
+/// `BR_MAP_FILE` mode has no seed/kind to generate from: the file's
+/// embedded spawn points win when it embeds any (see
+/// [`spawn_points_for_map`]); a file embedding none falls back to
+/// the grid-centre spiral snapped onto the loaded grid, preserving
+/// the client's historic centre derivation. (The server's
+/// no-embedded BRMP fallback in `sim::spawn_pos_yaw_impl` keeps its
+/// historic fixed-centre spiral — pre-existing divergence, unchanged
+/// here; with embedded points both sides use the same set.)
 pub fn active_spawn_points(count: usize) -> Vec<Vec3> {
     if count == 0 {
         return Vec::new();
     }
-    let grid = build_active_map();
-    if brmp_map_path().is_some() {
-        return centre_spiral_candidates(&grid, count)
-            .into_iter()
-            .map(|p| snap_spawn_onto_grid(&grid, p))
-            .collect();
-    }
-    let kind = active_map_kind();
-    spawn_points_on_grid(&grid, kind, count)
+    let (grid, embedded) = build_active_map_with_spawns();
+    let kind = if brmp_map_path().is_some() {
+        None
+    } else {
+        Some(active_map_kind())
+    };
+    spawn_points_for_map(&grid, kind, &embedded, count)
 }
 
 #[cfg(test)]
@@ -1776,5 +1854,114 @@ mod spawn_unify_tests {
         }
         // Empty regardless of mode (early return, no grid built).
         assert!(active_spawn_points(0).is_empty());
+    }
+
+    /// Flat synthetic floor: solid `y = 0` layer, surface at `0.25` m.
+    fn flat_floor_grid(dims: IVec3) -> VoxelGrid {
+        let mut g = VoxelGrid::empty(dims);
+        g.fill_box(
+            IVec3::new(0, 0, 0),
+            IVec3::new(dims.x - 1, 0, dims.z - 1),
+            1,
+        );
+        g
+    }
+
+    #[test]
+    fn brmp_embedded_spawns_win_and_cycle_in_pure_core() {
+        // `kind = None` models a BRMP-file map. 64x8x64 voxels = 16 m
+        // square; authored points sit on the floor surface, so the
+        // core snap is the identity and the authored feet return
+        // verbatim.
+        let grid = flat_floor_grid(IVec3::new(64, 8, 64));
+        let embedded = [Vec3::new(2.0, 0.25, 3.0), Vec3::new(5.0, 0.25, 7.0)];
+        assert!(spawn_points_for_map(&grid, None, &embedded, 0).is_empty());
+        // Prefix: spawn #0 is embedded #0.
+        assert_eq!(
+            spawn_points_for_map(&grid, None, &embedded, 1),
+            vec![embedded[0]]
+        );
+        assert_eq!(
+            spawn_points_for_map(&grid, None, &embedded, 2),
+            vec![embedded[0], embedded[1]]
+        );
+        // Beyond the set: cycle by index modulo len (the server's
+        // join-order rule), never the centre spiral.
+        assert_eq!(
+            spawn_points_for_map(&grid, None, &embedded, 5),
+            vec![
+                embedded[0],
+                embedded[1],
+                embedded[0],
+                embedded[1],
+                embedded[0]
+            ]
+        );
+        // Single embedded point: every join lands on it.
+        let one = spawn_points_for_map(&grid, None, &[embedded[1]], 3);
+        assert_eq!(one, vec![embedded[1]; 3]);
+        for &p in &spawn_points_for_map(&grid, None, &embedded, 4) {
+            assert_spawn_valid(&grid, p);
+        }
+    }
+
+    #[test]
+    fn brmp_empty_embedded_falls_back_to_centre_spiral() {
+        let grid = flat_floor_grid(IVec3::new(64, 8, 64));
+        assert!(spawn_points_for_map(&grid, None, &[], 0).is_empty());
+        let pts = spawn_points_for_map(&grid, None, &[], 25);
+        assert_eq!(pts.len(), 25);
+        // Centre of the 16 m grid, snapped to the floor surface.
+        assert_eq!(pts[0], Vec3::new(8.0, 0.25, 8.0));
+        // Centre-spiral radius schedule (1.5 + 0.9 * index, cap 8.0).
+        let radius_at = |i: usize| Vec3::new(pts[i].x - 8.0, 0.0, pts[i].z - 8.0).length();
+        assert!((radius_at(1) - 2.4).abs() < 1e-3, "radius1 {}", radius_at(1));
+        assert!((radius_at(24) - 8.0).abs() < 1e-3, "radius24 {}", radius_at(24));
+        // Prefix-stable in count.
+        assert_eq!(&pts[..5], &spawn_points_for_map(&grid, None, &[], 5)[..]);
+    }
+
+    #[test]
+    fn generated_kinds_ignore_embedded_in_pure_core() {
+        // `Some(kind)` must be byte-identical to `spawn_points_on_grid`
+        // even when an embedded set is (incorrectly) supplied:
+        // generated modes never consult the BRMP list.
+        let embedded = [Vec3::new(2.0, 0.25, 3.0), Vec3::new(5.0, 0.25, 7.0)];
+
+        let fixed = build_map_for_kind(ActiveMapKind::Fixed);
+        let core = spawn_points_for_map(&fixed, Some(ActiveMapKind::Fixed), &embedded, 20);
+        assert_eq!(core, spawn_points_on_grid(&fixed, ActiveMapKind::Fixed, 20));
+        assert_eq!(core, fixed_spawn_points(20));
+        assert_eq!(core[0], Vec3::new(32.0, 1.0, 32.0));
+
+        let proc = build_map_for_kind(ActiveMapKind::Procedural);
+        let core = spawn_points_for_map(&proc, Some(ActiveMapKind::Procedural), &embedded, 20);
+        assert_eq!(
+            core,
+            spawn_points_on_grid(&proc, ActiveMapKind::Procedural, 20)
+        );
+        assert_eq!(core, crate::mapgen::spawn_points(TEST_MAP_SEED as u64, 20));
+        assert_eq!(core[0], Vec3::new(33.875, 3.25, 26.875));
+
+        // Large kinds likewise delegate (empty grid: snap falls
+        // through to the implicit floor, as in the spiral test).
+        let empty = VoxelGrid::empty(IVec3::new(800, 40, 800));
+        assert_eq!(
+            spawn_points_for_map(&empty, Some(ActiveMapKind::Large), &embedded, 5),
+            spawn_points_on_grid(&empty, ActiveMapKind::Large, 5)
+        );
+        assert!(spawn_points_for_map(&fixed, Some(ActiveMapKind::Fixed), &embedded, 0).is_empty());
+    }
+
+    #[test]
+    fn with_spawns_generated_grid_matches_build_active_map() {
+        // No test sets BR_MAP/BR_MAP_FILE; guarded like the wrapper
+        // test above so an exported BR_MAP_FILE cannot skew it.
+        if brmp_map_path().is_none() {
+            let (grid, embedded) = build_active_map_with_spawns();
+            assert!(embedded.is_empty(), "generated modes embed no spawns");
+            assert_eq!(grid, build_active_map());
+            assert_eq!(grid, build_map_for_kind(active_map_kind()));
+        }
     }
 }
