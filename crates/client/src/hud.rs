@@ -665,7 +665,7 @@ fn spawn_hud(mut commands: Commands) {
     commands.entity(e).insert(Visibility::Hidden);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system params / ParamSet + Query tuples
 fn update_hud(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -951,7 +951,7 @@ fn update_hud(
     // Apply to rows in one pass. Text writes only on change.
     for row in panels_texts.p1().iter_mut() {
         let HudTextRowItem {
-            text: mut text,
+            mut text,
             color,
             health,
             ammo,
@@ -971,16 +971,16 @@ fn update_hud(
         } = row;
         let mut show = !menu_open;
         if health.is_some() {
-            if let Some(s) = &health_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &health_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if ammo.is_some() {
-            if let Some(s) = &ammo_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &ammo_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
             if let Some(mut c) = color {
                 c.0 = if local.reloading > 0.0 {
@@ -992,16 +992,16 @@ fn update_hud(
                 };
             }
         } else if ammo_sub_m.is_some() {
-            if let Some(s) = &ammo_sub {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &ammo_sub
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if grapple.is_some() {
-            if let Some(s) = &grapple_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &grapple_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if hit.is_some() {
             show = show && show_hit;
@@ -1014,10 +1014,10 @@ fn update_hud(
             }
         } else if hit_sub_m.is_some() {
             show = show && show_hit;
-            if let Some(s) = &hit_sub {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &hit_sub
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if countdown_m.is_some() {
             let cd_show = countdown.is_some();
@@ -1030,49 +1030,49 @@ fn update_hud(
                 hud.countdown_shown = u32::MAX;
             }
         } else if token.is_some() {
-            if let Some(s) = &token_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &token_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if compass_m.is_some() {
-            if let Some(s) = &compass {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &compass
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if status_m.is_some() {
-            if let Some(s) = &status {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &status
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if feed_m.is_some() {
             show = show && !hud.feed.is_empty();
-            if let Some(s) = &feed_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &feed_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
         } else if debug.is_some() {
-            if let Some(s) = &debug_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &debug_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
             show = show && hud.debug_visible;
         } else if death.is_some() {
-            if let Some(s) = &death_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &death_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
             show = show && death_line.is_some();
         } else if help.is_some() {
-            if let Some(s) = &help_line {
-                if **text != *s {
-                    **text = s.clone();
-                }
+            if let Some(s) = &help_line
+                && **text != *s
+            {
+                **text = s.clone();
             }
             show = show && hud.help_visible;
         }

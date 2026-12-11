@@ -125,7 +125,7 @@ fn screenshot_tick(
     mut menu: Option<ResMut<menu::MenuState>>,
 ) {
     shot.frames += 1;
-    if shot.frames % 50 == 0 {
+    if shot.frames.is_multiple_of(50) {
         eprintln!("BR_SCREENSHOT frame {}", shot.frames);
     }
     if shot.frames == 150 && !shot.menu_shot {
@@ -139,11 +139,11 @@ fn screenshot_tick(
             .observe(save_to_disk(menu_path));
         shot.menu_shot = true;
     }
-    if shot.frames == 160 {
-        if let Some(m) = menu.as_deref_mut() {
-            m.screen = menu::MenuScreen::Hidden;
-            m.ready_sent = true;
-        }
+    if shot.frames == 160
+        && let Some(m) = menu.as_deref_mut()
+    {
+        m.screen = menu::MenuScreen::Hidden;
+        m.ready_sent = true;
     }
     if shot.frames == 210 && !shot.world_shot {
         commands
@@ -209,17 +209,17 @@ fn main() {
     app.add_plugins(fsr1::Fsr1Plugin);
     install_bench(&mut app);
     menu::install(&mut app);
-    if let Ok(path) = std::env::var("BR_SCREENSHOT") {
-        if !path.is_empty() {
-            app.insert_resource(ScreenshotRequest {
-                path,
-                frames: 0,
-                menu_shot: false,
-                world_shot: false,
-                exit_sent: false,
-            })
-            .add_systems(Update, screenshot_tick);
-        }
+    if let Ok(path) = std::env::var("BR_SCREENSHOT")
+        && !path.is_empty()
+    {
+        app.insert_resource(ScreenshotRequest {
+            path,
+            frames: 0,
+            menu_shot: false,
+            world_shot: false,
+            exit_sent: false,
+        })
+        .add_systems(Update, screenshot_tick);
     }
     app.run();
 }

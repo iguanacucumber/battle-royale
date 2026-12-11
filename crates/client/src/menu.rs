@@ -200,11 +200,12 @@ impl QualityChoice {
 }
 
 /// Mirror of `render::AaMode` for serde (render.rs has no serde derive).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AaChoice {
     Off,
     Fsr1,
     Smaa,
+    #[default]
     Taa,
     Fxaa,
 }
@@ -247,12 +248,6 @@ impl AaChoice {
             }
         }
         Self::from_mode(m)
-    }
-}
-
-impl Default for AaChoice {
-    fn default() -> Self {
-        Self::Taa
     }
 }
 
@@ -385,23 +380,23 @@ pub fn settings_path_from(
     xdg_config_home: Option<String>,
     home: Option<String>,
 ) -> PathBuf {
-    if let Some(p) = explicit {
-        if !p.is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Some(p) = explicit
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
     }
-    if let Some(x) = xdg_config_home {
-        if !x.is_empty() {
-            return PathBuf::from(x).join("battle-royale").join("settings.ron");
-        }
+    if let Some(x) = xdg_config_home
+        && !x.is_empty()
+    {
+        return PathBuf::from(x).join("battle-royale").join("settings.ron");
     }
-    if let Some(h) = home {
-        if !h.is_empty() {
-            return PathBuf::from(h)
-                .join(".config")
-                .join("battle-royale")
-                .join("settings.ron");
-        }
+    if let Some(h) = home
+        && !h.is_empty()
+    {
+        return PathBuf::from(h)
+            .join(".config")
+            .join("battle-royale")
+            .join("settings.ron");
     }
     PathBuf::from("settings.ron")
 }
@@ -460,13 +455,12 @@ pub fn save_persisted(s: &PersistedSettings, path: &Path) -> bool {
             return false;
         }
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                eprintln!("[settings] cannot create {}: {e}", parent.display());
-                return false;
-            }
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("[settings] cannot create {}: {e}", parent.display());
+        return false;
     }
     match std::fs::write(path, text) {
         Ok(()) => {
@@ -676,10 +670,12 @@ fn cycle_volume(current: f32, dir: i32) -> f32 {
     next.clamp(0.0, 1.0)
 }
 
-fn cycle_in_list<T: Copy>(list: &[T], current: T, dir: i32, eq: impl Fn(T, T) -> bool) -> T
-where
-    T: PartialEq,
-{
+fn cycle_in_list<T: Copy + PartialEq>(
+    list: &[T],
+    current: T,
+    dir: i32,
+    eq: impl Fn(T, T) -> bool,
+) -> T {
     if list.is_empty() {
         return current;
     }
@@ -835,10 +831,8 @@ fn sync_quality_with_user(
         // First settled frame (initial probe, or our Auto re-probe):
         // re-apply explicit AA/scale the probe just overwrote. BR_AA
         // (screenshot/bench override in render.rs) wins over the file.
-        if !env_aa {
-            if let Some(aa) = user.persisted.aa {
-                q.aa_mode = aa.to_mode();
-            }
+        if !env_aa && let Some(aa) = user.persisted.aa {
+            q.aa_mode = aa.to_mode();
         }
         if let Some(s) = user.persisted.render_scale {
             q.render_scale = s;
@@ -1222,7 +1216,7 @@ fn menu_button(
 
 #[allow(clippy::too_many_arguments)]
 fn menu_button_sized(
-    mut commands: &mut Commands,
+    commands: &mut Commands,
     parent: Entity,
     text: &str,
     screen: MenuScreen,
@@ -1283,8 +1277,8 @@ fn menu_button_sized(
             Name::new(if top { "BevelTop" } else { "BevelBottom" }),
         ));
     };
-    bevel(&mut commands, true, BEVEL_LIGHT);
-    bevel(&mut commands, false, BEVEL_DARK);
+    bevel(commands, true, BEVEL_LIGHT);
+    bevel(commands, false, BEVEL_DARK);
     let text_entity = label(commands, btn, text, 18.0, text_color);
     commands.entity(text_entity).insert(TextShadow {
         offset: Vec2::splat(2.0),
@@ -1873,6 +1867,7 @@ fn spawn_menu(mut commands: Commands, mut images: ResMut<Assets<BevyImage>>) {
 
 /// Show exactly one panel (or none, when `Hidden`) via `Display::None`
 /// so hidden panels take no layout space and are not interactable.
+#[allow(clippy::type_complexity)] // Bevy system Query tuple (ECS-injected params)
 fn sync_menu_visibility(
     menu: Res<MenuState>,
     mut nodes: Query<(
@@ -1998,6 +1993,7 @@ fn setting_value_text(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system params / Query tuple
 fn update_menu_texts(
     menu: Res<MenuState>,
     user: Option<Res<UserSettings>>,
@@ -2094,10 +2090,8 @@ fn update_menu_texts(
             if **text != s {
                 **text = s.to_string();
             }
-        } else if credits_page.is_some() && !page_line.is_empty() {
-            if **text != page_line {
-                **text = page_line.clone();
-            }
+        } else if credits_page.is_some() && !page_line.is_empty() && **text != page_line {
+            **text = page_line.clone();
         }
     }
 }
