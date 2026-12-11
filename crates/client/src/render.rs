@@ -1249,6 +1249,9 @@ pub fn install(app: &mut App) {
     // via bevy's "3d" feature (verified in bevy_internal default_plugins.rs);
     // WireframePlugin is NOT in DefaultPlugins, so add it for F5.
     app.add_plugins(WireframePlugin::default());
+    // Gradient sky dome (sky.rs): +1 draw call, horizon baked from this
+    // module's DistanceFog colour, sun glow aligned to SUN_POSITION.
+    crate::sky::install(app);
 
     app.add_systems(
         Startup,
