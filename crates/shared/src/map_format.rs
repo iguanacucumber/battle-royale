@@ -144,6 +144,8 @@ pub enum MapFormatError {
     /// [`MapData::to_grid`] / [`MapData::validate`]: `voxels` or the packed
     /// `no_grapple` length does not match `dims`.
     LengthMismatch,
+    /// [`MapData::validate`]: a spawn/loot point has a non-finite coordinate.
+    NonFinitePoint,
     /// Filesystem failure in [`load_map`] / [`save_map`].
     Io(std::io::Error),
 }
@@ -161,6 +163,7 @@ impl PartialEq for MapFormatError {
             (Self::InvalidUtf8, Self::InvalidUtf8) => true,
             (Self::TrailingBytes, Self::TrailingBytes) => true,
             (Self::LengthMismatch, Self::LengthMismatch) => true,
+            (Self::NonFinitePoint, Self::NonFinitePoint) => true,
             (Self::Io(a), Self::Io(b)) => {
                 a.kind() == b.kind() && a.raw_os_error() == b.raw_os_error()
             }
@@ -189,6 +192,7 @@ impl fmt::Display for MapFormatError {
             Self::InvalidUtf8 => write!(f, "map name is not valid UTF-8"),
             Self::TrailingBytes => write!(f, "trailing bytes after end of map file"),
             Self::LengthMismatch => write!(f, "map field lengths do not match dims"),
+            Self::NonFinitePoint => write!(f, "spawn/loot point has a non-finite coordinate"),
             Self::Io(e) => write!(f, "map file I/O error: {e}"),
         }
     }
@@ -281,8 +285,10 @@ impl MapData {
 
     /// Check the invariants [`decode_map`] enforces: non-negative dims,
     /// palette within [`MAX_PALETTE_COLORS`], `voxels` length equals the
-    /// dims product, and packed `no_grapple` length equals
-    /// `ceil(product / 8)`.
+    /// dims product, packed `no_grapple` length equals
+    /// `ceil(product / 8)`, and every spawn/loot point is finite
+    /// (decoded/in-file points are cm-quantized integers, so this only
+    /// fires for in-memory data that never went through the codec).
     pub fn validate(&self) -> Result<(), MapFormatError> {
         let expected = voxel_count_for_dims(self.dims)?;
         if self.palette.len() > MAX_PALETTE_COLORS {
@@ -294,6 +300,11 @@ impl MapData {
         }
         if self.no_grapple.len() as u64 != no_grapple_byte_len(expected) {
             return Err(MapFormatError::LengthMismatch);
+        }
+        for p in self.spawn_points.iter().chain(self.loot_points.iter()) {
+            if !p.iter().all(|c| c.is_finite()) {
+                return Err(MapFormatError::NonFinitePoint);
+            }
         }
         Ok(())
     }
@@ -855,6 +866,25 @@ mod tests {
         // The validating layers refuse it too.
         assert_eq!(data.validate(), Err(MapFormatError::PaletteTooLarge(257)));
         assert_eq!(data.to_grid(), Err(MapFormatError::PaletteTooLarge(257)));
+    }
+
+    #[test]
+    fn non_finite_spawn_or_loot_point_rejected() {
+        let mut data = sample_map();
+        data.spawn_points = vec![[f32::NAN, 0.0, 0.0]];
+        assert_eq!(data.validate(), Err(MapFormatError::NonFinitePoint));
+        assert_eq!(data.to_grid(), Err(MapFormatError::NonFinitePoint));
+
+        let mut data = sample_map();
+        data.loot_points = vec![[0.0, f32::INFINITY, 0.0]];
+        assert_eq!(data.validate(), Err(MapFormatError::NonFinitePoint));
+
+        let mut data = sample_map();
+        data.spawn_points = vec![[0.0, 0.0, f32::NEG_INFINITY]];
+        assert_eq!(data.validate(), Err(MapFormatError::NonFinitePoint));
+
+        // Finite points still pass (sample_map itself is valid).
+        assert_eq!(sample_map().validate(), Ok(()));
     }
 
     #[test]
