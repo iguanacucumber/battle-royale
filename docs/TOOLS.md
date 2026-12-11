@@ -31,6 +31,8 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   Optional `vox <path> <out.dump|.brmp>` writes the grid as a tools dump
   (for `mapcheck`) or, by `.brmp` extension, as BRMP v1 with the full
   palette (loadable via `BR_MAP_FILE`, validated by `mapcheck`).
+  `--json` anywhere prints the stats as one JSON object instead (write
+  confirmations go to stderr).
 - `mapcheck [--json] [--active [kind]] <dump|.brmp> [spawnfile]` —
   validates a map (rules/thresholds in `docs/MAP.md`): spawn
   ground/headroom, border, no-grapple ratio, per-spawn raycast-reachable

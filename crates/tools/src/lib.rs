@@ -297,6 +297,43 @@ pub fn vox_import_to_brmp_bytes(import: &VoxImport, name: &str) -> Vec<u8> {
     shared::map_format::encode_map(&vox_import_to_map_data(import, name))
 }
 
+/// Render import stats as one JSON object (all numeric fields; palette
+/// counts only for indices actually used, in index order).
+pub fn vox_stats_json(import: &VoxImport, stats: &VoxStats) -> String {
+    let palette_counts = stats
+        .palette_counts
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c > 0)
+        .map(|(i, c)| format!("\"{i}\": {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{{\n\
+         \x20 \"dims\": [{}, {}, {}],\n\
+         \x20 \"voxels_in_xyzi\": {},\n\
+         \x20 \"occupied_cells\": {},\n\
+         \x20 \"distinct_colors\": {},\n\
+         \x20 \"bounds_min\": [{}, {}, {}],\n\
+         \x20 \"bounds_max\": [{}, {}, {}],\n\
+         \x20 \"palette_counts\": {{{}}}\n\
+         }}",
+        stats.dims.x,
+        stats.dims.y,
+        stats.dims.z,
+        import.voxel_count,
+        stats.voxel_count,
+        stats.distinct_colors,
+        stats.bounds.min.x,
+        stats.bounds.min.y,
+        stats.bounds.min.z,
+        stats.bounds.max.x,
+        stats.bounds.max.y,
+        stats.bounds.max.z,
+        palette_counts,
+    )
+}
+
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, VoxError> {
     let end = offset
         .checked_add(4)
@@ -781,6 +818,33 @@ mod tests {
             Err(VoxError::Io(msg)) => assert!(!msg.is_empty()),
             other => panic!("expected Io error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vox_stats_json_shape() {
+        let mut grid = VoxelGrid::empty(IVec3::new(2, 2, 2));
+        grid.set(IVec3::new(0, 0, 0), 1);
+        grid.set(IVec3::new(1, 0, 0), 2);
+        let import = VoxImport {
+            grid,
+            palette_rgba: [[0u8; 4]; 256],
+            bounds: VoxBounds {
+                min: IVec3::new(0, 0, 0),
+                max: IVec3::new(1, 0, 0),
+                size: IVec3::new(2, 2, 2),
+            },
+            voxel_count: 2,
+        };
+        let stats = vox_stats(&import);
+        let json = vox_stats_json(&import, &stats);
+        assert!(json.contains("\"dims\": [2, 2, 2]"), "{json}");
+        assert!(json.contains("\"voxels_in_xyzi\": 2"), "{json}");
+        assert!(json.contains("\"occupied_cells\": 2"), "{json}");
+        assert!(json.contains("\"distinct_colors\": 2"), "{json}");
+        assert!(json.contains("\"bounds_min\": [0, 0, 0]"), "{json}");
+        assert!(json.contains("\"bounds_max\": [1, 0, 0]"), "{json}");
+        assert!(json.contains("\"palette_counts\": {\"1\": 1, \"2\": 1}"), "{json}");
+        assert!(!json.contains("\"0\":"), "{json}");
     }
 
     #[test]

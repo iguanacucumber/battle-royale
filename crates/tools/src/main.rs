@@ -9,12 +9,13 @@ use std::process::ExitCode;
 use tools::mapbench;
 use tools::mapcheck;
 use tools::{
-    builtin_replay_scenario, parse_vox_file, replay_digest, vox_import_to_brmp_bytes, vox_stats,
+    builtin_replay_scenario, parse_vox_file, replay_digest, vox_import_to_brmp_bytes,
+    vox_stats, vox_stats_json,
 };
 
 const HELP: &str = "\
 battle-royale tools
-  vox <file.vox> [out.dump|.brmp] import a MagicaVoxel .vox model, print stats (+ optional dump/BRMP output)
+  vox [--json] <file.vox> [out.dump|.brmp] import a MagicaVoxel .vox model, print stats (+ optional dump/BRMP output)
   mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
   mapbench [active|fixed|procedural] headless map stats: dims/faces/draw-call est/BRMP size (default active, honors BR_MAP)
   replay --selftest    run the built-in replay scenario, print its digest
@@ -33,11 +34,7 @@ fn main() -> ExitCode {
             println!("bots: see crates/server --bots (in-process harness, server crate)");
             ExitCode::SUCCESS
         }
-        Some("vox") => cmd_vox(
-            args.get(2).map(|s| s.as_str()),
-            args.get(3).map(|s| s.as_str()),
-            args.get(4).is_some(),
-        ),
+        Some("vox") => cmd_vox(&args[2..]),
         Some("mapcheck") => cmd_mapcheck(&args[2..]),
         Some("mapbench") => cmd_mapbench(&args[2..]),
         Some("replay") => cmd_replay(&args[2..]),
@@ -59,35 +56,52 @@ fn cmd_mapcheck(args: &[String]) -> ExitCode {
     ExitCode::from(mapcheck::run_cli(args) as u8)
 }
 
-fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
-    let Some(path) = path.filter(|_| !extra) else {
-        eprintln!("usage: tools vox <file.vox> [out.dump|.brmp]");
+fn cmd_vox(args: &[String]) -> ExitCode {
+    let json = args.iter().any(|a| a == "--json");
+    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    if filtered.is_empty() || filtered.len() > 2 {
+        eprintln!("usage: tools vox [--json] <file.vox> [out.dump|.brmp]");
         return ExitCode::from(2);
-    };
+    }
+    let path = filtered[0].as_str();
+    let out = filtered.get(1).map(|s| s.as_str());
     match parse_vox_file(Path::new(path)) {
         Ok(import) => {
             let s = vox_stats(&import);
-            println!("file: {path}");
-            println!(
-                "dims (grid x,y,z): {} x {} x {}",
-                s.dims.x, s.dims.y, s.dims.z
-            );
-            println!("voxels in XYZI: {}", import.voxel_count);
-            println!("occupied cells: {}", s.voxel_count);
-            println!("distinct colors used: {}", s.distinct_colors);
-            println!(
-                "occupied bounds min {:?} max {:?}",
-                s.bounds.min, s.bounds.max
-            );
-            let used: Vec<String> = s
-                .palette_counts
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &c)| (c > 0).then(|| format!("{i}:{c}")))
-                .collect();
-            if !used.is_empty() {
-                println!("palette counts (index:count): {}", used.join(" "));
+            if json {
+                println!("{}", vox_stats_json(&import, &s));
+            } else {
+                println!("file: {path}");
+                println!(
+                    "dims (grid x,y,z): {} x {} x {}",
+                    s.dims.x, s.dims.y, s.dims.z
+                );
+                println!("voxels in XYZI: {}", import.voxel_count);
+                println!("occupied cells: {}", s.voxel_count);
+                println!("distinct colors used: {}", s.distinct_colors);
+                println!(
+                    "occupied bounds min {:?} max {:?}",
+                    s.bounds.min, s.bounds.max
+                );
+                let used: Vec<String> = s
+                    .palette_counts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &c)| (c > 0).then(|| format!("{i}:{c}")))
+                    .collect();
+                if !used.is_empty() {
+                    println!("palette counts (index:count): {}", used.join(" "));
+                }
             }
+            // File-write confirmations go to stderr in JSON mode so
+            // stdout stays a single JSON object.
+            let say = |msg: String| {
+                if json {
+                    eprintln!("{msg}");
+                } else {
+                    println!("{msg}");
+                }
+            };
             if let Some(out) = out {
                 let out_path = Path::new(out);
                 let is_brmp = out_path
@@ -105,7 +119,7 @@ fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
                     let bytes = vox_import_to_brmp_bytes(&import, &name);
                     match std::fs::write(out_path, &bytes) {
                         Ok(()) => {
-                            println!("wrote BRMP: {out} ({} bytes)", bytes.len());
+                            say(format!("wrote BRMP: {out} ({} bytes)", bytes.len()));
                             return ExitCode::SUCCESS;
                         }
                         Err(e) => {
@@ -116,7 +130,7 @@ fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
                 }
                 match mapcheck::write_dump(&import.grid, out_path) {
                     Ok(len) => {
-                        println!("wrote dump: {out} ({len} bytes)");
+                        say(format!("wrote dump: {out} ({len} bytes)"));
                         return ExitCode::SUCCESS;
                     }
                     Err(e) => {
