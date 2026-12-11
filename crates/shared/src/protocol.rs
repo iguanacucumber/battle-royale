@@ -1554,6 +1554,18 @@ mod tests {
     }
 
     #[test]
+    fn resync_nonzero_exact_bytes() {
+        // Reliable(Resync) pos_cm [300, -1, 0]: tags + i32 varints
+        // (300 zigzag-varint [0xD8, 0x04], -1 -> [0x01], 0 -> [0]).
+        let msg = ServerMsg::Reliable(ReliableServerEvent::Resync {
+            pos_cm: [300, -1, 0],
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 3, 0xD8, 0x04, 0x01, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
