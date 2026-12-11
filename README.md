@@ -176,8 +176,9 @@ Not there yet, honestly:
 - Weapon switching (1/2/3, Q for previous) and floor-loot pickup
   (E, range + line-of-sight validated server-side, 3-slot inventory) are
   in, with per-weapon ammo/reload sync. Loot placement is a small fixed
-  table (snapped to terrain on the procedural map), not yet driven by
-  authored map loot points.
+  table (snapped to terrain on the procedural map), or the BRMP file's
+  authored loot points when it embeds any (server-consumed since
+  PR #132; `mapcheck` validates them, PR #133).
 - The seeded procedural map (`crates/shared/src/mapgen.rs`, houses/tower/
   plateau, BRMP format, `mapcheck` tool) is live behind
   `BR_MAP=procedural`: one remap layer (`shared::voxel::build_active_map`)
