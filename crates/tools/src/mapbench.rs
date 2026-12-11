@@ -9,18 +9,14 @@
 //!
 //! # Grid construction (shared pub APIs only — nothing re-implemented)
 //!
-//! - `fixed`      — `shared::build_test_map(shared::TEST_MAP_SEED)`.
-//! - `procedural` — the exact construction
-//!   `shared::build_active_map()` uses under `BR_MAP=procedural`
-//!   (`crates/shared/src/voxel.rs`): `shared::mapgen::generate_test_map(
-//!   shared::TEST_MAP_SEED as u64)` followed by the pub
-//!   `shared::remap_mapgen_grid(&mut grid)`. Both are the same calls the
-//!   seam makes, so this path cannot drift from the live map.
-//! - `active` (default) — `shared::build_active_map()`. NOTE: the
-//!   `BR_MAP` environment variable affects this selection and only this
-//!   one: `BR_MAP=procedural` selects the procedural grid, any other
-//!   value (or unset) selects the fixed test map. `fixed` and
-//!   `procedural` as explicit arguments ignore `BR_MAP`.
+//! - `fixed` / `procedural` / `large400` —
+//!   `shared::voxel::build_map_for_kind(ActiveMapKind::…)` (env-free;
+//!   the same construction `build_active_map` uses under `BR_MAP`), so
+//!   these paths cannot drift from the live generated maps.
+//! - `active` (default) — `shared::build_active_map()`. NOTE: the env
+//!   affects this selection and only this one: `BR_MAP_FILE` loads a
+//!   BRMP file, else `BR_MAP=large400`/`procedural` select generated
+//!   maps, anything else the fixed test map. Explicit kinds ignore env.
 //!
 //! # What the numbers mean (and do not mean)
 //!
@@ -51,10 +47,8 @@ use std::time::{Duration, Instant};
 
 use glam::IVec3;
 use shared::map_format::{MapData, encode_map};
-use shared::{
-    CHUNK_SIZE, TEST_MAP_SEED, VoxelGrid, build_active_map, build_test_map, procedural_map_enabled,
-    remap_mapgen_grid,
-};
+use shared::voxel::{ActiveMapKind, build_map_for_kind};
+use shared::{CHUNK_SIZE, VoxelGrid, build_active_map, procedural_map_enabled};
 
 /// Map name used for the BRMP size estimate (fixed so sizes are
 /// comparable across maps; see module docs).
@@ -65,14 +59,12 @@ usage: tools mapbench [--json] [--chunks] [active|fixed|procedural|large400|all]
   --chunks    list per-chunk stats (coord, nonempty voxels, exposed
               faces) for one map kind instead of the totals report;
               cannot combine with `all`
-  active      shared::build_active_map() (default; honors BR_MAP: \
-`procedural` selects the procedural map, anything else the fixed test map)
-  fixed       shared::build_test_map(TEST_MAP_SEED)
-  procedural  shared::mapgen::generate_test_map(TEST_MAP_SEED as u64) \
-+ shared::remap_mapgen_grid (same construction as BR_MAP=procedural)
-  large400    shared::mapgen::generate_large_map(TEST_MAP_SEED as u64) \
-+ shared::remap_mapgen_grid (1600x48x1600 voxels = 400x400 m; same \
-construction as BR_MAP=large400)
+  active      shared::build_active_map() (default; honors BR_MAP_FILE, \
+then BR_MAP=large400/procedural, else the fixed test map)
+  fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
+  procedural  shared::voxel::build_map_for_kind(ActiveMapKind::Procedural)
+  large400    shared::voxel::build_map_for_kind(ActiveMapKind::Large) \
+(1600x48x1600 voxels = 400x400 m)
   all         fixed + procedural sequentially (large400 excluded: run \
 it separately, it takes seconds and ~250 MB of grid)";
 
@@ -81,12 +73,12 @@ it separately, it takes seconds and ~250 MB of grid)";
 pub enum MapKind {
     /// `shared::build_active_map()` — honors `BR_MAP` (see module docs).
     Active,
-    /// `shared::build_test_map(shared::TEST_MAP_SEED)`.
+    /// `build_map_for_kind(ActiveMapKind::Fixed)`.
     Fixed,
-    /// `generate_test_map` + `remap_mapgen_grid`;
+    /// `build_map_for_kind(ActiveMapKind::Procedural)`;
     /// [`MapKind::Active`] under `BR_MAP=procedural`.
     Procedural,
-    /// `generate_large_map` + `remap_mapgen_grid` (400×400 m);
+    /// `build_map_for_kind(ActiveMapKind::Large)` (400×400 m);
     /// [`MapKind::Active`] under `BR_MAP=large400`.
     Large400,
 }
@@ -148,31 +140,21 @@ pub fn build_map(kind: MapKind) -> BuiltMap {
     let start = Instant::now();
     let (grid, source) = match kind {
         MapKind::Fixed => (
-            build_test_map(TEST_MAP_SEED),
-            "shared::build_test_map(shared::TEST_MAP_SEED)".to_string(),
+            build_map_for_kind(ActiveMapKind::Fixed),
+            "shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)".to_string(),
         ),
-        MapKind::Procedural => {
-            let mut g = shared::mapgen::generate_test_map(TEST_MAP_SEED as u64);
-            remap_mapgen_grid(&mut g);
-            (
-                g,
-                "shared::mapgen::generate_test_map(TEST_MAP_SEED as u64) \
-                 + shared::remap_mapgen_grid \
-                 (same construction build_active_map uses under BR_MAP=procedural)"
-                    .to_string(),
-            )
-        }
-        MapKind::Large400 => {
-            let mut g = shared::mapgen::generate_large_map(TEST_MAP_SEED as u64);
-            remap_mapgen_grid(&mut g);
-            (
-                g,
-                "shared::mapgen::generate_large_map(TEST_MAP_SEED as u64) \
-                 + shared::remap_mapgen_grid \
-                 (same construction build_active_map uses under BR_MAP=large400)"
-                    .to_string(),
-            )
-        }
+        MapKind::Procedural => (
+            build_map_for_kind(ActiveMapKind::Procedural),
+            "shared::voxel::build_map_for_kind(ActiveMapKind::Procedural) \
+             (same construction build_active_map uses under BR_MAP=procedural)"
+                .to_string(),
+        ),
+        MapKind::Large400 => (
+            build_map_for_kind(ActiveMapKind::Large),
+            "shared::voxel::build_map_for_kind(ActiveMapKind::Large) \
+             (same construction build_active_map uses under BR_MAP=large400)"
+                .to_string(),
+        ),
         MapKind::Active => {
             let g = build_active_map();
             let source = active_source_label(
@@ -792,7 +774,7 @@ mod tests {
         let report = render_report(MapKind::Fixed, &built.source, &stats, built.generation);
         assert!(report.contains("nonempty chunks:"), "{report}");
         assert!(report.contains("BRMP encoded size (bytes):"), "{report}");
-        assert!(report.contains("build_test_map"), "{report}");
+        assert!(report.contains("build_map_for_kind(ActiveMapKind::Fixed)"), "{report}");
         assert!(report.contains("culling/streaming lowers"), "{report}");
     }
 
@@ -817,8 +799,7 @@ mod tests {
             stats.palette_ids_used
         );
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
-        assert!(report.contains("generate_test_map"), "{report}");
-        assert!(report.contains("remap_mapgen_grid"), "{report}");
+        assert!(report.contains("build_map_for_kind(ActiveMapKind::Procedural)"), "{report}");
     }
 
     #[test]
