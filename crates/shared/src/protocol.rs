@@ -1340,6 +1340,21 @@ mod tests {
     }
 
     #[test]
+    fn shop_result_empty_exact_bytes() {
+        // Reliable(ShopResult): server tag + Reliable variant (4) +
+        // ShopResult variant (9) + empty skin_id len + ok false +
+        // empty reason len = [2, 4, 9, 0, 0, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::ShopResult {
+            skin_id: String::new(),
+            ok: false,
+            reason: String::new(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 9, 0, 0, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
