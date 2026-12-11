@@ -502,6 +502,63 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_worst_case_at_max_players_within_budget() {
+        // Worst-case single-snapshot size at the entity cap. The server
+        // admits at most `Config::max_players` concurrent players
+        // (default 20; server sim rejects joins beyond the cap and
+        // builds each recipient's snapshot from that same player set),
+        // so a snapshot larger than this cannot be legitimate.
+        // Field values maximize postcard varint lengths (7-bit varint,
+        // zigzag-coded signed ints) within the ranges the server's
+        // snapshot construction can produce:
+        // - ids: the 20 largest distinct u16s (server ids are
+        //   sequential u16s from 1, so ids this large are reachable
+        //   after churn; each >= 16384 encodes in 3 varint bytes).
+        // - pos_cm / vel_q: quantized extremes via the saturating /
+        //   clamping helpers (i32::MAX/MIN, i16::MAX/MIN).
+        // - yaw_q: u16::MAX, the ceiling of `quantize_yaw` output.
+        // - health/shield: 255, the server's clamp ceiling.
+        // - move_state: `move_state_id(MoveState::Dead)` = 5, the max
+        //   valid id; grappling true.
+        let max_players = crate::Config::default().max_players;
+        let first_id = u16::MAX - max_players as u16 + 1;
+        let snap = ServerMsg::Snapshot {
+            server_time: 1.0,
+            players: (0..max_players)
+                .map(|i| SnapshotPlayer {
+                    id: first_id + i as u16,
+                    pos_cm: [quantize_cm(1e30), quantize_cm(-1e30), quantize_cm(1e30)],
+                    vel_q: [
+                        quantize_vel(100_000.0),
+                        quantize_vel(-100_000.0),
+                        quantize_vel(100_000.0),
+                    ],
+                    yaw_q: u16::MAX,
+                    health: 255,
+                    shield: 255,
+                    move_state: move_state_id(MoveState::Dead),
+                    grappling: true,
+                })
+                .collect(),
+        };
+        let bytes = encode_server(&snap);
+        // Derivation: header = 1 tag byte (encode) + 1 enum variant +
+        // 4-byte f32 server_time + 1 vec-length byte (20) = 7.
+        // Per player: id 3 + pos_cm 3*5 (i32 extremes zigzag to
+        // ~2^32, 5 varint bytes each) + vel_q 3*3 (i16 extremes
+        // zigzag to 65534/65535, 3 bytes each) + yaw_q 3 +
+        // health/shield/move_state/grappling 1 each (fixed u8/bool)
+        // = 34. Total: 7 + 20 * 34 = 687 bytes.
+        assert!(
+            bytes.len() <= MAX_PACKET_BYTES,
+            "worst-case snapshot {} bytes exceeds budget {MAX_PACKET_BYTES}",
+            bytes.len()
+        );
+        assert_eq!(bytes.len(), 687, "worst-case snapshot size pin");
+        assert_eq!(decode_server(&bytes).unwrap(), snap);
+    }
+
+    #[test]
     fn quantization_round_trip() {
         assert!((dequantize_cm(quantize_cm(12.345)) - 12.35).abs() < 1e-4);
     }
