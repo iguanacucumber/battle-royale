@@ -481,6 +481,74 @@ mod tests {
     }
 
     #[test]
+    fn raycast_passes_through_water_to_solid_bed_below() {
+        // Water is not solid (VoxelGrid::is_solid excludes
+        // WATER_PALETTE_ID), so the DDA enters the water cell at
+        // (20, 20, 20) without hitting it and continues through the
+        // empty gap at y=19 to the solid bed at (20, 18, 20).
+        let mut w = world();
+        w.set(IVec3::new(20, 20, 20), crate::voxel::WATER_PALETTE_ID);
+        w.set(IVec3::new(20, 18, 20), 7);
+        assert!(!w.is_solid(IVec3::new(20, 20, 20)));
+        assert!(w.is_solid(IVec3::new(20, 18, 20)));
+
+        let origin = cell_centre(IVec3::new(20, 24, 20));
+        let hit = w
+            .raycast(origin, Vec3::NEG_Y, 10.0)
+            .expect("ray through water hits bed");
+        assert_eq!(hit.voxel, IVec3::new(20, 18, 20));
+        assert_eq!(hit.palette, 7);
+        assert_eq!(hit.normal, Vec3::new(0.0, 1.0, 0.0));
+        // Bed top face is at (18 + 1) * VOXEL = 4.75; origin.y is
+        // (24.5) * VOXEL = 6.125, so dist = 6.125 - 4.75 = 1.375.
+        let expected = origin.y - 4.75;
+        assert!(
+            (hit.dist - expected).abs() < 1e-4,
+            "dist {} want {expected}",
+            hit.dist
+        );
+        assert!(
+            (hit.point.y - 4.75).abs() < 1e-4,
+            "point {:?} want y=4.75",
+            hit.point
+        );
+        assert!(!hit.no_grapple);
+    }
+
+    #[test]
+    fn raycast_passes_through_water_to_solid_sideways() {
+        // Horizontal rotation of the vertical case above: same water
+        // exclusion, same 1.375 distance to the solid's entry face.
+        let mut w = world();
+        w.set(IVec3::new(20, 20, 20), crate::voxel::WATER_PALETTE_ID);
+        w.set(IVec3::new(18, 20, 20), 7);
+        assert!(!w.is_solid(IVec3::new(20, 20, 20)));
+        assert!(w.is_solid(IVec3::new(18, 20, 20)));
+
+        let origin = cell_centre(IVec3::new(24, 20, 20));
+        let hit = w
+            .raycast(origin, Vec3::NEG_X, 10.0)
+            .expect("ray through water hits solid");
+        assert_eq!(hit.voxel, IVec3::new(18, 20, 20));
+        assert_eq!(hit.palette, 7);
+        assert_eq!(hit.normal, Vec3::new(1.0, 0.0, 0.0));
+        // Entry face is at (18 + 1) * VOXEL = 4.75; origin.x is
+        // (24.5) * VOXEL = 6.125, so dist = 6.125 - 4.75 = 1.375.
+        let expected = origin.x - 4.75;
+        assert!(
+            (hit.dist - expected).abs() < 1e-4,
+            "dist {} want {expected}",
+            hit.dist
+        );
+        assert!(
+            (hit.point.x - 4.75).abs() < 1e-4,
+            "point {:?} want x=4.75",
+            hit.point
+        );
+        assert!(!hit.no_grapple);
+    }
+
+    #[test]
     fn max_dist_cut() {
         let mut w = world();
         w.set(IVec3::new(40, 20, 20), 1); // face at x=10.0, origin centre x=5.125
