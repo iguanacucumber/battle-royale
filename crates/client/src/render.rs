@@ -444,8 +444,6 @@ pub struct QualitySettings {
     /// Last preset whose side effects (shadows/window) were applied.
     pub applied_preset: Option<QualityPreset>,
     pub applied_render_scale: f32,
-    /// Logical window size captured before the first render-scale change.
-    pub base_logical_size: Option<Vec2>,
 }
 
 impl Default for QualitySettings {
@@ -463,7 +461,6 @@ impl Default for QualitySettings {
             adapter_probe_frames: 0,
             applied_preset: None,
             applied_render_scale: -1.0,
-            base_logical_size: None,
         }
     }
 }
@@ -523,6 +520,7 @@ pub struct AaTestEnabled(pub bool);
 pub const MAP_DIMS: IVec3 = IVec3::new(256, 40, 256);
 const GROUND_TOP: i32 = 3; // top solid ground voxel layer
 
+#[allow(clippy::too_many_arguments)] // box-corner scalars read clearly at ~30 call sites
 fn bx(g: &mut VoxelGrid, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, pal: u8) {
     g.fill_box(IVec3::new(x0, y0, z0), IVec3::new(x1, y1, z1), pal);
 }
@@ -545,6 +543,7 @@ impl Lcg {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // dimensions/palette scalars; 6 literal call sites
 fn build_house(
     g: &mut VoxelGrid,
     cx: i32,
@@ -590,8 +589,7 @@ fn build_house(
         g.set(IVec3::new(x1, wy, wz), 0);
     }
     // Stepped roof: 3 shrinking layers.
-    let mut inset = -1;
-    for layer in 0..3 {
+    for (inset, layer) in (-1..).zip(0..3) {
         let y = y_top + 1 + layer;
         bx(
             g,
@@ -603,7 +601,6 @@ fn build_house(
             z1 - inset,
             if layer == 2 { PAL_STONE_DARK } else { roof },
         );
-        inset += 1;
     }
     // Chimney.
     bx(
@@ -686,7 +683,9 @@ fn build_tree(g: &mut VoxelGrid, x: i32, z: i32, h: i32) {
     for (dy, r) in [(0, 3), (1, 3), (2, 2), (3, 1)] {
         for dx in -r..=r {
             for dz in -r..=r {
-                if dx * dx + dz * dz <= r * r + 1 && hash2(x + dx * 7, z + dz * 7 + dy) % 11 != 0 {
+                if dx * dx + dz * dz <= r * r + 1
+                    && !hash2(x + dx * 7, z + dz * 7 + dy).is_multiple_of(11)
+                {
                     g.set(IVec3::new(x + dx, top + dy, z + dz), PAL_LEAF);
                 }
             }
@@ -879,7 +878,7 @@ fn build_map_inner(aa_test: bool) -> VoxelGrid {
         if (x - acx).abs() < 56 && (z - acz).abs() < 56 {
             continue;
         }
-        if hash2(x, z) % 3 == 0 {
+        if hash2(x, z).is_multiple_of(3) {
             build_tree(&mut g, x, z, 10 + (rng.below(6) as i32));
         } else {
             let s = 2 + (rng.below(4) as i32);
@@ -1401,13 +1400,8 @@ fn spawn_voxel_world(
 ) {
     let view_distance = settings.view_distance();
     let dims = grid.get().dims;
-    // Chunk-spawn culling centre = grid centre (ARENA_CENTER is the
-    // 64 m maps' centre; large400's centre is (200,200)).
-    let arena_c = Vec3::new(
-        dims.x as f32 * VOXEL_SIZE * 0.5,
-        0.0,
-        dims.z as f32 * VOXEL_SIZE * 0.5,
-    );
+    // Chunk-spawn culling centre = ARENA_CENTER, the 64 m maps' centre
+    // (large400's centre is (200,200)).
     let n_chunks = (
         (dims.x + CHUNK_SIZE - 1) / CHUNK_SIZE,
         (dims.y + CHUNK_SIZE - 1) / CHUNK_SIZE,
@@ -1668,6 +1662,7 @@ fn handle_keys(
 /// destination. Low preset therefore gets temporal upscaling at 0.70x
 /// without shrinking the window. FSR-style spatial upscaling would slot
 /// into the same override (see docs/FSR_SPIKE.md).
+#[allow(clippy::too_many_arguments)] // Bevy system params (ECS-injected; grouping needs a SystemParam refactor)
 fn apply_preset_side_effects(
     mut settings: ResMut<QualitySettings>,
     mut shadow_map: Option<ResMut<DirectionalLightShadowMap>>,
@@ -1697,7 +1692,6 @@ fn apply_preset_side_effects(
             maximum_distance: table.shadow_distance_m,
             first_cascade_far_bound: (table.shadow_distance_m * 0.35).max(1.0),
             overlap_proportion: 0.1,
-            ..default()
         }
         .build();
         // `DirectionalLight::default()` has `shadow_maps_enabled: false`, so
@@ -1785,7 +1779,7 @@ fn apply_preset_side_effects(
 /// internally via `TemporalAntiAliasing::reset` when a fresh TAA
 /// component is inserted (mode change / camera cut by gameplay code).
 /// MSAA is forced Off (plan: no MSAA; TAA requires it).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system params / Query tuple
 fn apply_quality_to_cameras(
     mut commands: Commands,
     settings: Res<QualitySettings>,
@@ -1832,15 +1826,15 @@ fn apply_quality_to_cameras(
         camera_q,
     ) in cameras.iter_mut()
     {
-        if let Some(mut m) = msaa {
-            if *m != Msaa::Off {
-                *m = Msaa::Off;
-            }
+        if let Some(mut m) = msaa
+            && *m != Msaa::Off
+        {
+            *m = Msaa::Off;
         }
-        if let Some(mut proj) = projection {
-            if let Projection::Perspective(p) = &mut *proj {
-                p.far = table.view_distance_m;
-            }
+        if let Some(mut proj) = projection
+            && let Projection::Perspective(p) = &mut *proj
+        {
+            p.far = table.view_distance_m;
         }
         match fog_q {
             Some(mut f) => {

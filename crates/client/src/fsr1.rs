@@ -32,7 +32,6 @@ use bevy::render::render_resource::{
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::sync_component::SyncComponent;
-use bevy::render::texture::GpuImage;
 use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::render::{GpuResourceAppExt, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
@@ -184,6 +183,7 @@ impl SpecializedRenderPipeline for Fsr1Pipeline {
     }
 }
 
+#[allow(clippy::type_complexity)] // Bevy system Query tuple (ECS-injected params)
 fn prepare_pipelines(
     mut commands: Commands,
     pipeline_cache: Res<PipelineCache>,

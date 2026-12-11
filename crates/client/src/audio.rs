@@ -1314,7 +1314,7 @@ impl ProcessedCue {
             SfxEvent::AmbienceLoop {
                 area: AmbienceArea::Outdoor,
             } => {
-                if v % 2 == 0 {
+                if v.is_multiple_of(2) {
                     "sfx/ambience_wind_loop.ogg".into()
                 } else {
                     "sfx/ambience_crickets_loop.ogg".into()

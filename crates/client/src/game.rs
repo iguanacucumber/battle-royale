@@ -15,7 +15,6 @@
 
 use crate::audio::{
     AmbienceArea, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
-    footstep,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, PerspectiveProjection};
@@ -25,7 +24,7 @@ use bevy::light::{NotShadowCaster, PointLight};
 use bevy::math::EulerRot;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use glam::{IVec3, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
@@ -852,14 +851,14 @@ fn setup_visuals(
     }
     // Debug aid: BR_TEST_REMOTE=1 spawns one GLB character in front of the
     // spawn camera (screenshot verification of scale/orientation).
-    if std::env::var("BR_TEST_REMOTE").is_ok() {
-        if let Some(scene_root) = assets.characters.first().cloned() {
-            commands.spawn((
-                scene_root,
-                Transform::from_xyz(32.0, 1.0, 28.0).with_scale(Vec3::splat(0.9)),
-                Name::new("TEST_REMOTE_glb"),
-            ));
-        }
+    if std::env::var("BR_TEST_REMOTE").is_ok()
+        && let Some(scene_root) = assets.characters.first().cloned()
+    {
+        commands.spawn((
+            scene_root,
+            Transform::from_xyz(32.0, 1.0, 28.0).with_scale(Vec3::splat(0.9)),
+            Name::new("TEST_REMOTE_glb"),
+        ));
     }
     assets.viewmodel_mat = Some(vm_mat.clone());
     assets.tracer_mat = Some(tracer_mat.clone());
@@ -1003,7 +1002,7 @@ fn surface_at(grid: &VoxelGrid, pos: Vec3) -> Surface {
     match grid.palette_at(v) {
         1 | 10 => Surface::Grass,
         2 | 6 | 28 => Surface::Dirt, // 28 = water (wading through bed)
-        7 | 8 | 9 => Surface::Wood,
+        7..=9 => Surface::Wood,
         18 => Surface::Metal,
         _ => Surface::Stone,
     }
@@ -1342,7 +1341,7 @@ fn fixed_tick(
     }
 
     // InputBatch every 2 ticks (30 Hz) carrying last 3 unacked inputs.
-    if seq % 2 == 0 {
+    if seq.is_multiple_of(2) {
         let inputs = local.pending.last_unacked(local.acked_seq);
         net.sent_inputs += inputs.len() as u64;
         net.send(&ClientMsg::InputBatch { inputs });
@@ -1369,11 +1368,8 @@ fn net_recv(
     let mut packets: Vec<Vec<u8>> = Vec::new();
     if let Some(sock) = &net.socket {
         let mut buf = [0u8; 2048];
-        loop {
-            match sock.recv_from(&mut buf) {
-                Ok((n, _)) => packets.push(buf[..n].to_vec()),
-                Err(_) => break,
-            }
+        while let Ok((n, _)) = sock.recv_from(&mut buf) {
+            packets.push(buf[..n].to_vec());
         }
     }
     for bytes in &packets {
@@ -1479,21 +1475,22 @@ fn net_recv(
                     remotes
                         .buffers
                         .entry(p.id)
-                        .or_insert_with(SnapshotBuffer::new)
+                        .or_default()
                         .push(server_time, pos, vel);
                     remotes.yaw.insert(p.id, dequant_yaw(p.yaw_q));
                     remotes.health.insert(p.id, p.health);
                     remotes.last_seen.insert(p.id, net.now());
-                    if !remotes.entities.contains_key(&p.id) && assets.ready() {
-                        if let Some(v) = spawn_remote(&mut commands, &assets, p.id) {
-                            remotes.entities.insert(p.id, v);
-                        }
+                    if !remotes.entities.contains_key(&p.id)
+                        && assets.ready()
+                        && let Some(v) = spawn_remote(&mut commands, &assets, p.id)
+                    {
+                        remotes.entities.insert(p.id, v);
                     }
                 }
             }
             ServerMsg::Pong { t, server_time } => {
                 let rtt_s = net.now() - t;
-                if rtt_s >= 0.0 && rtt_s < 10.0 {
+                if (0.0..10.0).contains(&rtt_s) {
                     let rtt_ms = rtt_s * 1000.0;
                     net.rtt_samples_ms.push(rtt_ms);
                     while net.rtt_samples_ms.len() > 5 {
@@ -1698,16 +1695,15 @@ fn net_recv(
                     // No balance field in the protocol; a failed purchase
                     // reason ("insufficient funds: have N, need M") is the
                     // only server-revealed balance. Parse-digits only.
-                    if let Some(have) = reason.split("have ").nth(1) {
-                        if let Ok(b) = have
+                    if let Some(have) = reason.split("have ").nth(1)
+                        && let Ok(b) = have
                             .trim_start_matches(|c: char| c.is_whitespace())
                             .split(|c: char| !c.is_ascii_digit())
                             .next()
                             .unwrap_or("")
                             .parse::<u64>()
-                        {
-                            local.token_balance = Some(b);
-                        }
+                    {
+                        local.token_balance = Some(b);
                     }
                     audio_q.push_event(if ok {
                         SfxEvent::PurchaseSuccess
@@ -1919,6 +1915,7 @@ fn spawn_remote(commands: &mut Commands, assets: &RemoteAssets, id: u16) -> Opti
     })
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system params (ECS-injected; grouping needs a SystemParam refactor)
 fn update_remotes(
     mut commands: Commands,
     time: Res<Time>,
@@ -1959,10 +1956,7 @@ fn update_remotes(
         // Remote footsteps derived locally from replicated state (plan
         // AUDIO network rules), aligned to the interpolated position.
         {
-            let sched = remotes
-                .step_scheds
-                .entry(id)
-                .or_insert_with(FootstepScheduler::new);
+            let sched = remotes.step_scheds.entry(id).or_default();
             let grounded = vel.y.abs() < 1.0;
             let sprint = Vec3::new(vel.x, 0.0, vel.z).length() > 6.0;
             if let Some(cue) = sched.update(
@@ -2090,6 +2084,7 @@ fn camera_input(
 /// Tags the skeleton world camera (spawned by main.rs `spawn_scene`
 /// without markers) as [`WorldCamera`] and sets its FOV to
 /// [`WORLD_FOV_RAD`] (75°), distinct from the viewmodel camera's 55°.
+#[allow(clippy::type_complexity)] // Bevy system Query tuple (ECS-injected params)
 fn adopt_world_camera(
     mut commands: Commands,
     mut cameras: Query<
@@ -2114,6 +2109,7 @@ fn adopt_world_camera(
 /// tagged by [`adopt_world_camera`]) and drives it from the predicted
 /// state each frame. The viewmodel camera (same eye transform, own FOV)
 /// is synced to the identical transform.
+#[allow(clippy::type_complexity)] // Bevy system Query tuple (ECS-injected params)
 fn update_camera(
     time: Res<Time>,
     cam: Res<CameraState>,
@@ -2171,7 +2167,7 @@ fn weapon_tip(tf: &Transform) -> Vec3 {
 // Viewmodel, muzzle flash, tracers, grapple rope
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Bevy system params / Query tuple
 fn update_viewmodel(
     time: Res<Time>,
     mut local: ResMut<LocalPlayer>,
@@ -2199,7 +2195,7 @@ fn update_viewmodel(
 
     let mut cam_tf: Option<Transform> = None;
     let mut fallback_tf: Option<Transform> = None;
-    for (tf, cam, world, viewmodel_cam) in transforms.iter() {
+    for (tf, cam, world, _viewmodel_cam) in transforms.iter() {
         if cam.is_none() {
             continue;
         }
@@ -2207,9 +2203,7 @@ fn update_viewmodel(
             cam_tf = Some(*tf);
             break;
         }
-        if viewmodel_cam.is_none() && fallback_tf.is_none() {
-            fallback_tf = Some(*tf);
-        } else if fallback_tf.is_none() {
+        if fallback_tf.is_none() {
             fallback_tf = Some(*tf);
         }
     }
@@ -2269,7 +2263,7 @@ fn update_tracers(
 ) {
     let dt = time.delta_secs();
     // Activate queued shots round-robin from the pool.
-    let queued: Vec<(Vec3, Vec3)> = local.pending_tracers.drain(..).collect();
+    let queued: Vec<(Vec3, Vec3)> = std::mem::take(&mut local.pending_tracers);
     for (from, to) in queued {
         if pool.items.is_empty() {
             break;
