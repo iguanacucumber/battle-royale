@@ -193,6 +193,50 @@ mod tests {
     }
 
     #[test]
+    fn stage2_shrink_settles_to_target_then_holds() {
+        // Stage-2 settled plateau (cf. stage-1 settle/hold above):
+        // stage 2 starts at 180 s (2 * 90 s interval), target is
+        // max(200 * 0.75^2, 5) = 112.5, prev_radius for stage 2 is
+        // 200 * 0.75^(2-1) = 150, and the shrink window is
+        // interval * 0.5 = 45 s (2700 ticks at dt = 1/60, each adding
+        // dt/45 to progress, clamped by `.min(1.0)`), so at
+        // 180 + 45 = 225 s progress has clamped at 1.0 and
+        // current = 150 + (112.5 - 150) * 1.0 = 112.5. The > 0.99 /
+        // 0.05 m bounds only cover f32 accumulation over 13500 ticks
+        // (one tick short of the clamp would be 2699/2700 ~= 0.9996,
+        // 0.014 m off); measured settling here is exact (1.0, 112.5).
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 225.0);
+        assert_eq!(z.stage, 2);
+        assert!(
+            (z.target_radius - 112.5).abs() < 0.01,
+            "target {} want ~112.5",
+            z.target_radius
+        );
+        assert!(
+            z.shrink_progress > 0.99,
+            "progress {} want clamped at 1.0",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 112.5).abs() < 0.05,
+            "current {} want ~112.5",
+            z.current_radius
+        );
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=255, before stage 3 at 270 s
+        assert_eq!(z.stage, 2);
+        assert!(
+            (z.current_radius - settled).abs() < 0.01,
+            "held {} settled {}",
+            z.current_radius,
+            settled
+        );
+        assert_eq!(z.damage_per_second(&cfg), 15.0); // 5 * (1 + 2)
+    }
+
+    #[test]
     fn large_dt_advances_multiple_stages() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
