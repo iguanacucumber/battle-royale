@@ -2500,6 +2500,39 @@ mod tests {
     }
 
     #[test]
+    fn airborne_ready_player_attaches_grapple() {
+        // Attach block has no on_ground term: an airborne Ready
+        // player with held valid aim attaches mid-air at the exact
+        // wall anchor, pull accel applies same tick, gravity also
+        // applies, ending ungrounded Airborne still Attached.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(15.0, 3.0, 26.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert!((out.grapple.anchor.x - 15.0).abs() < 1e-4, "anchor x={}", out.grapple.anchor.x);
+        assert!((out.grapple.anchor.y - 4.62).abs() < 1e-4, "anchor y={}", out.grapple.anchor.y);
+        assert!((out.grapple.anchor.z - 24.0).abs() < 1e-4, "anchor z={}", out.grapple.anchor.z);
+        assert!((out.grapple.pull_timer - dt).abs() < 1e-6);
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - (-cfg.grapple_pull_speed * 3.0 * dt)).abs() < 1e-4,
+            "vel.z {} want {}",
+            out.vel.z,
+            -cfg.grapple_pull_speed * 3.0 * dt
+        );
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-4);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn mantling_blocks_grapple_attach() {
         // Attach block requires !mantling: even Ready + held + a
         // valid wall aim (the #235 geometry), a mantling body does
