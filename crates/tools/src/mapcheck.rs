@@ -532,6 +532,24 @@ pub fn validate_map_data(
     Ok(validate_map(&grid, &map_data_spawns(data), cfg))
 }
 
+/// One-line summary of a validation result, shared by the server and
+/// client warn-only startup logs: `"PASS (0 issues)"` when clean, else
+/// `"{errors} error(s), {warnings} warning(s)"`.
+pub fn summarize_map_issues(issues: &[MapIssue]) -> String {
+    if issues.is_empty() {
+        return "PASS (0 issues)".to_string();
+    }
+    let errors = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .count();
+    let warnings = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Warning)
+        .count();
+    format!("{errors} error(s), {warnings} warning(s)")
+}
+
 /// True when `path` ends in `.brmp` (case-insensitive).
 fn is_brmp_path(path: &str) -> bool {
     std::path::Path::new(path)
@@ -1457,6 +1475,58 @@ mod tests {
         assert!(empty.contains("\"pass\": true"), "{empty}");
         assert!(empty.contains("\"issues\": []"), "{empty}");
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
+    }
+
+    #[test]
+    fn summarize_map_issues_empty_is_pass() {
+        assert_eq!(summarize_map_issues(&[]), "PASS (0 issues)");
+    }
+
+    #[test]
+    fn summarize_map_issues_counts_mixed_severities() {
+        let issues = vec![
+            MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::BorderOpen,
+                voxel: None,
+                message: "border".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::FloatingVoxel,
+                voxel: Some(IVec3::new(1, 2, 3)),
+                message: "floating".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnNoGround,
+                voxel: Some(IVec3::new(4, 1, 4)),
+                message: "spawn".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::ExcessNoGrapple,
+                voxel: None,
+                message: "ratio".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::UnreachableVoid,
+                voxel: None,
+                message: "void".to_string(),
+            },
+        ];
+        assert_eq!(summarize_map_issues(&issues), "2 error(s), 3 warning(s)");
+        // Warnings-only still reports an explicit zero error count.
+        assert_eq!(
+            summarize_map_issues(&issues[1..2]),
+            "0 error(s), 1 warning(s)"
+        );
+        // Errors-only likewise.
+        assert_eq!(
+            summarize_map_issues(&issues[..1]),
+            "1 error(s), 0 warning(s)"
+        );
     }
 
     #[test]
