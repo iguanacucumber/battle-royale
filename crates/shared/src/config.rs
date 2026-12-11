@@ -437,6 +437,18 @@ mod tests {
         assert!((v * v / (2.0 * c.gravity) - c.jump_height).abs() < 1e-4);
     }
     #[test]
+    fn derived_values_follow_config_fields() {
+        // tick_dt is 1/tick_rate and jump_speed is sqrt(2*g*h) for
+        // arbitrary field values, not just the defaults.
+        let mut c = Config::default();
+        assert_eq!(c.tick_dt(), 1.0 / 60.0);
+        c.tick_rate = 30;
+        assert_eq!(c.tick_dt(), 1.0 / 30.0);
+        c.gravity = 10.0;
+        c.jump_height = 5.0;
+        assert_eq!(c.jump_speed(), 10.0);
+    }
+    #[test]
     fn missing_ron_fields_fall_back_to_defaults() {
         // The manual Deserialize impl seeds every field from
         // Config::default() and overwrites present ones, so "{}"
