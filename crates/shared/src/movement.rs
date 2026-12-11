@@ -1878,6 +1878,42 @@ mod tests {
     }
 
     #[test]
+    fn slide_steering_blends_direction_toward_wish_one_tick() {
+        // While sliding, wish input steers velocity direction by
+        // blend = 1 - exp(-1.5*dt) toward wish_dir (renormalized),
+        // at the friction-decayed speed (hs - SLIDE_FRICTION*dt).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(1.0, 0.0); // strafe right at yaw 0
+        let out = step(&s, &inp, dt, &w, &cfg);
+        let speed = 7.0 - 1.5 * dt;
+        let blend = 1.0 - (-1.5 * dt).exp();
+        let len = (blend * blend + (1.0 - blend) * (1.0 - blend)).sqrt();
+        let want_x = speed * blend / len;
+        let want_z = -speed * (1.0 - blend) / len;
+        assert!(
+            (out.vel.x - want_x).abs() < 1e-4,
+            "vel.x {} want {want_x}",
+            out.vel.x
+        );
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sliding);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
