@@ -2426,8 +2426,16 @@ mod tests {
         assert!(!saw_mantling, "no wish input must not trigger a mantle");
         assert_eq!(s.slide_timer, 0.0);
         assert!(s.grounded);
-        assert!((s.pos.y - 2.5).abs() < 0.01, "step-assist climbs to ledge top y={}", s.pos.y);
-        assert!((s.pos.z - 8.4).abs() < 1e-3, "stopped at face+radius on ledge top edge, z={}", s.pos.z);
+        assert!(
+            (s.pos.y - 2.5).abs() < 0.01,
+            "step-assist climbs to ledge top y={}",
+            s.pos.y
+        );
+        assert!(
+            (s.pos.z - 8.4).abs() < 1e-3,
+            "stopped at face+radius on ledge top edge, z={}",
+            s.pos.z
+        );
     }
 
     #[test]
@@ -2446,9 +2454,21 @@ mod tests {
         inp.grapple_held = true;
         let out = step(&s, &inp, dt, &w, &cfg);
         assert_eq!(out.grapple.phase, GrapplePhase::Attached);
-        assert!((out.grapple.anchor.x - 15.0).abs() < 1e-4, "anchor x={}", out.grapple.anchor.x);
-        assert!((out.grapple.anchor.y - 2.62).abs() < 1e-4, "anchor y={}", out.grapple.anchor.y);
-        assert!((out.grapple.anchor.z - 24.0).abs() < 1e-4, "anchor z={}", out.grapple.anchor.z);
+        assert!(
+            (out.grapple.anchor.x - 15.0).abs() < 1e-4,
+            "anchor x={}",
+            out.grapple.anchor.x
+        );
+        assert!(
+            (out.grapple.anchor.y - 2.62).abs() < 1e-4,
+            "anchor y={}",
+            out.grapple.anchor.y
+        );
+        assert!(
+            (out.grapple.anchor.z - 24.0).abs() < 1e-4,
+            "anchor z={}",
+            out.grapple.anchor.z
+        );
         assert!((out.grapple.pull_timer - dt).abs() < 1e-6);
         assert_eq!(out.vel.x, 0.0);
         assert!(
@@ -2653,9 +2673,21 @@ mod tests {
         inp.grapple_held = true;
         let out = step(&s, &inp, dt, &w, &cfg);
         assert_eq!(out.grapple.phase, GrapplePhase::Attached);
-        assert!((out.grapple.anchor.x - 15.0).abs() < 1e-4, "anchor x={}", out.grapple.anchor.x);
-        assert!((out.grapple.anchor.y - 4.62).abs() < 1e-4, "anchor y={}", out.grapple.anchor.y);
-        assert!((out.grapple.anchor.z - 24.0).abs() < 1e-4, "anchor z={}", out.grapple.anchor.z);
+        assert!(
+            (out.grapple.anchor.x - 15.0).abs() < 1e-4,
+            "anchor x={}",
+            out.grapple.anchor.x
+        );
+        assert!(
+            (out.grapple.anchor.y - 4.62).abs() < 1e-4,
+            "anchor y={}",
+            out.grapple.anchor.y
+        );
+        assert!(
+            (out.grapple.anchor.z - 24.0).abs() < 1e-4,
+            "anchor z={}",
+            out.grapple.anchor.z
+        );
         assert!((out.grapple.pull_timer - dt).abs() < 1e-6);
         assert_eq!(out.vel.x, 0.0);
         assert!(
