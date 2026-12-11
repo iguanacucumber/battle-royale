@@ -583,6 +583,26 @@ mod tests {
     }
 
     #[test]
+    fn raycast_origin_inside_solid_hits_at_zero() {
+        // Origin cell itself solid: immediate dist-0 hit at the
+        // origin point with zero normal and the cell's palette /
+        // no-grapple flag, regardless of ray direction.
+        let mut w = world();
+        w.set(IVec3::new(20, 20, 20), 9);
+        w.set_no_grapple(IVec3::new(20, 20, 20), true);
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let hit = w
+            .raycast(origin, Vec3::NEG_Y, 10.0)
+            .expect("origin inside solid hits at zero");
+        assert_eq!(hit.voxel, IVec3::new(20, 20, 20));
+        assert_eq!(hit.palette, 9);
+        assert!(hit.no_grapple);
+        assert_eq!(hit.dist, 0.0);
+        assert_eq!(hit.point, origin);
+        assert_eq!(hit.normal, Vec3::ZERO);
+    }
+
+    #[test]
     fn max_dist_cut() {
         let mut w = world();
         w.set(IVec3::new(40, 20, 20), 1); // face at x=10.0, origin centre x=5.125
