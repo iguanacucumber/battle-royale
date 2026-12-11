@@ -369,6 +369,11 @@ pub fn decode_map(bytes: &[u8]) -> Result<MapData, MapFormatError> {
     let dims = IVec3::from_array(dims_arr);
     // Negative dims are rejected before any product/alloc math.
     let expected_voxels = voxel_count_for_dims(dims)?;
+    // Same allocation cap as VoxelGrid::empty: a tiny file must not be
+    // able to claim a trillion-voxel grid (dims + one long RLE run).
+    if expected_voxels > crate::MAX_GRID_CELLS as u64 {
+        return Err(MapFormatError::InvalidDims(dims.to_array()));
+    }
 
     let palette_len = reader.u32()?;
     if palette_len as usize > MAX_PALETTE_COLORS {
@@ -863,6 +868,17 @@ mod tests {
         // Non-canonical: adjacent runs with the same value.
         let adjacent = raw_map_bytes([2, 1, 1], 2, &[(1, 1), (1, 1)], &[0b11]);
         assert_eq!(decode_map(&adjacent), Err(MapFormatError::InvalidRle));
+    }
+
+    #[test]
+    fn huge_dims_rejected_before_allocation() {
+        // Absurd dims product (1e15 cells) with a 1-voxel RLE stream:
+        // rejected on dims alone, no giant allocation is attempted.
+        let bytes = raw_map_bytes([100_000, 100_000, 100_000], 1, &[(1, 1)], &[0]);
+        assert_eq!(
+            decode_map(&bytes),
+            Err(MapFormatError::InvalidDims([100_000, 100_000, 100_000]))
+        );
     }
 
     #[test]
