@@ -1648,6 +1648,33 @@ mod tests {
     }
 
     #[test]
+    fn mantle_creep_velocity_one_tick_toward_ledge() {
+        // While mantling, horizontal velocity is scripted (zero
+        // with no wish direction) and vel.y is rise/remaining with
+        // the timer decremented first this tick; gravity is exempt
+        // and the body stays ungrounded in Mantling state.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.move_state = MoveState::Mantling;
+        s.slide_timer = 0.3;
+        s.slide_boost_speed = 2.0;
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(
+            (out.vel.y - (1.0 / (0.3 - dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            1.0 / (0.3 - dt)
+        );
+        assert!((out.slide_timer - (0.3 - dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Mantling);
+    }
+
+    #[test]
     fn water_drag_and_sink_one_tick() {
         // Submerged with no input: horizontal speed decays by the
         // water drag factor exp(-1.1*dt) and gravity is the buoyant
