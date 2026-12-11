@@ -850,6 +850,18 @@ pub fn active_spawns_for(
     }
 }
 
+/// JSON `source` label for `--active` runs: `active:brmp:<path>` when
+/// the Active kind resolved through `BR_MAP_FILE`, else `active:<kind>`.
+pub fn active_json_source(
+    kind: crate::mapbench::MapKind,
+    brmp_path: Option<&str>,
+) -> String {
+    match (kind, brmp_path) {
+        (crate::mapbench::MapKind::Active, Some(p)) => format!("active:brmp:{p}"),
+        _ => format!("active:{}", kind.label()),
+    }
+}
+
 /// Build the grid + spawn list for `--active <kind>` via
 /// [`crate::mapbench::build_map`] (same construction as the live game
 /// maps). Returns (grid, spawns, structure_only, source label).
@@ -963,12 +975,17 @@ pub fn run_cli(args: &[String]) -> i32 {
             .iter()
             .filter(|i| i.severity == Severity::Warning)
             .collect();
+        let brmp_path = if kind == crate::mapbench::MapKind::Active {
+            shared::brmp_map_path()
+        } else {
+            None
+        };
         if json {
             println!(
                 "{}",
                 issues_to_json(
                     &issues,
-                    &format!("active:{}", kind.label()),
+                    &active_json_source(kind, brmp_path.as_deref()),
                     None,
                     grid.dims,
                     spawns.len(),
@@ -1443,6 +1460,24 @@ mod tests {
         assert!(empty.contains("\"pass\": true"), "{empty}");
         assert!(empty.contains("\"issues\": []"), "{empty}");
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
+    }
+
+    #[test]
+    fn active_json_source_labels() {
+        use crate::mapbench::MapKind;
+        assert_eq!(
+            active_json_source(MapKind::Active, Some("m/map.brmp")),
+            "active:brmp:m/map.brmp"
+        );
+        assert_eq!(active_json_source(MapKind::Active, None), "active:active");
+        assert_eq!(
+            active_json_source(MapKind::Fixed, Some("ignored.brmp")),
+            "active:fixed"
+        );
+        assert_eq!(
+            active_json_source(MapKind::Procedural, None),
+            "active:procedural"
+        );
     }
 
     #[test]
