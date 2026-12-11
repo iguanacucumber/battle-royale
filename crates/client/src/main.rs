@@ -13,6 +13,7 @@ use bevy_seedling::prelude::*;
 
 #[allow(dead_code)] // pub API consumed by game/render agents post-merge
 mod audio;
+mod chunk_stream;
 mod fsr1;
 mod game;
 mod hud;
@@ -200,6 +201,7 @@ fn main() {
     .add_systems(Update, update_overlay);
     // === SUBAGENT WIRING (append your install() line here) ===
     render::install(&mut app);
+    chunk_stream::install(&mut app);
     game::install(&mut app);
     vfx::install(&mut app);
     hud::install(&mut app);
