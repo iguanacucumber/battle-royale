@@ -167,7 +167,7 @@ floors for 400 m startup time/RAM budgeting, not target claims.
 | Audio RAM (Low) | <100 MB | UNKNOWN — TO MEASURE |
 | Audio thread CPU (20 players, target CPU) | <3% of one core, 0 underruns/10 min | UNKNOWN — TO MEASURE |
 | Audio voices | 32 Low / 64 High, per-category caps | UNKNOWN — TO MEASURE (preset caps documented in the Low-preset section above; measured concurrent voices unmeasured) |
-| GPU ms per AA mode | table in AA_TEST_PLAN.md | TO MEASURE (empty) |
+| GPU ms per AA mode | table in AA_TEST_PLAN.md | TO MEASURE (per-mode GPU-ms table still empty; dev spot checks only, see Measured section) |
 
 ## Per-milestone perf note (template — copy into every PR/milestone report)
 
