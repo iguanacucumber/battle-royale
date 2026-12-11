@@ -26,6 +26,9 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   become `(size_x, size_z, size_y)`. Palette: RGBA file entry `i`
   (0..=254) → `palette_rgba[i+1]`; entry 255 is padding; index 0 is
   unused (grid empty). Only the first SIZE/XYZI model is imported.
+  Optional `vox <path> <out.dump|.brmp>` writes the grid as a tools dump
+  (for `mapcheck`) or, by `.brmp` extension, as BRMP v1 with the full
+  palette (loadable via `BR_MAP_FILE`, validated by `mapcheck`).
 - `replay --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and

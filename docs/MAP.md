@@ -93,7 +93,7 @@ consciously; battle-royale maps must close the border.
 ## CLI
 
 ```
-cargo run -p tools -- vox <file.vox> [out.dump]        # stats; dump optional
+cargo run -p tools -- vox <file.vox> [out.dump|.brmp]  # stats; dump or BRMP optional
 cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 ```
 
