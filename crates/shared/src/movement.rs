@@ -2500,6 +2500,40 @@ mod tests {
     }
 
     #[test]
+    fn mantling_blocks_grapple_attach() {
+        // Attach block requires !mantling: even Ready + held + a
+        // valid wall aim (the #235 geometry), a mantling body does
+        // not attach — scripted mantle velocity runs instead.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(119, 3, 119), 1);
+        w.fill_box(IVec3::new(48, 4, 80), IVec3::new(71, 23, 95), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(15.0, 1.0, 26.0), 0.0, &cfg);
+        s.move_state = MoveState::Mantling;
+        s.slide_timer = 0.3;
+        s.slide_boost_speed = 2.0;
+        let mut inp = PlayerInput::neutral(1);
+        inp.aim_dir = Vec3::NEG_Z;
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(out.grapple.anchor, Vec3::ZERO);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(
+            (out.vel.y - (1.0 / (0.3 - dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            1.0 / (0.3 - dt)
+        );
+        assert!((out.slide_timer - (0.3 - dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Mantling);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
