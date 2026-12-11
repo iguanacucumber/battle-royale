@@ -69,8 +69,9 @@
   solids within the 25 m grapple range per spawn (default min 100)
   that a DDA raycast from eye height (feet + 1.62 m) reaches first;
   grapple arcs/pull dynamics are not modelled.
-- **Tool JSON is hand-rolled**: `mapcheck --json` / `mapbench --json`
-  emit fixed-shape objects with a small local escaper; no serde_json
+- **Tool JSON is hand-rolled**: `mapcheck`, `mapbench`, `vox`,
+  `credits` and `replay` `--json` modes emit fixed-shape objects with
+  small local escapers (one per module by design); no serde_json
   dependency added. Exit codes unchanged; usage/IO errors stay text
   on stderr.
 - **Allocation caps on untrusted dims**: `VoxelGrid::empty` caps at
