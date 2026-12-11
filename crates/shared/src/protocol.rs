@@ -561,6 +561,24 @@ mod tests {
     }
 
     #[test]
+    fn decode_rejects_empty_wrong_tag_and_truncated() {
+        // Tag byte plus postcard body: empty input and a mismatched
+        // tag fail at the tag check; a truncated body fails postcard
+        // end-of-input. None of these panic on untrusted bytes.
+        assert!(decode_server(&[]).is_err());
+        assert!(decode_client(&[]).is_err());
+        let hello = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "ada".to_string(),
+        };
+        let bytes = encode_client(&hello);
+        assert!(decode_server(&bytes).is_err()); // client tag 1 != server tag 2
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(decode_client(&truncated).is_err());
+    }
+
+    #[test]
     fn validate_hello() {
         let ok = ClientMsg::Hello {
             version: PROTOCOL_VERSION,
