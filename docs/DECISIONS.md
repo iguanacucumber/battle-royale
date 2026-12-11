@@ -70,7 +70,7 @@
 - **Validation is warn-only at startup by default, with opt-in strict
   gating (server and client)**: `Sim::build` logs `mapcheck` issues
   for the active map + `cfg.max_players` snapped spawns, and client
-  install logs the same check for the local spawn, both via the shared
+  install logs the same check over the full snapped spawn set, both via the shared
   `summarize_map_issues` helper — but by default neither aborts,
   because the fixed dev map intentionally fails `BorderOpen`
   (jumpable lip; zone containment). Shipped maps opt into fail-fast
