@@ -636,6 +636,76 @@ mod tests {
     }
 
     #[test]
+    fn decode_ignores_trailing_bytes_both_directions() {
+        // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
+        // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
+        // (postcard 1.2.0 per Cargo.lock). That API deserializes one `T`
+        // and returns it without checking the slice is exhausted; its
+        // docs state the "unused portion (if any) ... is not returned"
+        // (contrast `take_from_bytes`, which returns the remainder). The
+        // wrapper itself only checks empty/wrong-tag, and no module doc
+        // claims exact-length rejection, so bytes after the first
+        // complete packet are silently ignored in BOTH directions (the
+        // wrapper is shared). Callers decode once per datagram with no
+        // framing loop (server `process_packet`, client's per-datagram
+        // loop), so a trailing complete second packet is dropped, not
+        // dispatched. Forward-compat/laxness implication: garbage
+        // suffixes (and any future trailing extension) are tolerated
+        // rather than rejected, which masks corruption instead of
+        // surfacing it as a drop. Tightening to reject trailing bytes
+        // (e.g. `take_from_bytes` + empty-remainder check) would be a
+        // deliberate production change and must update this pin.
+        let hello = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "ada".to_string(),
+        };
+        let mut client_trailing = encode_client(&hello);
+        client_trailing.push(0xFF);
+        assert_eq!(
+            decode_client(&client_trailing),
+            Ok(hello.clone()),
+            "client packet + 1 garbage trailing byte decodes as the original"
+        );
+
+        // Trailing bytes that themselves form a whole second client
+        // packet (tag byte included) are still just trailing: there is
+        // no framing loop, so only the first packet is returned.
+        let ping = ClientMsg::Ping { t: 1.0 };
+        let mut client_concatenated = encode_client(&hello);
+        client_concatenated.extend_from_slice(&encode_client(&ping));
+        assert_eq!(
+            decode_client(&client_concatenated),
+            Ok(hello.clone()),
+            "client packet + whole second packet returns only the first"
+        );
+
+        let welcome = ServerMsg::Welcome {
+            player_id: 7,
+            protocol: PROTOCOL_VERSION,
+            tick_rate: 30,
+        };
+        let mut server_trailing = encode_server(&welcome);
+        server_trailing.extend_from_slice(&[0xFF, 0x00]);
+        assert_eq!(
+            decode_server(&server_trailing),
+            Ok(welcome.clone()),
+            "server packet + trailing garbage bytes decodes as the original"
+        );
+
+        let pong = ServerMsg::Pong {
+            t: 1.0,
+            server_time: 2.0,
+        };
+        let mut server_concatenated = encode_server(&welcome);
+        server_concatenated.extend_from_slice(&encode_server(&pong));
+        assert_eq!(
+            decode_server(&server_concatenated),
+            Ok(welcome),
+            "server packet + whole second packet returns only the first"
+        );
+    }
+
+    #[test]
     fn validate_hello() {
         let ok = ClientMsg::Hello {
             version: PROTOCOL_VERSION,
