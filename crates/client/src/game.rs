@@ -44,7 +44,55 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Instant;
 
-pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // shared-map plateau centre == server spawn #0
+/// Fixed test-map spawn #0 (shared-map plateau centre). Kept for
+/// compatibility/fallback only: the runtime local spawn is derived
+/// from the shared source of truth via [`local_spawn`] /
+/// [`local_spawn_on_grid`], which return exactly this value in fixed
+/// mode but the mode-specific spawn #0 elsewhere.
+pub const LOCAL_SPAWN: Vec3 = Vec3::new(32.0, 1.0, 32.0); // fixed-map plateau centre == server spawn #0
+
+/// Local player's initial spawn: shared spawn #0 for the active map
+/// (`shared::voxel::active_spawn_points(1)[0]`, the same derivation
+/// the server sim uses for join index 0 on generated maps). Fixed
+/// mode: exactly [`LOCAL_SPAWN`] `(32, 1, 32)`, unchanged. Behaviour
+/// change in procedural mode: previously the client snapped the fixed
+/// centre onto the procedural plateau, giving `(32, 3.25, 32)` while
+/// the server did the same snap over its spiral — now both sides take
+/// the mapgen point `(33.875, 3.25, 26.875)` for seed 1337, so the
+/// first Ack still reconciles with ~zero error. Large mode: snapped
+/// grid centre `(200, y, 200)`, as before. BRMP-file mode: snapped
+/// grid centre, as before (see [`local_spawn_on_grid`]).
+#[allow(dead_code)] // install uses `local_spawn_on_grid` (no grid rebuild); tests pin this env-based form
+pub fn local_spawn() -> Vec3 {
+    shared::voxel::active_spawn_points(1)
+        .into_iter()
+        .next()
+        .unwrap_or(LOCAL_SPAWN)
+}
+
+/// [`local_spawn`] on an already-built grid (avoids rebuilding the
+/// active map at install — material for large400): generated modes
+/// delegate to `shared::voxel::spawn_points_on_grid` with the env
+/// kind; BRMP-file mode snaps the grid centre onto `grid`, the
+/// client's historic derivation in that mode.
+pub fn local_spawn_on_grid(grid: &VoxelGrid) -> Vec3 {
+    if shared::voxel::brmp_map_path().is_some() {
+        let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+        let centre = Vec3::new(
+            grid.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
+            LOCAL_SPAWN.y,
+            grid.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
+        );
+        return grid
+            .ground_height_within(centre, top_m, top_m)
+            .map(|y| Vec3::new(centre.x, y, centre.z))
+            .unwrap_or(centre);
+    }
+    shared::voxel::spawn_points_on_grid(grid, shared::voxel::active_map_kind(), 1)
+        .into_iter()
+        .next()
+        .unwrap_or(LOCAL_SPAWN)
+}
 const MOUSE_SENS: f32 = 0.0022;
 const TRACER_POOL: usize = 32;
 const TRACER_LIFE_S: f32 = 0.12;
@@ -494,21 +542,13 @@ pub fn install(app: &mut App) {
     let mut ammo_by_weapon: HashMap<String, u32> = HashMap::new();
     ammo_by_weapon.insert(starter_id.clone(), ammo);
     let grid = Arc::new(build_game_map());
-    // Snap initial spawn to the active grid surface (test map: LOCAL_SPAWN
-    // unchanged at 1.0 m; procedural plateau: 3.25 m). Matches the
-    // server's snap so a lone client's first Ack reconciles ~zero-error.
-    let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
-    // Centre of the active grid in metres (64 m maps: (32,32) ==
-    // LOCAL_SPAWN; large400: (200,200), matching the server spiral).
-    let spawn_base = Vec3::new(
-        grid.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
-        LOCAL_SPAWN.y,
-        grid.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
-    );
-    let spawn_pos = grid
-        .ground_height_within(spawn_base, top_m, top_m)
-        .map(|y| Vec3::new(spawn_base.x, y, spawn_base.z))
-        .unwrap_or(spawn_base);
+    // Initial spawn from the shared source of truth (see
+    // `local_spawn_on_grid`): fixed -> LOCAL_SPAWN (32, 1, 32)
+    // unchanged; procedural -> mapgen spawn #0 (33.875, 3.25, 26.875);
+    // large400/BRMP -> snapped grid centre, as before. Same derivation
+    // as the server's on generated maps, so a lone client's first Ack
+    // reconciles with ~zero error.
+    let spawn_pos = local_spawn_on_grid(&grid);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -2189,6 +2229,24 @@ mod tests {
         assert!(g.is_solid(IVec3::new(128, 0, 128))); // floor
         assert!(g.is_solid(IVec3::new(36, 10, 36))); // tower A column
         assert!(!g.is_solid(IVec3::new(128, 20, 128))); // open sky over plateau
+    }
+
+    #[test]
+    fn local_spawn_matches_shared_spawn_zero_fixed() {
+        use shared::voxel::ActiveMapKind;
+
+        // Default (fixed) test env — same assumption as
+        // `local_map_is_shared_test_map` above: the runtime derivations
+        // are exactly the fixed spawn #0 the legacy const named.
+        assert_eq!(LOCAL_SPAWN, Vec3::new(32.0, 1.0, 32.0));
+        assert_eq!(local_spawn(), Vec3::new(32.0, 1.0, 32.0));
+        assert_eq!(local_spawn(), shared::voxel::active_spawn_points(1)[0]);
+        let grid = shared::voxel::build_map_for_kind(ActiveMapKind::Fixed);
+        assert_eq!(local_spawn_on_grid(&grid), LOCAL_SPAWN);
+        assert_eq!(
+            shared::voxel::spawn_points_on_grid(&grid, ActiveMapKind::Fixed, 1)[0],
+            LOCAL_SPAWN
+        );
     }
 
     #[test]

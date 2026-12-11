@@ -154,7 +154,8 @@ impl VoxelGrid {
                     faces += u64::from(y == 0 || self.voxels[row - dxu + x] == 0);
                     faces += u64::from(y + 1 == dyu || self.voxels[row + dxu + x] == 0);
                     faces += u64::from(z == 0 || self.voxels[row - dxu * dyu + x] == 0);
-                    faces += u64::from(z + 1 == dz as usize || self.voxels[row + dxu * dyu + x] == 0);
+                    faces +=
+                        u64::from(z + 1 == dz as usize || self.voxels[row + dxu * dyu + x] == 0);
                 }
             }
         }
@@ -749,6 +750,208 @@ pub fn build_active_map() -> VoxelGrid {
     }
 }
 
+/// Which generated map [`build_active_map`] produces under `BR_MAP`.
+/// Factored out as a pure parameter so spawn selection can be tested
+/// for every kind without mutating the process-global env vars (racy
+/// under parallel tests): tests pass a kind + its grid to
+/// [`spawn_points_on_grid`]. The `BR_MAP_FILE` (BRMP) path, which takes
+/// precedence inside [`build_active_map`], is not a kind — see
+/// [`active_spawn_points`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveMapKind {
+    /// Fixed [`build_test_map`] dev arena (the default).
+    Fixed,
+    /// Procedural `mapgen` map, palette-remapped (see [`remap_mapgen_grid`]).
+    Procedural,
+    /// 400 m `mapgen` large map, palette-remapped (`BR_MAP=large400`).
+    Large,
+}
+
+/// The generated-map kind selected by `BR_MAP` (large takes precedence
+/// over procedural, mirroring [`build_active_map`]). Ignores
+/// `BR_MAP_FILE`, which overrides generation entirely.
+pub fn active_map_kind() -> ActiveMapKind {
+    if large_map_enabled() {
+        ActiveMapKind::Large
+    } else if procedural_map_enabled() {
+        ActiveMapKind::Procedural
+    } else {
+        ActiveMapKind::Fixed
+    }
+}
+
+/// Build the generated map for an explicit [`ActiveMapKind`], bypassing
+/// the env. Without `BR_MAP_FILE` set, [`build_active_map`] is exactly
+/// `build_map_for_kind(active_map_kind())`.
+pub fn build_map_for_kind(kind: ActiveMapKind) -> VoxelGrid {
+    match kind {
+        ActiveMapKind::Fixed => build_test_map(TEST_MAP_SEED),
+        ActiveMapKind::Procedural => {
+            let mut g = crate::mapgen::generate_test_map(TEST_MAP_SEED as u64);
+            remap_mapgen_grid(&mut g);
+            g
+        }
+        ActiveMapKind::Large => {
+            let mut g = crate::mapgen::generate_large_map(TEST_MAP_SEED as u64);
+            remap_mapgen_grid(&mut g);
+            g
+        }
+    }
+}
+
+/// Golden-angle spiral spawns for the fixed test map, verbatim from the
+/// server's `spawn_position_for` (which callers then snapped onto the
+/// grid): index 0 is exactly `(32, 1, 32)` m, the plateau centre.
+/// Pure per-index formula (no grid), so the first `n` points never
+/// depend on `count`. `radius` caps at 8.0 m for index >= 8.
+pub fn fixed_spawn_points(count: usize) -> Vec<Vec3> {
+    let centre = Vec3::new(32.0, 1.0, 32.0);
+    (0..count)
+        .map(|index| {
+            let angle = index as f32 * 2.399_963;
+            let radius = if index == 0 {
+                0.0
+            } else {
+                (1.5 + index as f32 * 0.9).min(8.0)
+            };
+            Vec3::new(
+                centre.x + angle.cos() * radius,
+                1.0,
+                centre.z + angle.sin() * radius,
+            )
+        })
+        .collect()
+}
+
+/// Wide golden spiral for the large map, mirroring the server's
+/// `spawn_pos_yaw_impl` large branch: centre at the grid centre in
+/// metres (`(200, 200)` on large400), radius `(1.5 + 2.2 * index)`
+/// capped at 48.0 m, pre-snap `y = 1.0`.
+fn large_spiral_candidates(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
+    let centre = Vec3::new(
+        grid.dims.x as f32 * VOXEL_SIZE * 0.5,
+        1.0,
+        grid.dims.z as f32 * VOXEL_SIZE * 0.5,
+    );
+    (0..count)
+        .map(|index| {
+            let angle = index as f32 * 2.399_963;
+            let radius = if index == 0 {
+                0.0
+            } else {
+                (1.5 + index as f32 * 2.2).min(48.0)
+            };
+            Vec3::new(
+                centre.x + angle.cos() * radius,
+                1.0,
+                centre.z + angle.sin() * radius,
+            )
+        })
+        .collect()
+}
+
+/// Fixed-schedule spiral around an arbitrary grid's centre (used for
+/// BRMP-file maps, whose content no seed can describe): centre at the
+/// grid centre in metres, radius `(1.5 + 0.9 * index)` capped at
+/// 8.0 m, pre-snap `y = 1.0`. Spawn #0 is the snapped grid centre,
+/// matching the client's historic centre derivation in this mode.
+fn centre_spiral_candidates(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
+    let centre = Vec3::new(
+        grid.dims.x as f32 * VOXEL_SIZE * 0.5,
+        1.0,
+        grid.dims.z as f32 * VOXEL_SIZE * 0.5,
+    );
+    (0..count)
+        .map(|index| {
+            let angle = index as f32 * 2.399_963;
+            let radius = if index == 0 {
+                0.0
+            } else {
+                (1.5 + index as f32 * 0.9).min(8.0)
+            };
+            Vec3::new(
+                centre.x + angle.cos() * radius,
+                1.0,
+                centre.z + angle.sin() * radius,
+            )
+        })
+        .collect()
+}
+
+/// Snap a candidate feet position's `y` onto `grid`'s surface at its xz
+/// (highest solid top in the column), keeping the candidate xz. No
+/// surface found -> the candidate is returned unchanged.
+fn snap_spawn_onto_grid(grid: &VoxelGrid, pos: Vec3) -> Vec3 {
+    let top_m = grid.dims.y as f32 * VOXEL_SIZE;
+    match grid.ground_height_within(pos, top_m, top_m) {
+        Some(y) => Vec3::new(pos.x, y, pos.z),
+        None => pos,
+    }
+}
+
+/// Spawn points for a given `grid` + [`ActiveMapKind`]: the single
+/// source of truth shared by server sim and client prediction.
+///
+/// - `Fixed`: [`fixed_spawn_points`] (exact golden-spiral semantics,
+///   spawn #0 `(32, 1, 32)` on the fixed grid), snapped onto `grid` —
+///   on the real fixed grid this keeps spawn #0 at the plateau surface
+///   `y = 1.0`, reproducing the server/client snap both sides did
+///   before.
+/// - `Procedural`: `mapgen::spawn_points(TEST_MAP_SEED, count)` (seeded
+///   spread on the procedural plateau, each point already above solid
+///   ground with >= 8 voxels of headroom inside the boundary walls),
+///   snapped onto `grid`'s surface. On the remapped procedural grid
+///   (identical solid set to the mapgen grid) the snap is the identity.
+/// - `Large`: the wide centre spiral (see `large_spiral_candidates`),
+///   snapped onto `grid` — spawn #0 is the snapped grid centre.
+///
+/// `grid` must be the map built for `kind` ([`build_map_for_kind`]);
+/// results are deterministic, and the first `n` points do not depend
+/// on `count` in any mode.
+pub fn spawn_points_on_grid(grid: &VoxelGrid, kind: ActiveMapKind, count: usize) -> Vec<Vec3> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let candidates = match kind {
+        ActiveMapKind::Fixed => fixed_spawn_points(count),
+        ActiveMapKind::Procedural => crate::mapgen::spawn_points(TEST_MAP_SEED as u64, count),
+        ActiveMapKind::Large => large_spiral_candidates(grid, count),
+    };
+    candidates
+        .into_iter()
+        .map(|p| snap_spawn_onto_grid(grid, p))
+        .collect()
+}
+
+/// Spawn points for the live active map (see [`build_active_map`]):
+/// builds that grid once, then delegates to [`spawn_points_on_grid`]
+/// with [`active_map_kind`]. Server sim and client local spawn both
+/// derive from here so they cannot disagree — in `Fixed` mode spawn
+/// #0 stays exactly `(32, 1, 32)`; in `Procedural` mode spawn #0 is
+/// the mapgen plateau point (not the fixed centre); in `Large` mode
+/// spawn #0 is the snapped grid centre `(200, y, 200)`.
+///
+/// `BR_MAP_FILE` mode has no seed/kind to generate from: candidates
+/// are the grid-centre spiral (see `centre_spiral_candidates`) snapped
+/// onto the loaded grid, preserving the client's historic centre
+/// derivation. (The server's BRMP fallback in
+/// `sim::spawn_pos_yaw_impl` keeps its historic fixed-centre spiral —
+/// pre-existing upstream behaviour, unchanged here.)
+pub fn active_spawn_points(count: usize) -> Vec<Vec3> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let grid = build_active_map();
+    if brmp_map_path().is_some() {
+        return centre_spiral_candidates(&grid, count)
+            .into_iter()
+            .map(|p| snap_spawn_onto_grid(&grid, p))
+            .collect();
+    }
+    let kind = active_map_kind();
+    spawn_points_on_grid(&grid, kind, count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,12 +978,8 @@ mod tests {
         assert!(build_map_from_brmp_bytes(b"NOPE....").is_err());
         let mut g = VoxelGrid::empty(IVec3::new(4, 3, 4));
         g.fill_box(IVec3::new(0, 0, 0), IVec3::new(3, 0, 3), 3);
-        let data = crate::map_format::MapData::from_grid(
-            &g,
-            "test-brmp",
-            vec![[0, 0, 0, 0]],
-            Vec::new(),
-        );
+        let data =
+            crate::map_format::MapData::from_grid(&g, "test-brmp", vec![[0, 0, 0, 0]], Vec::new());
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
@@ -1317,5 +1516,181 @@ mod extra_helpers_tests {
         grid.set(IVec3::new(2, 0, 0), 0);
         assert_eq!(grid.count_nonempty(), 2);
         assert_eq!(grid.count_palette(2), 0);
+    }
+}
+
+/// Spawn unification: one shared source of truth (`active_spawn_points`
+/// / `spawn_points_on_grid`) for server sim and client local spawn, in
+/// every generated map mode. Kinds are passed explicitly here so no
+/// test touches the `BR_MAP` / `BR_MAP_FILE` env vars.
+#[cfg(test)]
+mod spawn_unify_tests {
+    use super::*;
+
+    /// Feet cell clear, solid ground directly below, >= 8 voxels (2 m)
+    /// of headroom above, inside the grid with a 2-voxel wall margin.
+    fn assert_spawn_valid(grid: &VoxelGrid, p: Vec3) {
+        let cell = VoxelGrid::world_to_voxel(p);
+        assert!(
+            cell.x >= 2 && cell.x < grid.dims.x - 2 && cell.z >= 2 && cell.z < grid.dims.z - 2,
+            "spawn {p:?} cell {cell:?} outside wall margin"
+        );
+        assert!(
+            cell.y >= 1 && cell.y < grid.dims.y,
+            "spawn {p:?} cell {cell:?} outside grid height"
+        );
+        assert!(!grid.is_solid(cell), "spawn {p:?} feet cell solid");
+        assert!(
+            grid.is_solid(IVec3::new(cell.x, cell.y - 1, cell.z)),
+            "spawn {p:?} has no solid ground below"
+        );
+        for dy in 0..8 {
+            assert!(
+                !grid.is_solid(IVec3::new(cell.x, cell.y + dy, cell.z)),
+                "spawn {p:?} blocked {dy} voxels above feet"
+            );
+        }
+        // The snap probe agrees: the surface under xz is exactly p.y.
+        let top_m = grid.dims.y as f32 * VOXEL_SIZE;
+        assert_eq!(
+            grid.ground_height_within(p, top_m, top_m),
+            Some(p.y),
+            "spawn {p:?} not on grid surface"
+        );
+    }
+
+    #[test]
+    fn fixed_spiral_exact_semantics_and_spawn_zero() {
+        assert!(fixed_spawn_points(0).is_empty());
+        let centre = Vec3::new(32.0, 1.0, 32.0);
+        let pts = fixed_spawn_points(20);
+        assert_eq!(pts.len(), 20);
+        // Spawn #0 pinned exactly (server/client agreement point).
+        assert_eq!(pts[0], Vec3::new(32.0, 1.0, 32.0));
+        // Radius schedule: 0, then 1.5 + 0.9*index capped at 8.0.
+        let expected_radius = |index: usize| -> f32 {
+            if index == 0 {
+                0.0
+            } else {
+                (1.5 + index as f32 * 0.9).min(8.0)
+            }
+        };
+        for (i, &p) in pts.iter().enumerate() {
+            let r = Vec3::new(p.x - centre.x, 0.0, p.z - centre.z).length();
+            assert!(
+                (r - expected_radius(i)).abs() < 1e-4,
+                "index {i} radius {r} want {}",
+                expected_radius(i)
+            );
+            assert_eq!(p.y, 1.0, "index {i} y");
+        }
+        // Deterministic and prefix-stable in count.
+        assert_eq!(pts, fixed_spawn_points(20));
+        assert_eq!(&pts[..5], &fixed_spawn_points(5)[..]);
+    }
+
+    #[test]
+    fn fixed_kind_on_grid_preserves_spawn_zero() {
+        let grid = build_map_for_kind(ActiveMapKind::Fixed);
+        assert_eq!(grid.dims, IVec3::new(256, 40, 256));
+        assert!(spawn_points_on_grid(&grid, ActiveMapKind::Fixed, 0).is_empty());
+        let pts = spawn_points_on_grid(&grid, ActiveMapKind::Fixed, 20);
+        assert_eq!(pts.len(), 20);
+        assert_eq!(pts[0], Vec3::new(32.0, 1.0, 32.0));
+        // Snapping onto the real fixed grid is the identity for all 20
+        // (plateau/floor surface at 1.0 m): exact spiral preserved.
+        assert_eq!(pts, fixed_spawn_points(20));
+        for &p in &pts {
+            assert_spawn_valid(&grid, p);
+        }
+    }
+
+    #[test]
+    fn procedural_kind_on_grid_matches_mapgen_and_valid() {
+        let grid = build_map_for_kind(ActiveMapKind::Procedural);
+        assert_eq!(grid.dims, crate::mapgen::MAP_DIMS);
+        assert!(spawn_points_on_grid(&grid, ActiveMapKind::Procedural, 0).is_empty());
+        let pts = spawn_points_on_grid(&grid, ActiveMapKind::Procedural, 20);
+        assert_eq!(pts.len(), 20);
+        // Snap onto the remapped grid (same solid set as mapgen's) is the
+        // identity: unified spawns ARE the mapgen spawns for the seed.
+        assert_eq!(pts, crate::mapgen::spawn_points(TEST_MAP_SEED as u64, 20));
+        // Spawn #0 in procedural mode: deterministic mapgen plateau point,
+        // NOT the fixed centre (behaviour change vs the old snapped
+        // spiral, which gave (32, 3.25, 32)).
+        assert_eq!(pts[0], Vec3::new(33.875, 3.25, 26.875));
+        assert_ne!(pts[0], Vec3::new(32.0, 1.0, 32.0));
+        assert_ne!(pts[0], Vec3::new(32.0, 3.25, 32.0));
+        // Deterministic, count-prefixed, and pairwise distinct.
+        assert_eq!(
+            pts,
+            spawn_points_on_grid(&grid, ActiveMapKind::Procedural, 20)
+        );
+        let five = spawn_points_on_grid(&grid, ActiveMapKind::Procedural, 5);
+        assert_eq!(&pts[..5], &five[..]);
+        for i in 0..pts.len() {
+            for j in i + 1..pts.len() {
+                assert_ne!(pts[i], pts[j], "spawns {i} and {j} coincide");
+            }
+        }
+        // Solid below, headroom, inside walls — via WorldQuery on the grid.
+        for &p in &pts {
+            assert_spawn_valid(&grid, p);
+        }
+    }
+
+    #[test]
+    fn large_kind_spiral_schedule_on_synthetic_grid() {
+        // Synthetic stand-in grid (building the real 1600^2 large map in
+        // a unit test is wasteful): 800x40x800 voxels => centre xz
+        // (100, 100) m. Empty grid: the snap probe falls through to the
+        // implicit y<0 floor, so every y snaps to 0.0; xz/radius are
+        // the wide-spiral schedule under test.
+        let grid = VoxelGrid::empty(IVec3::new(800, 40, 800));
+        let pts = spawn_points_on_grid(&grid, ActiveMapKind::Large, 25);
+        assert_eq!(pts.len(), 25);
+        assert_eq!(
+            Vec3::new(pts[0].x, 0.0, pts[0].z),
+            Vec3::new(100.0, 0.0, 100.0)
+        );
+        let radius_at =
+            |i: usize| -> f32 { Vec3::new(pts[i].x - 100.0, 0.0, pts[i].z - 100.0).length() };
+        assert!(
+            (radius_at(1) - 3.7).abs() < 1e-3,
+            "radius1 {}",
+            radius_at(1)
+        );
+        assert!(
+            (radius_at(24) - 48.0).abs() < 1e-3,
+            "radius24 {}",
+            radius_at(24)
+        );
+        // Prefix-stable in count.
+        let five = spawn_points_on_grid(&grid, ActiveMapKind::Large, 5);
+        assert_eq!(&pts[..5], &five[..]);
+    }
+
+    #[test]
+    fn pure_kind_selection_and_active_wrapper_agree() {
+        // Kind -> grid mapping is pure (no env read in build_map_for_kind).
+        assert_eq!(
+            build_map_for_kind(ActiveMapKind::Fixed),
+            build_test_map(TEST_MAP_SEED)
+        );
+        let mut proc = crate::mapgen::generate_test_map(TEST_MAP_SEED as u64);
+        remap_mapgen_grid(&mut proc);
+        assert_eq!(build_map_for_kind(ActiveMapKind::Procedural), proc);
+        // The env-based wrapper is exactly the pure fn for the selected
+        // kind when no BRMP file overrides generation. (No test here
+        // sets BR_MAP/BR_MAP_FILE; guarded so an externally exported
+        // BR_MAP_FILE cannot make this assertion meaningless.)
+        if brmp_map_path().is_none() {
+            let kind = active_map_kind();
+            assert_eq!(build_active_map(), build_map_for_kind(kind));
+            let grid = build_map_for_kind(kind);
+            assert_eq!(active_spawn_points(3), spawn_points_on_grid(&grid, kind, 3));
+        }
+        // Empty regardless of mode (early return, no grid built).
+        assert!(active_spawn_points(0).is_empty());
     }
 }
