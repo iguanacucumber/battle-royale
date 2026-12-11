@@ -137,6 +137,14 @@ over the <1500 budget below — chunk streaming/LOD/culling landed in
 PR #76, but per-frame calls with it remain to be measured on target
 hardware.
 
+Headless stream-sim (`mapbench --stream-sim`, PR #125; positional
+mirror of the client formulas, an upper bound because the client
+spawns only mesh-nonempty chunks): on both 64 m maps the whole map
+fits one load disc — peak managed 128 positional chunks (64/97
+nonempty), peak decimated 0, churn 128 spawns / 0 despawns along the
+centre walk. Far/Beyond behaviour is therefore only exercised on
+large400 (synthetic tests pin the band boundaries meanwhile).
+
 Generation/memory cost (large400 smoke, PR #33, debug dev machine):
 4,005.9 ms construction (excludes stats/BRMP encode) and a
 245,760,000-byte grid payload (122,880,000 voxel bytes +
