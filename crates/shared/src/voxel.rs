@@ -1197,6 +1197,25 @@ mod tests {
     }
 
     #[test]
+    fn world_to_voxel_floor_semantics() {
+        // Floor division by VOXEL_SIZE (0.25): exact boundaries land in
+        // the cell starting at the boundary; negatives floor downward.
+        assert_eq!(VoxelGrid::world_to_voxel(Vec3::ZERO), IVec3::ZERO);
+        assert_eq!(
+            VoxelGrid::world_to_voxel(Vec3::new(0.25, 0.5, 1.0)),
+            IVec3::new(1, 2, 4)
+        );
+        assert_eq!(
+            VoxelGrid::world_to_voxel(Vec3::new(-0.1, -0.25, -0.26)),
+            IVec3::new(-1, -1, -2)
+        );
+        assert_eq!(
+            VoxelGrid::world_to_voxel(Vec3::new(0.24, 0.24, 0.24)),
+            IVec3::ZERO
+        );
+    }
+
+    #[test]
     fn solid_count_cases() {
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
         assert_eq!(g.solid_count(), 0);
