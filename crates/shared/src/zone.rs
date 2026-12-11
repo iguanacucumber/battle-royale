@@ -700,6 +700,38 @@ mod tests {
     }
 
     #[test]
+    fn stage12_mid_shrink_radius_is_linear_midpoint() {
+        // Stage-12 midpoint (t = 1080 + 22.5 s): stage 12 starts
+        // at 1080 s (12 * 90 s interval), prev_radius is
+        // 200 * 0.75^11 = 8.447027206420898, target is
+        // max(200 * 0.75^12, 5) = 6.335270404815674 (above the
+        // 5.0 floor), and halfway through the shrink window
+        // (interval * 0.5 = 45 s) the radius sits at their linear
+        // midpoint 8.447027206420898 - 1.055878400802612
+        // = 7.391148805618286, damage at stage 12. `run` ticks
+        // `(secs / dt) as u64` times: 1102.5 s is 66150 ticks, so
+        // the 0.01 progress / 0.05 m bounds only cover f32
+        // accumulation over those ticks (a few ticks' worth),
+        // mirroring the stage-11 test.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1102.5);
+        assert_eq!(z.stage, 12);
+        assert!((z.target_radius - 6.3353).abs() < 0.01);
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 7.3911).abs() < 0.05,
+            "current {} want ~7.3911",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 65.0); // 5 * (1 + 12)
+    }
+
+    #[test]
     fn stage5_mid_shrink_radius_is_linear_midpoint() {
         // Stage-5 midpoint (t = 450 + 22.5 s): prev_radius is
         // 200 * 0.75^4 = 63.28125, target is 200 * 0.75^5 =
