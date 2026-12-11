@@ -630,10 +630,14 @@ impl ClockSync {
 
 // ------------------------------------------------------------------ lag compensation
 
+/// One lag-compensation history sample:
+/// `(time, [(id, center, half_extents)])`.
+pub type LagCompSample = (f32, Vec<(u16, Vec3, Vec3)>);
+
 /// 1 s hitbox history, one sample per tick (plan SHOOTING).
 #[derive(Debug, Clone, Default)]
 pub struct LagCompHistory {
-    pub samples: Vec<(f32, Vec<(u16, Vec3, Vec3)>)>, // (time, [(id, center, half_extents)])
+    pub samples: Vec<LagCompSample>,
 }
 impl LagCompHistory {
     pub fn new() -> Self {

@@ -514,7 +514,7 @@ fn tower_tread_dy(x: i32, z: i32) -> Option<i32> {
 
 /// Hollow tower query. `Some((0, _))` carves door/window gaps.
 fn tower_voxel(x: i32, y: i32, z: i32) -> Option<(u8, bool)> {
-    if x < TOWER_X0 || x > TOWER_X1 || z < TOWER_Z0 || z > TOWER_Z1 {
+    if !(TOWER_X0..=TOWER_X1).contains(&x) || !(TOWER_Z0..=TOWER_Z1).contains(&z) {
         return None;
     }
     let dy = y - TOWER_PAD_Y;
@@ -598,7 +598,7 @@ fn glass_wall_voxel(x: i32, dy: i32, z: i32) -> Option<(u8, bool)> {
 const BOUNDARY_TOP_Y: i32 = 40; // ~10 m above y=0; top 2 rows are no-grapple
 
 fn in_boundary_wall(x: i32, z: i32) -> bool {
-    x < 2 || x >= MAP_WIDTH - 2 || z < 2 || z >= MAP_DEPTH - 2
+    !(2..MAP_WIDTH - 2).contains(&x) || !(2..MAP_DEPTH - 2).contains(&z)
 }
 
 // ---------------------------------------------------------------------------
@@ -790,7 +790,10 @@ fn cover_voxel(seed: u64, x: i32, z: i32, dy: i32) -> Option<(u8, bool)> {
 /// which is what makes chunk-streamed generation equal whole-map
 /// generation.
 pub fn voxel_at(seed: u64, x: i32, y: i32, z: i32) -> (u8, bool) {
-    if x < 0 || z < 0 || x >= MAP_WIDTH || z >= MAP_DEPTH || y < 0 || y >= MAP_HEIGHT {
+    if !(0..MAP_WIDTH).contains(&x)
+        || !(0..MAP_DEPTH).contains(&z)
+        || !(0..MAP_HEIGHT).contains(&y)
+    {
         return (0, false);
     }
     let surface = surface_y(seed, x, z);
@@ -1001,10 +1004,10 @@ pub fn spawn_points(seed: u64, count: usize) -> Vec<Vec3> {
                     break;
                 }
                 None => {
-                    if first_valid.is_none() {
-                        if let Some(feet) = valid_spawn_feet_y(seed, vx, vz) {
-                            first_valid = Some((vx, feet, vz));
-                        }
+                    if first_valid.is_none()
+                        && let Some(feet) = valid_spawn_feet_y(seed, vx, vz)
+                    {
+                        first_valid = Some((vx, feet, vz));
                     }
                 }
             }
