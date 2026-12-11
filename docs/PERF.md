@@ -147,7 +147,7 @@ floors for 400 m startup time/RAM budgeting, not target claims.
 
 | Budget | Target (plan) | Status |
 |---|---|---|
-| Frame rate, Low @720p, UHD 620-class | 60 FPS | UNKNOWN — TO MEASURE |
+| Frame rate, Low @720p, UHD 620-class | 60 FPS | UNKNOWN — TO MEASURE (dev-machine spot checks in the Measured section above are explicitly not target evidence) |
 | Frame time | <16 ms, no spikes >33 ms in play | UNKNOWN — TO MEASURE |
 | Draw calls (Low) | <1500/frame | Spawn-everything estimate on large400 is 2,759 (`mapbench`, PR #33) — over budget without streaming/LOD; per-frame count with streaming UNKNOWN — TO MEASURE |
 | 400×400 m map on Low | 60 FPS, no LOD cracks/light leaks | UNKNOWN — needs real target HW (geometry/spawns validate PASS via `mapcheck --active large400`, PR #47/#60; frame-time/LOD-crack evidence still outstanding) |
