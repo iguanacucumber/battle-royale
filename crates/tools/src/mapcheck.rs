@@ -523,7 +523,10 @@ fn is_brmp_input(path: &str, data: &[u8]) -> bool {
 // ===========================================================================
 
 const USAGE: &str = "\
-usage: tools mapcheck [--json] <dumpfile|.brmp> [spawnfile]
+usage: tools mapcheck [--json] [--active [fixed|procedural|large400|active]] <dumpfile|.brmp> [spawnfile]
+  --active    validate the live generated map in-process instead of a
+              file (kind defaults to `active`, i.e. BR_MAP selection);
+              large400 validates structure-only (no spawn list yet)
 
 Validate a voxel map. Prints issues grouped by severity, or one JSON
 object with `--json` (exit codes unchanged; usage/IO/format errors
@@ -729,11 +732,113 @@ fn format_voxel(v: Option<IVec3>) -> String {
     }
 }
 
+/// Spawn list for `--active fixed`: replica of the server's golden-spiral
+/// spawns (`crates/server/src/sim.rs` `spawn_position_for` — centre
+/// (32, 32) m, radius ≤ 8 m, index 0 at the centre) snapped to `grid`'s
+/// surface. ASSUMPTION: replicated here because tools cannot import the
+/// server crate; when spawn unification lands a shared spawn fn, this
+/// should call it instead of duplicating the formula.
+pub fn active_fixed_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
+    use shared::WorldQuery as _;
+    let top_m = grid.dims.y as f32 * shared::voxel::VOXEL_SIZE;
+    (0..count)
+        .map(|i| {
+            let angle = i as f32 * 2.399_963;
+            let radius = if i == 0 {
+                0.0
+            } else {
+                (1.5 + i as f32 * 0.9).min(8.0)
+            };
+            let pos = Vec3::new(
+                32.0 + angle.cos() * radius,
+                1.0,
+                32.0 + angle.sin() * radius,
+            );
+            match grid.ground_height_within(pos, top_m, top_m) {
+                Some(y) => Vec3::new(pos.x, y, pos.z),
+                None => pos,
+            }
+        })
+        .collect()
+}
+
+/// Build the grid + spawn list for `--active <kind>` via
+/// [`crate::mapbench::build_map`] (same construction as the live game
+/// maps). Returns (grid, spawns, structure_only, source label).
+/// Large400 has no spawn list here yet (server-side spawns, pending
+/// spawn unification), so it validates structure-only.
+pub fn active_map_and_spawns(
+    kind: crate::mapbench::MapKind,
+) -> (VoxelGrid, Vec<Vec3>, bool, String) {
+    let built = crate::mapbench::build_map(kind);
+    let spawns = match kind {
+        crate::mapbench::MapKind::Fixed => active_fixed_spawns(&built.grid, 20),
+        crate::mapbench::MapKind::Procedural => {
+            shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
+        }
+        crate::mapbench::MapKind::Large400 => Vec::new(),
+        crate::mapbench::MapKind::Active => {
+            if shared::large_map_enabled() {
+                Vec::new()
+            } else if shared::procedural_map_enabled() {
+                shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
+            } else {
+                active_fixed_spawns(&built.grid, 20)
+            }
+        }
+    };
+    let structure_only = spawns.is_empty();
+    (built.grid, spawns, structure_only, built.source)
+}
+
+/// Print the grouped text report and return the exit code
+/// (0 = no errors, 1 = at least one error).
+fn print_grouped_issues(errors: &[&MapIssue], warnings: &[&MapIssue]) -> i32 {
+    println!("== Errors ({}) ==", errors.len());
+    for issue in errors {
+        println!(
+            "- [{:?}] voxel {}: {}",
+            issue.kind,
+            format_voxel(issue.voxel),
+            issue.message
+        );
+    }
+    println!("== Warnings ({}) ==", warnings.len());
+    for issue in warnings {
+        println!(
+            "- [{:?}] voxel {}: {}",
+            issue.kind,
+            format_voxel(issue.voxel),
+            issue.message
+        );
+    }
+    if errors.is_empty() {
+        println!(
+            "mapcheck: PASS ({} error(s), {} warning(s))",
+            errors.len(),
+            warnings.len()
+        );
+        0
+    } else {
+        println!(
+            "mapcheck: FAIL ({} error(s), {} warning(s))",
+            errors.len(),
+            warnings.len()
+        );
+        1
+    }
+}
+
 /// `mapcheck` subcommand entry point. `args` excludes the `mapcheck` word.
 /// Returns the process exit code (0 pass, 1 errors found, 2 usage/IO/format).
 pub fn run_cli(args: &[String]) -> i32 {
     let json = args.iter().any(|a| a == "--json");
-    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    let active_mode = args.iter().any(|a| a == "--active");
+    let filtered: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--json" && *a != "--active")
+        .cloned()
+        .collect();
     let args: &[String] = &filtered;
     match args.first().map(|s| s.as_str()) {
         Some("-h") | Some("--help") | Some("help") => {
@@ -749,6 +854,61 @@ pub fn run_cli(args: &[String]) -> i32 {
     if args.len() > 2 {
         eprintln!("mapcheck: too many arguments\n{USAGE}");
         return 2;
+    }
+    if active_mode {
+        if args.len() > 1 {
+            eprintln!("mapcheck: --active takes at most one map kind\n{USAGE}");
+            return 2;
+        }
+        let kind = match args.first().map(|s| crate::mapbench::MapKind::parse(s)) {
+            None => crate::mapbench::MapKind::Active,
+            Some(Some(k)) => k,
+            Some(None) => {
+                eprintln!("mapcheck: unknown --active map kind `{}`\n{USAGE}", args[0]);
+                return 2;
+            }
+        };
+        let (grid, spawns, structure_only, source) = active_map_and_spawns(kind);
+        let issues = validate_map(
+            &grid,
+            &spawns,
+            &MapValidationConfig::default(),
+        );
+        let errors: Vec<&MapIssue> = issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .collect();
+        let warnings: Vec<&MapIssue> = issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning)
+            .collect();
+        if json {
+            println!(
+                "{}",
+                issues_to_json(
+                    &issues,
+                    &format!("active:{}", kind.label()),
+                    None,
+                    grid.dims,
+                    spawns.len(),
+                    structure_only
+                )
+            );
+            return if errors.is_empty() { 0 } else { 1 };
+        }
+        println!(
+            "mapcheck: active {} ({source}) dims={:?} spawns={}",
+            kind.label(),
+            grid.dims,
+            spawns.len()
+        );
+        if structure_only {
+            println!(
+                "note: no spawns for this active map kind; validating structure only \
+                 (spawn checks and reachability skipped)"
+            );
+        }
+        return print_grouped_issues(&errors, &warnings);
     }
     let dump_path = &args[0];
     let data = match std::fs::read(dump_path) {
@@ -875,39 +1035,7 @@ pub fn run_cli(args: &[String]) -> i32 {
              (spawn checks and reachability skipped)"
         );
     }
-    println!("== Errors ({}) ==", errors.len());
-    for issue in &errors {
-        println!(
-            "- [{:?}] voxel {}: {}",
-            issue.kind,
-            format_voxel(issue.voxel),
-            issue.message
-        );
-    }
-    println!("== Warnings ({}) ==", warnings.len());
-    for issue in &warnings {
-        println!(
-            "- [{:?}] voxel {}: {}",
-            issue.kind,
-            format_voxel(issue.voxel),
-            issue.message
-        );
-    }
-    if errors.is_empty() {
-        println!(
-            "mapcheck: PASS ({} error(s), {} warning(s))",
-            errors.len(),
-            warnings.len()
-        );
-        0
-    } else {
-        println!(
-            "mapcheck: FAIL ({} error(s), {} warning(s))",
-            errors.len(),
-            warnings.len()
-        );
-        1
-    }
+    print_grouped_issues(&errors, &warnings)
 }
 
 #[cfg(test)]
@@ -1203,6 +1331,26 @@ mod tests {
         assert!(empty.contains("\"pass\": true"), "{empty}");
         assert!(empty.contains("\"issues\": []"), "{empty}");
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
+    }
+
+    #[test]
+    fn active_fixed_spawns_match_server_spiral() {
+        let g = shared::build_test_map(shared::TEST_MAP_SEED);
+        let spawns = active_fixed_spawns(&g, 20);
+        assert_eq!(spawns.len(), 20);
+        assert_eq!(spawns[0], Vec3::new(32.0, 1.0, 32.0));
+        let issues = validate_map(&g, &spawns, &MapValidationConfig::default());
+        assert_eq!(kinds(&issues), vec![MapIssueKind::BorderOpen], "{issues:?}");
+    }
+
+    #[test]
+    fn active_procedural_map_validates_clean() {
+        let (grid, spawns, structure_only, _source) =
+            active_map_and_spawns(crate::mapbench::MapKind::Procedural);
+        assert!(!structure_only);
+        assert_eq!(spawns.len(), 20);
+        let issues = validate_map(&grid, &spawns, &MapValidationConfig::default());
+        assert_eq!(issues, Vec::new(), "{issues:?}");
     }
 
     #[test]

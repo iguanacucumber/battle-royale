@@ -116,6 +116,11 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
   `structure_only`, `pass`, `errors`, `warnings`, `issues[]` with
   severity/kind/voxel/message). Exit codes are unchanged; usage/IO/format
   errors still go to stderr as text.
+- `--active [fixed|procedural|large400|active]` validates the live
+  generated map in-process (no file): fixed uses the server golden-spiral
+  spawns replicated in tools (pending the shared spawn unification),
+  procedural uses `mapgen::spawn_points`, large400 is structure-only
+  (no spawn list yet). Combinable with `--json`; exit codes unchanged.
 - Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
   non-`#` line. In-process callers should prefer passing the server's
@@ -153,9 +158,11 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 
 ## Integrator checklist
 
-1. Wire `validate_map` into map loading (in-process, with the real spawn
-   list) so invalid maps fail before meshing; keep the CLI dump path as a
-   CI/debug aid.
+1. Wire `validate_map` into map loading: server startup now logs
+   warn-only validation over the active map + 20 snapped spawns, and
+   `mapcheck --active` covers the same check from tools. Still open:
+   gating meshing/client loading on errors for shipped maps (dev maps
+   intentionally fail `BorderOpen`, hence warn-only today).
 2. Decide the spawnfile format (or drop the CLI argument and require
    in-process spawns). `mapgen::spawn_points` now exists in-process;
    the text spawnfile format above remains an interim CLI convenience.
