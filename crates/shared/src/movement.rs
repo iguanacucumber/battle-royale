@@ -2640,6 +2640,46 @@ mod tests {
     }
 
     #[test]
+    fn water_swimup_clamp_exempt_while_grapple_attached() {
+        // The +2.4 swim-up clamp is skipped while grapple-attached:
+        // submerged at vel.y=5 with held grapple and no jump input
+        // (jump would cancel the grapple), vel.y only takes the
+        // buoyant gravity subtraction this tick.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 5.0, 0.0);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 3.22, 0.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert!(
+            (out.vel.y - (5.0 - cfg.gravity * 0.22 * dt)).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            5.0 - cfg.gravity * 0.22 * dt
+        );
+        // Grapple accel lands, then water drag scales it this tick.
+        let want_z = -cfg.grapple_pull_speed * 3.0 * dt * (-1.1 * dt).exp();
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert_eq!(out.vel.x, 0.0);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn mantling_blocks_grapple_attach() {
         // Attach block requires !mantling: even Ready + held + a
         // valid wall aim (the #235 geometry), a mantling body does
