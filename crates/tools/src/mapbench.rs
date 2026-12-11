@@ -271,8 +271,10 @@ pub fn per_chunk_stats(grid: &VoxelGrid) -> Vec<ChunkStats> {
 }
 
 /// Number of non-empty [`CHUNK_SIZE`]^3 chunks in `grid`.
+/// Delegates to [`VoxelGrid::nonempty_chunk_count`] (early-exit per
+/// chunk; no face counting, unlike [`per_chunk_stats`]).
 pub fn nonempty_chunk_count(grid: &VoxelGrid) -> u64 {
-    per_chunk_stats(grid).len() as u64
+    grid.nonempty_chunk_count()
 }
 
 /// Sorted distinct non-zero palette ids actually used by `grid`.

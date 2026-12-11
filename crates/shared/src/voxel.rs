@@ -188,6 +188,28 @@ impl VoxelGrid {
         faces
     }
 
+    /// Number of chunks (per [`VoxelGrid::chunks_for_dims`]) containing
+    /// at least one non-empty voxel. Stops each chunk scan at its first
+    /// solid voxel — no face counting (see
+    /// [`VoxelGrid::exposed_face_count_in_chunk`] for that).
+    pub fn nonempty_chunk_count(&self) -> u64 {
+        let chunks = Self::chunks_for_dims(self.dims);
+        let mut n = 0u64;
+        for cz in 0..chunks.z {
+            for cy in 0..chunks.y {
+                for cx in 0..chunks.x {
+                    if self
+                        .chunk_voxels(IVec3::new(cx, cy, cz))
+                        .any(|(_, p)| p != 0)
+                    {
+                        n += 1;
+                    }
+                }
+            }
+        }
+        n
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -704,6 +726,23 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn nonempty_chunk_count_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(64, 4, 4));
+        assert_eq!(g.nonempty_chunk_count(), 0);
+        g.set(IVec3::new(0, 0, 0), 1);
+        assert_eq!(g.nonempty_chunk_count(), 1);
+        // Same chunk (x=31 still chunk 0), then across the border.
+        g.set(IVec3::new(31, 0, 0), 1);
+        assert_eq!(g.nonempty_chunk_count(), 1);
+        g.set(IVec3::new(32, 0, 0), 1);
+        assert_eq!(g.nonempty_chunk_count(), 2);
+        // Agrees with per-chunk exposed-face stats' chunk set size is
+        // covered in tools; here: cleared grid counts zero again.
+        let empty = VoxelGrid::empty(IVec3::new(64, 64, 64));
+        assert_eq!(empty.nonempty_chunk_count(), 0);
     }
 
     #[test]
