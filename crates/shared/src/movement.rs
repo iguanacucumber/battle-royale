@@ -1630,6 +1630,35 @@ mod tests {
     }
 
     #[test]
+    fn water_sink_terminal_and_swimup_clamps() {
+        // Buoyant gravity clamps: sinking floors at exactly
+        // -1.6 m/s terminal velocity, and jump-held swim-up caps at
+        // exactly +2.4 m/s while not grapple-attached.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+
+        let mut sinking = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        sinking.vel = Vec3::new(0.0, -5.0, 0.0);
+        let out = step(&sinking, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.vel.y, -1.6);
+        assert!(!out.grounded);
+
+        let mut rising = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        rising.vel = Vec3::new(0.0, 5.0, 0.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&rising, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.y, 2.4);
+        assert!(!out.grounded);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
