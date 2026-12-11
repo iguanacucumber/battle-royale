@@ -387,9 +387,9 @@ pub fn render_report(
          than the naive count; the client crate is not imported here\n\
          est. draw calls (= nonempty chunks, 1 chunk = 1 mesh): {}\n\
          note: whole-map spawned-chunk count under the current renderer; \
-         culling lowers per-frame draw calls. The 0B budget (<1500 draw calls, \
-         plan.md:483) is for a 400 m map — these test maps are 64 m wide, so \
-         the numbers are not directly comparable yet\n\
+         culling/streaming lowers per-frame draw calls. Compare with the \
+         0B budget (under 1500 draw calls, plan.md:483) via the \
+         measurement notes in docs/PERF.md\n\
          BRMP encoded size (bytes): {} (via MapData::from_grid + encode_map, name={BRMP_NAME:?}, \
          no spawns/loot, palette synthesised deterministically per used id — size estimate only)\n\
          grid memory bytes: {} (voxels {} + no_grapple {})\n\
@@ -793,6 +793,7 @@ mod tests {
         assert!(report.contains("nonempty chunks:"), "{report}");
         assert!(report.contains("BRMP encoded size (bytes):"), "{report}");
         assert!(report.contains("build_test_map"), "{report}");
+        assert!(report.contains("culling/streaming lowers"), "{report}");
     }
 
     #[test]
