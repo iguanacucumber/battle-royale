@@ -235,6 +235,11 @@ impl VoxelGrid {
         counts
     }
 
+    /// Number of non-empty (solid, palette != 0) voxels.
+    pub fn solid_count(&self) -> usize {
+        self.voxels.iter().filter(|&&v| v != 0).count()
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -751,6 +756,23 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn solid_count_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        assert_eq!(g.solid_count(), 0);
+        g.set(IVec3::new(0, 0, 0), 1);
+        g.set(IVec3::new(1, 0, 0), 255);
+        assert_eq!(g.solid_count(), 2);
+        // Overwriting with 0 decreases the count again.
+        g.set(IVec3::new(0, 0, 0), 0);
+        assert_eq!(g.solid_count(), 1);
+        assert_eq!(
+            g.solid_count() as u32,
+            g.palette_counts()[255],
+            "solid_count agrees with palette_counts nonzero sum"
+        );
     }
 
     #[test]
