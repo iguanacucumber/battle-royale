@@ -1766,6 +1766,17 @@ mod extra_helpers_tests {
         single.fill_sphere(IVec3::new(1, 1, 1), -3, 7);
         assert_eq!(single.count_nonempty(), 1);
         assert_eq!(single.count_palette(7), 0);
+
+        // Centre just outside the grid: only the in-grid cap fills
+        // ((0,0,0) at distance 1; face neighbours are distance sqrt(2)).
+        let mut outside = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        outside.fill_sphere(IVec3::new(-1, 0, 0), 1, 2);
+        assert_eq!(outside.count_nonempty(), 1);
+        assert_eq!(outside.get(IVec3::new(0, 0, 0)), 2);
+        // Centre far outside: nothing fills, no panic.
+        outside.fill_sphere(IVec3::new(-10, 0, 0), 2, 5);
+        assert_eq!(outside.count_nonempty(), 1);
+        assert_eq!(outside.count_palette(5), 0);
     }
 
     #[test]
