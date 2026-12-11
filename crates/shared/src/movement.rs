@@ -1600,6 +1600,32 @@ mod tests {
     }
 
     #[test]
+    fn grapple_pull_accel_one_tick_airborne() {
+        // Airborne attached, moving toward the anchor below pull
+        // speed: grapple accel adds pull_speed*3*dt along the anchor
+        // direction (hard-cap exempt), gravity applies in vel.y.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -10.0);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 4.62, 0.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Attached);
+        assert!(
+            (out.vel.z - (-10.0 - cfg.grapple_pull_speed * 3.0 * dt)).abs() < 1e-4,
+            "vel.z {} want {}",
+            out.vel.z,
+            -10.0 - cfg.grapple_pull_speed * 3.0 * dt
+        );
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-4);
+        assert!(!out.grounded);
+    }
+
+    #[test]
     fn water_drag_and_sink_one_tick() {
         // Submerged with no input: horizontal speed decays by the
         // water drag factor exp(-1.1*dt) and gravity is the buoyant
