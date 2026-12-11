@@ -147,6 +147,28 @@ mod tests {
     }
 
     #[test]
+    fn mid_shrink_radius_is_linear_midpoint() {
+        // Halfway through the shrink window (stage 1 starts at
+        // 90 s, window is half the 90 s interval), current radius
+        // sits at the linear midpoint of start and target.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 112.5);
+        assert_eq!(z.stage, 1);
+        assert!((z.target_radius - 150.0).abs() < 0.01);
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 175.0).abs() < 0.05,
+            "current {} want ~175.0",
+            z.current_radius
+        );
+    }
+
+    #[test]
     fn large_dt_advances_multiple_stages() {
         let cfg = Config::default();
         let mut z = ZoneState::new(&cfg, Vec3::ZERO);
