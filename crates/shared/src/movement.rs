@@ -3035,6 +3035,43 @@ mod tests {
     }
 
     #[test]
+    fn snap_down_refused_on_jump_tick() {
+        // Same 0.25 m crossing as the snap-down pin, but jump
+        // fires this tick: just_jumped blocks the snap-down
+        // branch, so the body rises from the upper top over the
+        // lower floor Airborne instead of snapping down.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 16, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 39), 1); // lower top 1.0
+        w.fill_box(IVec3::new(0, 0, 40), IVec3::new(79, 4, 79), 1); // upper top 1.25
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.25, 10.05), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -5.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert!(out.pos.z < 10.0, "crossed the edge, z={}", out.pos.z);
+        let want_y = 1.25 + (cfg.jump_speed() - cfg.gravity * dt) * dt;
+        assert!(
+            (out.pos.y - want_y).abs() < 1e-4,
+            "pos.y {} want {want_y}",
+            out.pos.y
+        );
+        // Air control: proj 5 < target sprint 7, so one tick adds
+        // (7-5) * (1 - exp(-air_control*10*dt)) along wish (-Z).
+        let blend = 1.0 - (-(cfg.air_control * 10.0) * dt).exp();
+        let want_z = -5.0 - (cfg.sprint_speed - 5.0) * blend;
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn slide_start_requires_sprinting_not_just_speed() {
         // Above the 80% speed gate but without sprint input/active,
         // slide start is denied by the sprinting term: timer and
