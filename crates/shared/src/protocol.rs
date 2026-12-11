@@ -183,6 +183,16 @@ pub enum ReliableServerEvent {
     HitRetract {
         seq: u32,
     },
+    /// Another player fired an accepted shot (broadcast to everyone
+    /// else within 120 m): drives remote tracers, distant gunfire and
+    /// near-miss whiz-bys on the receiving client. `origin` is the
+    /// validated eye origin, `dir_milli` the unit direction x1000.
+    RemoteShot {
+        shooter: u16,
+        origin_cm: [i32; 3],
+        dir_milli: [i16; 3],
+        weapon_id: String,
+    },
     MatchEnd {
         winner_id: u16,
     },
@@ -795,6 +805,12 @@ mod tests {
                 loot_id: 2,
                 ok: false,
                 reason: "out of range".to_string(),
+            }),
+            ServerMsg::Reliable(ReliableServerEvent::RemoteShot {
+                shooter: 3,
+                origin_cm: [3200, 160, 3200],
+                dir_milli: [707, 0, -707],
+                weapon_id: "rifle".to_string(),
             }),
         ] {
             let bytes = encode_server(&msg);

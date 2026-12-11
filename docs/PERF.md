@@ -103,6 +103,16 @@ above, plus: the seeded-map change (#13) landed between the two runs, and
 a single-spike max is noise at this scale. Still NOT target-hardware
 evidence.
 
+## Current-main spot check — 2026-12-11 (dev HW, NOT target)
+
+`tools/bench_lowend.sh 8 smaa` on the dev Radeon 780M (debug build,
+2 cores pinned, Low forced, fixed test map spawn view): 1151 frames
+in 8 s, mean 6.52 ms, p50 6.07 ms, p95 6.85 ms, max spike 62.8 ms
+(one startup/compile spike; p50/p95 are the representative figures).
+Consistent with the earlier AA spot checks (SMAA ~6.1 ms). This is
+dev-hardware evidence only — the table below stays UNKNOWN until run
+on UHD 620-class hardware with the script above.
+
 ## Budget table — status UNKNOWN until measured
 
 | Budget | Target (plan) | Status |

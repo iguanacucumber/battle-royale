@@ -208,6 +208,7 @@ fn spawn_sky_when_fog_ready(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     fog_cameras: Query<&DistanceFog, With<Camera3d>>,
+    grid: Option<Res<crate::render::WorldGrid>>,
     mut spawned: Local<bool>,
 ) {
     if *spawned {
@@ -231,7 +232,19 @@ fn spawn_sky_when_fog_ready(
         ..default()
     });
     let mesh = build_sky_dome_mesh(DOME_RADIUS_M, sun_dir, horizon);
-    let centre = crate::render::ARENA_CENTER;
+    // Centre on the active grid (64 m maps: ARENA_CENTER; large400:
+    // (200,200) — a dome centred at (32,32) would leave the 400 m
+    // map's playable centre outside the sky).
+    let centre = grid
+        .as_deref()
+        .map(|g| {
+            Vec3::new(
+                g.0.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
+                0.0,
+                g.0.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
+            )
+        })
+        .unwrap_or(crate::render::ARENA_CENTER);
     commands.spawn((
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(material),
@@ -394,8 +407,15 @@ pub fn build_cloud_mesh() -> Mesh {
 
 /// Slow eastward drift with wrap over a 320 m span around the arena
 /// centre; the wrap pop happens ~150 m away inside linear fog.
-fn drift_clouds(time: Res<Time>, mut clouds: Query<&mut Transform, With<CloudLayer>>) {
-    let centre_x = crate::render::ARENA_CENTER.x;
+fn drift_clouds(
+    time: Res<Time>,
+    grid: Option<Res<crate::render::WorldGrid>>,
+    mut clouds: Query<&mut Transform, With<CloudLayer>>,
+) {
+    let centre_x = grid
+        .as_deref()
+        .map(|g| g.0.dims.x as f32 * shared::VOXEL_SIZE * 0.5)
+        .unwrap_or(crate::render::ARENA_CENTER.x);
     let offset = (time.elapsed_secs() * 0.4) % 320.0 - 160.0;
     for mut t in &mut clouds {
         t.translation.x = centre_x + offset;

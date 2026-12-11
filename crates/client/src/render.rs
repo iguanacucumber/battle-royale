@@ -1401,6 +1401,13 @@ fn spawn_voxel_world(
 ) {
     let view_distance = settings.view_distance();
     let dims = grid.get().dims;
+    // Chunk-spawn culling centre = grid centre (ARENA_CENTER is the
+    // 64 m maps' centre; large400's centre is (200,200)).
+    let arena_c = Vec3::new(
+        dims.x as f32 * VOXEL_SIZE * 0.5,
+        0.0,
+        dims.z as f32 * VOXEL_SIZE * 0.5,
+    );
     let n_chunks = (
         (dims.x + CHUNK_SIZE - 1) / CHUNK_SIZE,
         (dims.y + CHUNK_SIZE - 1) / CHUNK_SIZE,

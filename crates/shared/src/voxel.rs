@@ -6,6 +6,10 @@ use glam::{IVec2, IVec3, Vec3};
 
 pub const VOXEL_SIZE: f32 = 0.25;
 pub const CHUNK_SIZE: i32 = 32;
+/// Gameplay-namespace water palette id (mapgen `PAL_WATER` after remap).
+/// Water is renderable+queryable but NOT solid: bodies pass through it
+/// and swim (see movement `step`), rays/grapples pass through too.
+pub const WATER_PALETTE_ID: u8 = 28;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoxelGrid {
@@ -307,7 +311,8 @@ impl WorldQuery for VoxelGrid {
         if voxel.y < 0 {
             return true;
         } // floor of the world
-        self.get(voxel) != 0
+        let p = self.get(voxel);
+        p != 0 && p != WATER_PALETTE_ID
     }
     fn is_no_grapple(&self, voxel: IVec3) -> bool {
         self.idx(voxel).map(|i| self.no_grapple[i]).unwrap_or(false)
@@ -485,6 +490,14 @@ pub fn procedural_map_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// True when the 400 m large map is selected via `BR_MAP=large400`
+/// (0.25 m voxels, 1600^2 footprint; see `mapgen::generate_large_map`).
+pub fn large_map_enabled() -> bool {
+    std::env::var("BR_MAP")
+        .map(|v| v == "large400")
+        .unwrap_or(false)
+}
+
 /// Mapgen palette id -> gameplay/render palette id (see render.rs
 /// PALETTE_NAMES: 1 grass, 2 dirt, 3 stone, 7 wood_plank, 8 wood_dark,
 /// 10 leaf, 11 brick, 12 roof_red, 14 concrete, 18 metal, 19 ice).
@@ -506,7 +519,7 @@ pub fn remap_mapgen_palette(id: u8) -> u8 {
         crate::mapgen::PAL_ROOF => 12,
         crate::mapgen::PAL_CONCRETE => 14,
         crate::mapgen::PAL_SAND => 6,
-        crate::mapgen::PAL_WATER => 28, // render "blue", retuned as water
+        crate::mapgen::PAL_WATER => WATER_PALETTE_ID, // render "blue", retuned as water
         crate::mapgen::PAL_FLOWER_RED => 23,
         crate::mapgen::PAL_FLOWER_YELLOW => 25,
         crate::mapgen::PAL_SNOW => 20,
@@ -526,7 +539,11 @@ pub fn remap_mapgen_grid(g: &mut VoxelGrid) {
 /// `BR_MAP=procedural`, else the fixed test map. Single seam so all
 /// three consumers always agree on one grid.
 pub fn build_active_map() -> VoxelGrid {
-    if procedural_map_enabled() {
+    if large_map_enabled() {
+        let mut g = crate::mapgen::generate_large_map(TEST_MAP_SEED as u64);
+        remap_mapgen_grid(&mut g);
+        g
+    } else if procedural_map_enabled() {
         let mut g = crate::mapgen::generate_test_map(TEST_MAP_SEED as u64);
         remap_mapgen_grid(&mut g);
         g

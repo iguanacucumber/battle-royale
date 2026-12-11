@@ -498,10 +498,17 @@ pub fn install(app: &mut App) {
     // unchanged at 1.0 m; procedural plateau: 3.25 m). Matches the
     // server's snap so a lone client's first Ack reconciles ~zero-error.
     let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+    // Centre of the active grid in metres (64 m maps: (32,32) ==
+    // LOCAL_SPAWN; large400: (200,200), matching the server spiral).
+    let spawn_base = Vec3::new(
+        grid.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
+        LOCAL_SPAWN.y,
+        grid.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
+    );
     let spawn_pos = grid
-        .ground_height_within(LOCAL_SPAWN, top_m, top_m)
-        .map(|y| Vec3::new(LOCAL_SPAWN.x, y, LOCAL_SPAWN.z))
-        .unwrap_or(LOCAL_SPAWN);
+        .ground_height_within(spawn_base, top_m, top_m)
+        .map(|y| Vec3::new(spawn_base.x, y, spawn_base.z))
+        .unwrap_or(spawn_base);
     let state = PlayerState::spawn(spawn_pos, 0.0, &cfg);
 
     app.insert_resource(Time::<Fixed>::from_seconds(cfg.tick_dt() as f64))
@@ -1370,6 +1377,62 @@ fn net_recv(
                     local.match_winner = None;
                     local.zone_radius = world.cfg.zone_start_radius;
                     eprintln!("client: MatchStart seed={seed}");
+                }
+                ReliableServerEvent::RemoteShot {
+                    origin_cm,
+                    dir_milli,
+                    weapon_id,
+                    ..
+                } => {
+                    let origin = Vec3::new(
+                        dequantize_cm(origin_cm[0]),
+                        dequantize_cm(origin_cm[1]),
+                        dequantize_cm(origin_cm[2]),
+                    );
+                    let dir = Vec3::new(
+                        dir_milli[0] as f32 / 1000.0,
+                        dir_milli[1] as f32 / 1000.0,
+                        dir_milli[2] as f32 / 1000.0,
+                    )
+                    .normalize_or_zero();
+                    if dir != Vec3::ZERO {
+                        let range = local
+                            .weapon_catalog
+                            .iter()
+                            .find(|w| w.id.as_str() == weapon_id.as_str())
+                            .map(|w| w.range_m)
+                            .unwrap_or(200.0);
+                        let end = world
+                            .grid
+                            .raycast(origin, dir, range)
+                            .map(|h| origin + dir * h.dist)
+                            .unwrap_or(origin + dir * range);
+                        local.pending_tracers.push((origin + dir * 0.6, end));
+                        let dist_to_me = origin.distance(local.state.pos);
+                        audio_q.push(AudioCue::at(
+                            SfxEvent::WeaponFire {
+                                weapon: WeaponKind::from_weapon_id(&weapon_id),
+                                far: dist_to_me > 30.0,
+                            },
+                            origin,
+                        ));
+                        // Whiz-by: the shot's segment passes within 1.6 m
+                        // of my eye and continues past me (a hit would
+                        // have ended the segment at my hitbox instead).
+                        let eye = local.state.eye_pos();
+                        let seg = end - origin;
+                        let len2 = seg.length_squared();
+                        if len2 > 1e-6 {
+                            let t = ((eye - origin).dot(seg) / len2).clamp(0.0, 1.0);
+                            let closest = origin + seg * t;
+                            if t > 0.0 && t < 1.0 && closest.distance(eye) < 1.6 {
+                                audio_q.push(AudioCue::at(SfxEvent::BulletWhiz, closest));
+                            }
+                        }
+                        if end.distance(origin) < range {
+                            vfx_q.impact_burst(end, false);
+                        }
+                    }
                 }
                 ReliableServerEvent::AmmoUpdate {
                     ammo_left,

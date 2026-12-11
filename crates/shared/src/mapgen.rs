@@ -26,7 +26,7 @@
 //! reference. Final palette *colours* are owned by the map-format agent;
 //! this module only fixes the ids/names. Id 0 is always empty.
 
-use crate::voxel::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
+use crate::voxel::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
 use glam::{IVec3, Vec3};
 
 // ---------------------------------------------------------------------------
@@ -858,6 +858,34 @@ pub fn generate_test_map(seed: u64) -> VoxelGrid {
     grid
 }
 
+/// Large 400 m variant: the base 64 m map upscaled 6.25x in X/Z
+/// (1600 x 48 x 1600 voxels at 0.25 m; Y unscaled so heights, doorways
+/// and stair rises keep their gameplay size). Each large voxel samples
+/// the base voxel at `(x * 256 / 1600, y, z * 256 / 1600)`, so terrain
+/// features (plateau, lakes, river, structures) land proportionally
+/// across the full map. Deterministic; chunk streaming of the base map
+/// is NOT equivalent here (this is a whole-map transform, dev-mode).
+pub const LARGE_MAP_DIMS: IVec3 = IVec3::new(1600, MAP_HEIGHT, 1600);
+
+pub fn generate_large_map(seed: u64) -> VoxelGrid {
+    use crate::world::WorldQuery as _;
+    let base = generate_test_map(seed);
+    let mut grid = VoxelGrid::empty(LARGE_MAP_DIMS);
+    for z in 0..LARGE_MAP_DIMS.z {
+        let bz = z * MAP_DEPTH / LARGE_MAP_DIMS.z;
+        for y in 0..LARGE_MAP_DIMS.y {
+            for x in 0..LARGE_MAP_DIMS.x {
+                let bx = x * MAP_WIDTH / LARGE_MAP_DIMS.x;
+                let bv = IVec3::new(bx, y, bz);
+                let lv = IVec3::new(x, y, z);
+                grid.set(lv, base.get(bv));
+                grid.set_no_grapple(lv, base.is_no_grapple(bv));
+            }
+        }
+    }
+    grid
+}
+
 /// Fill one [`MAP_CHUNK_SIZE`]-wide chunk column (`chunk_x`, `chunk_z`) of
 /// `grid` from `seed`. Every voxel in the slice (clipped to `grid` bounds)
 /// is overwritten, including clearing to empty, so filling every chunk
@@ -1211,6 +1239,32 @@ mod tests {
         assert_eq!(
             surface_y(SEED_A, PLATEAU_CENTER_X, PLATEAU_CENTER_Z),
             PLATEAU_Y
+        );
+    }
+
+    #[test]
+    fn large_map_is_400m_upscaled_base() {
+        let base = generate_test_map(SEED_A);
+        let large = generate_large_map(SEED_A);
+        assert_eq!(large.dims, LARGE_MAP_DIMS);
+        assert_eq!(LARGE_MAP_DIMS.x as f32 * VOXEL_SIZE, 400.0);
+        // Spot-check scaled sampling: large (800, PLATEAU_Y, 800) maps to
+        // base (128, PLATEAU_Y, 128) — the plateau surface ground voxel.
+        assert_eq!(large.get(IVec3::new(800, PLATEAU_Y, 800)), PAL_GROUND);
+        assert_eq!(
+            large.get(IVec3::new(800, PLATEAU_Y, 800)),
+            base.get(IVec3::new(128, PLATEAU_Y, 128))
+        );
+        // A scaled boundary voxel samples the base boundary wall.
+        assert_eq!(
+            large.get(IVec3::new(0, 20, 800)),
+            base.get(IVec3::new(0, 20, 128))
+        );
+        // Water survives upscaling (lake centre region).
+        let lake_x = 44 * 1600 / 256;
+        assert_eq!(
+            large.get(IVec3::new(lake_x, WATER_TOP_Y, 196 * 1600 / 256)),
+            PAL_WATER
         );
     }
 

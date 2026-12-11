@@ -112,6 +112,22 @@ pub fn loot_points() -> Vec<Vec3> {
 /// terrain surface of the generated grid (the fixed table's y values are
 /// test-map-specific and would bury loot under procedural terrain).
 pub fn loot_points_on_grid(grid: &VoxelGrid) -> Vec<Vec3> {
+    if shared::voxel::large_map_enabled() {
+        // Test-map loot cells scaled 6.25x onto the 400 m map, snapped.
+        let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
+        return loot_points()
+            .iter()
+            .map(|p| {
+                let (x, z) = (p.x * 6.25, p.z * 6.25);
+                let xz = Vec3::new(x, 0.0, z);
+                let y = grid
+                    .ground_height_within(xz, top_m, top_m)
+                    .map(|y| y + 0.5)
+                    .unwrap_or(1.0);
+                Vec3::new(x, y, z)
+            })
+            .collect();
+    }
     if !shared::voxel::procedural_map_enabled() {
         return loot_points();
     }
@@ -195,6 +211,21 @@ pub fn build_server_world() -> VoxelGrid {
 
 /// Snap a spawn xz onto the active grid's surface (test map: 1.0 m as
 /// before; procedural plateau: 3.25 m). No surface found -> unchanged.
+/// Zone centre for a grid: the map centre in metres (test map: the
+/// historic WORLD_CENTER (32,32); large400: (200,200)).
+pub fn zone_centre_for(grid: &VoxelGrid) -> Vec3 {
+    Vec3::new(
+        grid.dims.x as f32 * shared::VOXEL_SIZE * 0.5,
+        0.0,
+        grid.dims.z as f32 * shared::VOXEL_SIZE * 0.5,
+    )
+}
+
+/// True for grids far bigger than the 64 m test map (large400).
+pub fn is_large_grid(grid: &VoxelGrid) -> bool {
+    grid.dims.x as f32 * shared::VOXEL_SIZE > 100.0
+}
+
 pub fn snap_spawn_to_grid(grid: &VoxelGrid, pos: Vec3) -> Vec3 {
     let top_m = grid.dims.y as f32 * shared::VOXEL_SIZE;
     match grid.ground_height_within(pos, top_m, top_m) {
@@ -675,12 +706,11 @@ impl ServerSim {
         store: SqliteStore,
         match_state: u8,
     ) -> Self {
-        // Test-map scale: plan config assumes the final 400 m map (200 m
-        // start radius would never threaten a 64 m map). 40 m start keeps
-        // the zone meaningful here; remove when the real map lands.
-        cfg.zone_start_radius = 40.0;
-        let zone = ZoneState::new(&cfg, WORLD_CENTER);
         let world = build_server_world();
+        // Zone scale follows the map: 40 m start on the 64 m test maps;
+        // 160 m on large400 (plan config's 200 m suits the final map).
+        cfg.zone_start_radius = if is_large_grid(&world) { 160.0 } else { 40.0 };
+        let zone = ZoneState::new(&cfg, zone_centre_for(&world));
         let loot = build_loot_on_grid(&weapons, &world);
         Self {
             cfg,
@@ -738,7 +768,7 @@ impl ServerSim {
         let id = self.next_id;
         self.next_id += 1;
         let spawn_index = self.players.len();
-        let (pos, yaw) = spawn_position_for(spawn_index);
+        let (pos, yaw) = Self::spawn_pos_yaw_impl(&self.world, spawn_index);
         let pos = snap_spawn_to_grid(&self.world, pos);
         let state = PlayerState::spawn(pos, yaw, &self.cfg);
         let weapons = self.weapons.clone();
@@ -838,7 +868,7 @@ impl ServerSim {
     fn reset_players_to_spawns(&mut self) {
         let weapons = self.weapons.clone();
         for entry in self.players.values_mut() {
-            let (pos, yaw) = spawn_position_for(entry.spawn_index);
+            let (pos, yaw) = Self::spawn_pos_yaw_impl(&self.world, entry.spawn_index);
             let pos = snap_spawn_to_grid(&self.world, pos);
             entry.state = PlayerState::spawn(pos, yaw, &self.cfg);
             entry.ready = false;
@@ -869,7 +899,7 @@ impl ServerSim {
         self.countdown_ticks = 0;
         self.match_ended = false;
         self.death_count = 0;
-        self.zone = ZoneState::new(&self.cfg, WORLD_CENTER);
+        self.zone = ZoneState::new(&self.cfg, zone_centre_for(&self.world));
         self.reset_players_to_spawns();
         let mut out = self.lobby_broadcast();
         for &pid in self.players.keys() {
@@ -895,7 +925,7 @@ impl ServerSim {
         self.countdown_ticks = 0;
         self.match_ended = false;
         self.death_count = 0;
-        self.zone = ZoneState::new(&self.cfg, WORLD_CENTER);
+        self.zone = ZoneState::new(&self.cfg, zone_centre_for(&self.world));
         self.reset_players_to_spawns();
         self.lobby_broadcast()
     }
@@ -1541,6 +1571,34 @@ impl ServerSim {
             ammo.ammo_left
         };
 
+        // Accepted shot: broadcast RemoteShot to nearby others (remote
+        // tracers/gunfire/whiz-by). Distance-culled to 120 m; misses and
+        // world-blocked shots still broadcast (a whiz needs the miss).
+        let shot_broadcast: Vec<Outgoing> = self
+            .players
+            .values()
+            .filter(|p| p.id != id && p.state.pos.distance(origin) < 120.0)
+            .map(|p| {
+                Outgoing::new(
+                    p.id,
+                    ServerMsg::Reliable(ReliableServerEvent::RemoteShot {
+                        shooter: id,
+                        origin_cm: [
+                            quantize_cm(origin.x),
+                            quantize_cm(origin.y),
+                            quantize_cm(origin.z),
+                        ],
+                        dir_milli: [
+                            (dir.x * 1000.0) as i16,
+                            (dir.y * 1000.0) as i16,
+                            (dir.z * 1000.0) as i16,
+                        ],
+                        weapon_id: weapon.id.clone(),
+                    }),
+                )
+            })
+            .collect();
+
         // Rewind: render_time = estimate - interp delay, clamped (plan).
         let now = self.server_time();
         let estimate = if server_time_estimate.is_finite() {
@@ -1595,7 +1653,7 @@ impl ServerSim {
             }
         }
 
-        let mut out = Vec::new();
+        let mut out = shot_broadcast;
         let Some((dist, target_id, headshot)) = best else {
             return out; // clean miss: no verdict packet (client retracts its own tentative marker)
         };
@@ -1954,6 +2012,30 @@ impl ServerSim {
         out
     }
 
+    /// Spawn (pos, yaw) for a join-order index on the active grid:
+    /// test/procedural maps use the historic plateau spiral; large400
+    /// spirals wider (<=48 m) around the map centre. Callers snap Y.
+    fn spawn_pos_yaw_impl(world: &VoxelGrid, index: usize) -> (Vec3, f32) {
+        if is_large_grid(world) {
+            let centre = zone_centre_for(world);
+            let angle = index as f32 * 2.399_963;
+            let radius = if index == 0 {
+                0.0
+            } else {
+                ((1.5 + index as f32 * 2.2).min(48.0))
+            };
+            let pos = Vec3::new(
+                centre.x + angle.cos() * radius,
+                1.0,
+                centre.z + angle.sin() * radius,
+            );
+            let to_centre = centre - pos;
+            (pos, (-to_centre.x).atan2(-to_centre.z))
+        } else {
+            spawn_position_for(index)
+        }
+    }
+
     /// Register a live bot player (UDP server path): joins the lobby
     /// ready-flagged, driven by [`Self::drive_bots`] each tick. Returns
     /// its player id, or None when the match is full.
@@ -2025,6 +2107,28 @@ impl ServerSim {
                         &ClientMsg::Reliable(ReliableClientEvent::Reload),
                     ),
                 );
+            }
+            // Walk-over loot pickup (server still validates range/LOS/
+            // cooldown/alive; success auto-equips and refills per the
+            // duplicate/new-weapon ammo rules).
+            let loot_id = self.players.get(&bot.id).and_then(|e| {
+                self.loot
+                    .iter()
+                    .filter(|l| !l.taken)
+                    .min_by(|a, b| {
+                        a.pos
+                            .distance(e.state.pos)
+                            .partial_cmp(&b.pos.distance(e.state.pos))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .filter(|l| l.pos.distance(e.state.pos) < LOOT_PICKUP_RANGE_M)
+                    .map(|l| l.loot_id)
+            });
+            if let Some(loot_id) = loot_id {
+                out.extend(self.handle_client_msg(
+                    bot.id,
+                    &ClientMsg::Reliable(ReliableClientEvent::PickupLoot { loot_id }),
+                ));
             }
             let inp = bot.generate_input(&self.world, &self.cfg, tick);
             out.extend(
@@ -2992,6 +3096,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn accepted_fire_broadcasts_remote_shot_to_others_only() {
+        let (mut sim, ids) = sim_with(2);
+        let (shooter, other) = (ids[0], ids[1]);
+        let outs = sim.handle_client_msg(shooter, &fire_msg(&sim, shooter, 1, "rifle"));
+        assert!(
+            outs.iter().any(|o| o.to == other
+                && matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::RemoteShot { shooter: s, .. }) if s == shooter
+                )),
+            "other player must get RemoteShot: {outs:?}"
+        );
+        assert!(
+            !outs.iter().any(|o| o.to == shooter
+                && matches!(
+                    o.msg,
+                    ServerMsg::Reliable(ReliableServerEvent::RemoteShot { .. })
+                )),
+            "shooter must not get own RemoteShot"
+        );
+    }
+
     fn tick_collect(sim: &mut ServerSim, n: u64) -> Vec<Outgoing> {
         let mut all = Vec::new();
         for _ in 0..n {
@@ -3573,6 +3700,34 @@ mod tests {
         assert!(sim.loot.iter().all(|l| !l.taken), "loot respawns");
         assert_eq!(sim.loot.len(), loot_points().len());
         assert_eq!(ammo_of(&sim, id, "rifle"), (30, false));
+    }
+
+    #[test]
+    fn bot_picks_up_loot_on_contact() {
+        let (mut sim, _ids) = sim_with(0);
+        let bot = sim.add_bot("bot-loot".into(), 99).expect("bot joins");
+        // Teleport the bot onto the first loot point; drive_bots must
+        // pick it up through the validated handler within a few ticks.
+        let loot_pos = sim.loot[0].pos;
+        let loot_id = sim.loot[0].loot_id;
+        sim.players.get_mut(&bot).unwrap().state.pos = loot_pos;
+        for _ in 0..10 {
+            sim.tick();
+        }
+        let entry = sim.player(bot).unwrap();
+        assert!(
+            entry.owned_weapons.len() > 1,
+            "bot should own a second weapon after pickup, owns {:?}",
+            entry.owned_weapons
+        );
+        assert!(
+            sim.loot
+                .iter()
+                .find(|l| l.loot_id == loot_id)
+                .unwrap()
+                .taken,
+            "loot entity must be taken"
+        );
     }
 
     #[test]

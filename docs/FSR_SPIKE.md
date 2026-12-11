@@ -69,3 +69,38 @@ than SMAA on dev hardware), AA test scene. FSR2 temporal and CMAA2 ports
 are scheduled work with their own acceptance tests
 (docs/AA_TEST_PLAN.md), not silent drops — scene GPU-ms cells in
 AA_TEST_PLAN.md stay TO MEASURE on target hardware until each lands.
+
+## Addendum 2026-12-11: FSR2 options re-checked, still deferred
+
+New candidates found since the original spike (web-verified):
+
+- **`sp-fidelity` / `sp-fidelity-wgpu` (crates.io, MIT, Oct 2026):**
+  unofficial AI-produced Rust+WGSL port of FidelityFX SDK 1.1.4 FSR2
+  with a wgpu backend recording compute passes into a caller-supplied
+  `wgpu::CommandEncoder`. Conformance record claims bit-exact GPU
+  comparisons — **on Apple Metal only**; "DX12/Vulkan conformance is
+  not yet established". Requires wgpu device features `SUBGROUP`,
+  `TEXTURE_ATOMIC`, `TEXTURE_FORMAT_16BIT_NORM`,
+  `FLOAT32_FILTERABLE` — availability on the UHD 620-class Vulkan 1.1
+  target is doubtful and must be probed on real hardware first.
+  Integration into Bevy 0.20 additionally needs per-frame color/depth/
+  motion-vector plumbing into a custom temporal node (TAA currently
+  owns that slot). Verdict: evaluate as a dedicated milestone gated
+  on (a) device-feature probe on target hardware, (b) Vulkan
+  conformance evidence, (c) motion-vector exposure from the Bevy
+  pipeline. Not shippable responsibly in a bench session.
+- **`fsr` (Embark, Vulkan bindings over native FFX SDK):** needs ash +
+  dynamically linked Vulkan FSR2 library and raw Vulkan objects from
+  Bevy's wgpu device; same motion-vector plumbing cost, plus native
+  library distribution. Not adopted.
+
+CMAA2 unchanged: Apache-2.0 HLSL reference (GameTechDev/CMAA2,
+discontinued upstream), 3 compute kernels + indirect dispatch +
+in-place UAV. A faithful WGSL port is a multi-day project; a
+single-pass approximation would be FXAA with a CMAA2 label, which we
+will not ship. Note Intel's own caveat: not designed for upscaling
+from <100% screen percentage, so it cannot serve the Low 0.70x preset
+strategy anyway.
+
+Current shipped temporal path remains Bevy TAA over
+`MainPassResolutionOverride` (Low/Medium) + FSR1 EASU spatial (gated).

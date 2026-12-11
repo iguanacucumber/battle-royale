@@ -21,7 +21,7 @@ Vulkan driver. On Linux, Mesa's RADV/ANV drivers are fine. `WGPU_BACKEND=gl`
 forces the OpenGL fallback if Vulkan isn't available.
 
 ```sh
-cargo test                       # 263 tests across the workspace
+cargo test                       # 267 tests across the workspace
 cargo run -p server -- --bots 4 --seconds 10   # headless sim, no window
 ```
 
@@ -41,7 +41,9 @@ The UDP server starts with 5 live bots in the lobby by default
 up immediately, so Play starts a countdown into a populated match —
 bots move, grapple, shoot and reload like anyone else, and render as
 the usual remote characters. For the pretty world, add
-`BR_MAP=procedural` to both processes (lakes, river, trees, clouds).
+`BR_MAP=procedural` to both processes (lakes, river, trees, clouds),
+or `BR_MAP=large400` for the 400 m upscaled map (1600^2 voxels, slower
+startup). Bots pick up loot they walk over and equip it.
 
 Headless bots are the fastest way to sanity-check the sim. They run the
 real server code with 75 ms of simulated latency each way, fire at each
@@ -93,7 +95,8 @@ Working, in the current build:
 - Deterministic 60 Hz movement in a pure function (`shared::step`) shared
   by client and server: sprint/slide/slide-jump (measured 1.22x sprint
   distance over 10 s in the unit benchmark), mantle, step-up, swept
-  capsule-vs-voxel collision.
+  capsule-vs-voxel collision, and swimming (buoyant sink, jump-to-swim-up,
+  horizontal drag; water voxels are pass-through, no drowning in v1).
 - Grapple with server validation: range, line of sight, cooldown, cancel
   rules. A spoofed grapple at the sky gets rejected and the client rolls
   back without a rubber-band.
@@ -148,9 +151,16 @@ Not there yet, honestly:
   player models and the Kenney Voxel Kit is in `assets/models/`, but
   skin-specific archetypes and a weapon viewmodel model are still
   placeholders (`assets/MISSING.md`).
-- FSR2 temporal upscaling and CMAA2 are not ported (sized in
-  `docs/FSR_SPIKE.md`); FSR1 spatial is in. Frame generation remains
-  NO-GO for v1 per `docs/FRAME_GEN_FEASIBILITY.md`.
+- FSR2 temporal upscaling and CMAA2 are not ported. Re-checked
+  2026-12-11 (`docs/FSR_SPIKE.md` addendum): the Rust/WGSL FSR2 port
+  `sp-fidelity` needs device features doubtful on UHD 620-class
+  Vulkan 1.1 and has Metal-only conformance; CMAA2's reference is a
+  multi-kernel HLSL compute port. Both are dedicated milestones, not
+  session work. FSR1 spatial + Bevy TAA temporal are in. Frame
+  generation remains NO-GO for v1.
+- No UHD 620-class measurement exists (no such hardware here): dev
+  numbers only (`docs/PERF.md`). Run `tools/bench_lowend.sh` on target
+  hardware to fill the budget table.
 - The big 400 m map doesn't exist. The 64 m test map is the whole world
   right now, and the zone start radius is overridden to 40 m in the
   server to suit it.
@@ -171,7 +181,8 @@ Not there yet, honestly:
   ground-texture patches, taller layered-canopy trees in the cover
   scatter, plus rocks/flowers/shrubs on dry grass. Render-side voxel
   clouds (merged mesh, slow drift, +1 draw call) hang over both maps.
-  Water is solid voxels in v1 — you wade the bed, no swimming/drowning.
+  Water is pass-through: you swim (sink slowly, jump to rise), with no
+  drowning in v1.
 
 ## How it's put together
 

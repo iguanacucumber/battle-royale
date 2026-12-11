@@ -27,8 +27,9 @@ pub use protocol::{
     encode_client, encode_server,
 };
 pub use voxel::{
-    CHUNK_SIZE, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, build_active_map, build_test_map,
-    procedural_map_enabled, remap_mapgen_grid, remap_mapgen_palette,
+    CHUNK_SIZE, TEST_MAP_SEED, VOXEL_SIZE, VoxelGrid, WATER_PALETTE_ID, build_active_map,
+    build_test_map, large_map_enabled, procedural_map_enabled, remap_mapgen_grid,
+    remap_mapgen_palette,
 };
 pub use world::{RayHit, WorldQuery};
 pub use zone::ZoneState;

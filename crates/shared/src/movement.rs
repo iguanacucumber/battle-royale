@@ -609,6 +609,22 @@ pub fn step(
     let mut on_ground = !mantling && ground_now.is_some_and(|g| s.pos.y <= g + 0.06);
     let grounded_pre_move = on_ground;
 
+    // Swimming: torso/legs inside a water voxel (gameplay palette 28,
+    // pass-through solid). Determined pre-move from the current body
+    // position; test-map mocks never produce it, so dry physics and the
+    // deterministic bot hash are unchanged.
+    let in_water = !mantling && {
+        let vs = world.voxel_size();
+        [0.3, 0.9].iter().any(|dy| {
+            let v = IVec3::new(
+                (s.pos.x / vs).floor() as i32,
+                ((s.pos.y + dy) / vs).floor() as i32,
+                (s.pos.z / vs).floor() as i32,
+            );
+            world.palette_at(v) == crate::voxel::WATER_PALETTE_ID
+        })
+    };
+
     // Wish direction from yaw (snapshot yaw = input owner's facing).
     let (sy, cy) = s.yaw.sin_cos();
     let fwd = Vec3::new(-sy, 0.0, -cy);
@@ -839,9 +855,33 @@ pub fn step(
 
     // Gravity (mantle velocity is scripted, so it is exempt).
     if !mantling {
-        s.vel.y -= cfg.gravity * dt;
-        if on_ground && !just_jumped && s.grapple.phase != GrapplePhase::Attached && s.vel.y < 0.0 {
-            s.vel.y = 0.0;
+        if in_water {
+            // Buoyant sink (terminal -1.6 m/s) + swim-up while jump held.
+            // Grapple-attached bodies skip the upward clamp.
+            s.vel.y -= cfg.gravity * 0.22 * dt;
+            if input.jump {
+                s.vel.y += 16.0 * dt;
+            }
+            s.vel.y = s.vel.y.max(-1.6);
+            if s.grapple.phase != GrapplePhase::Attached {
+                s.vel.y = s.vel.y.min(2.4);
+            }
+            if on_ground
+                && !just_jumped
+                && s.grapple.phase != GrapplePhase::Attached
+                && s.vel.y < 0.0
+            {
+                s.vel.y = 0.0;
+            }
+        } else {
+            s.vel.y -= cfg.gravity * dt;
+            if on_ground
+                && !just_jumped
+                && s.grapple.phase != GrapplePhase::Attached
+                && s.vel.y < 0.0
+            {
+                s.vel.y = 0.0;
+            }
         }
     }
 
@@ -853,6 +893,14 @@ pub fn step(
         let f = max_speed / hs;
         s.vel.x *= f;
         s.vel.z *= f;
+    }
+
+    // Water drag on horizontal velocity (wading/swimming is slower;
+    // applied after accel so wish input still converges, just lower).
+    if in_water && !mantling {
+        let drag = (-1.1 * dt).exp();
+        s.vel.x *= drag;
+        s.vel.z *= drag;
     }
 
     // Swept, substepped, axis-separated integration + collision.
@@ -1041,6 +1089,50 @@ mod tests {
         inp.move_vec = Vec2::new(0.0, 1.0);
         inp.sprint = true;
         inp
+    }
+
+    #[test]
+    fn swimming_sinks_slowly_and_jump_swims_up() {
+        let cfg = Config::default();
+        // Floor top at 1.0 m (y<4 solid), water voxels y 4..8 (=1..2 m).
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+        // Neutral: starts torso-submerged (feet 1.6 m, water top 2.0 m),
+        // sinks slowly and rests on the bed (never reaches dry speed).
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        let mut min_sinking_speed = 0.0f32;
+        for i in 0..600u32 {
+            s = step(&s, &PlayerInput::neutral(i), dt, &w, &cfg);
+            if s.pos.y > 1.05 && s.pos.y < 1.9 {
+                min_sinking_speed = min_sinking_speed.min(s.vel.y);
+            }
+        }
+        assert!(
+            min_sinking_speed > -1.7,
+            "in-water sink clamped, got {min_sinking_speed}"
+        );
+        assert!(
+            (s.pos.y - 1.0).abs() < 0.08,
+            "neutral swimmer rests on lakebed (probe tolerance), y={}",
+            s.pos.y
+        );
+        // Jump held: swims upward from the bed toward the surface.
+        let mut rising = false;
+        for i in 0..300u32 {
+            let mut inp = PlayerInput::neutral(i);
+            inp.jump = true;
+            s = step(&s, &inp, dt, &w, &cfg);
+            if s.vel.y > 1.0 {
+                rising = true;
+            }
+        }
+        assert!(rising, "jump-held swimmer gains upward velocity");
+        assert!(s.pos.y > 1.5, "swimmer ascends, y={}", s.pos.y);
     }
 
     #[test]
