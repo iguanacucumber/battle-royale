@@ -540,6 +540,40 @@ mod tests {
     }
 
     #[test]
+    fn stage14_mid_shrink_is_pinned_at_floor() {
+        // Stage-14 midpoint (t = 1260 + 22.5 s): stage 14 starts
+        // at 1260 s (14 * 90 s interval), target is
+        // max(200 * 0.75^14, 5) = max(3.5636, 5) = 5.0 exactly,
+        // and prev_radius is likewise floored:
+        // max(200 * 0.75^13, 5) = max(4.7515, 5) = 5.0, because
+        // `prev_radius` applies the same `.max(cfg.zone_end_radius)`
+        // floor as the target (not the unfloored 4.7515 ladder
+        // value). So there is no rise toward the floor and no
+        // 4.8757 midpoint: after stage 13 settles at 5.0 the
+        // `current_radius > target_radius` guard in `update` is
+        // false, shrink_progress stays at the 0.0 reset when the
+        // stage advanced, and current stays pinned at the floor
+        // halfway through stage 14's nominal shrink window.
+        // `run` ticks `(secs / dt) as u64` times (~76950 ticks
+        // to t=1282.5), but the exact asserts need no tolerance
+        // because no f32 accumulation happens once the guard
+        // stops advancing progress.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1282.5);
+        assert_eq!(z.stage, 14);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert_eq!(z.shrink_progress, 0.0);
+        assert_eq!(z.current_radius, cfg.zone_end_radius);
+        assert!(
+            z.current_radius > 4.7515,
+            "current {} want pinned at floor above unfloored 200*0.75^13",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 75.0); // 5 * (1 + 14)
+    }
+
+    #[test]
     fn stage9_mid_shrink_radius_is_linear_midpoint() {
         // Stage-9 midpoint (t = 810 + 22.5 s): prev_radius is
         // 200 * 0.75^8 = 20.0225830078125, target is 200 * 0.75^9 =
