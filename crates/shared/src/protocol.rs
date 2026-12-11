@@ -636,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn decode_ignores_version_field_until_validate() {
+        // decode() checks only the tag byte: a Hello with a wrong
+        // protocol version round-trips through encode/decode, and
+        // only validate_client_msg rejects it (check_version).
+        let msg = ClientMsg::Hello {
+            version: PROTOCOL_VERSION + 41,
+            name: "ada".to_string(),
+        };
+        let bytes = encode_client(&msg);
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+        assert!(validate_client_msg(&msg).is_err());
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
