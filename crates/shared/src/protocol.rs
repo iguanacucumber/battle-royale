@@ -781,6 +781,29 @@ mod tests {
     }
 
     #[test]
+    fn ping_and_request_resync_exact_byte_lengths() {
+        // Fixed-shape client messages: Ping is client tag + variant +
+        // one f32; Reliable(RequestResync) is client tag + ClientMsg
+        // variant + ReliableClientEvent variant (unit, no payload).
+        // Both round-trip.
+        let ping = ClientMsg::Ping { t: 1.5 };
+        let bytes = encode_client(&ping);
+        assert_eq!(bytes.len(), 6);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 3); // Ping variant index
+        assert_eq!(&bytes[2..6], &1.5f32.to_le_bytes());
+        assert_eq!(decode_client(&bytes).unwrap(), ping);
+
+        let resync = ClientMsg::Reliable(ReliableClientEvent::RequestResync);
+        let bytes = encode_client(&resync);
+        assert_eq!(bytes.len(), 3);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 4); // Reliable variant index
+        assert_eq!(bytes[2], 0); // RequestResync variant index
+        assert_eq!(decode_client(&bytes).unwrap(), resync);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
