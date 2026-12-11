@@ -1399,10 +1399,7 @@ mod tests {
 
         let at_boundary = step(&mk(13.5), &inp, dt, &w, &cfg);
         assert_eq!(at_boundary.grapple.phase, GrapplePhase::Cooldown);
-        assert_eq!(
-            at_boundary.grapple.cooldown_timer,
-            cfg.grapple_cooldown
-        );
+        assert_eq!(at_boundary.grapple.cooldown_timer, cfg.grapple_cooldown);
         assert_eq!(at_boundary.grapple.pull_timer, 0.0);
 
         let beyond = step(&mk(13.4), &inp, dt, &w, &cfg);
@@ -1581,7 +1578,11 @@ mod tests {
         let mut fast = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
         fast.vel = Vec3::new(0.0, 0.0, -20.0);
         let capped = step(&fast, &PlayerInput::neutral(1), dt, &w, &cfg);
-        assert!((hs(&capped) - cap).abs() < 1e-4, "hs {} want {cap}", hs(&capped));
+        assert!(
+            (hs(&capped) - cap).abs() < 1e-4,
+            "hs {} want {cap}",
+            hs(&capped)
+        );
 
         let mut attached = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
         attached.vel = Vec3::new(0.0, 0.0, -20.0);

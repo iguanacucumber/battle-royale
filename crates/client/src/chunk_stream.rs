@@ -2019,15 +2019,17 @@ mod tests {
         )>();
         query
             .iter(app.world())
-            .map(|(entity, cc, transform, name, mesh, range)| ManagedChunkSnapshot {
-                entity,
-                coord: cc.coord,
-                lod: cc.lod,
-                range: range.cloned(),
-                scale: transform.scale,
-                name: name.as_str().to_owned(),
-                mesh: mesh.0.clone(),
-            })
+            .map(
+                |(entity, cc, transform, name, mesh, range)| ManagedChunkSnapshot {
+                    entity,
+                    coord: cc.coord,
+                    lod: cc.lod,
+                    range: range.cloned(),
+                    scale: transform.scale,
+                    name: name.as_str().to_owned(),
+                    mesh: mesh.0.clone(),
+                },
+            )
             .collect()
     }
 
@@ -2120,11 +2122,7 @@ mod tests {
     /// v1, so `-0.25` never occurs in `mesh_chunk` output. The raw
     /// mesh has vertices only at y=0 and y=0.5, so y=0.25 verts on
     /// boundary planes can only be skirt bottoms.)
-    fn assert_far_asset_carries_border_skirts(
-        app: &mut App,
-        handle: &Handle<Mesh>,
-        coord: IVec3,
-    ) {
+    fn assert_far_asset_carries_border_skirts(app: &mut App, handle: &Handle<Mesh>, coord: IVec3) {
         let (positions, normals, colors) = chunk_mesh_attributes(app, handle);
         assert_eq!(normals.len(), positions.len(), "normal count");
         assert_eq!(colors.len(), positions.len(), "colour count");
@@ -2426,11 +2424,7 @@ mod tests {
 
         // Phase 3: teleport back — the category-change respawn back
         // to Far must carry skirts again.
-        teleport_camera(
-            &mut app,
-            camera,
-            chunk_center_world(IVec3::new(2, 0, 1)),
-        );
+        teleport_camera(&mut app, camera, chunk_center_world(IVec3::new(2, 0, 1)));
         run_streaming_frames(&mut app, 2);
         let rows = managed_chunk_snapshots(&mut app);
         let far_again = assert_chunk_present(&rows, far_coord);
@@ -2592,7 +2586,10 @@ mod tests {
             *range == expected,
             "{phase}: stored VisibilityRange must equal abrupt(band range) + use_aabb"
         );
-        assert!(range.is_abrupt(), "{phase}: ranges are abrupt (no crossfade)");
+        assert!(
+            range.is_abrupt(),
+            "{phase}: ranges are abrupt (no crossfade)"
+        );
         if expected_band == LodBand::Beyond {
             let view = cfg.lod_distances_m[2];
             assert_eq!(
@@ -2704,14 +2701,23 @@ mod tests {
         let subject = IVec3::new(30, 0, 1);
         // (phase label, camera chunk, expected band, centre distance m)
         let phases: [(&str, IVec3, LodBand, f32); 5] = [
-            ("cycle Near (initial)", IVec3::new(30, 0, 1), LodBand::Near, 0.0),
+            (
+                "cycle Near (initial)",
+                IVec3::new(30, 0, 1),
+                LodBand::Near,
+                0.0,
+            ),
             ("cycle Mid", IVec3::new(23, 0, 1), LodBand::Mid, 56.0),
             ("cycle Far", IVec3::new(15, 0, 1), LodBand::Far, 120.0),
             ("cycle Beyond", IVec3::new(10, 0, 1), LodBand::Beyond, 160.0),
-            ("cycle Near (return)", IVec3::new(30, 0, 1), LodBand::Near, 0.0),
+            (
+                "cycle Near (return)",
+                IVec3::new(30, 0, 1),
+                LodBand::Near,
+                0.0,
+            ),
         ];
-        let (mut app, camera) =
-            streaming_app(QualityPreset::Low, chunk_center_world(phases[0].1));
+        let (mut app, camera) = streaming_app(QualityPreset::Low, chunk_center_world(phases[0].1));
         let cfg = current_config(&mut app);
         assert_eq!(cfg.lod_distances_m, [50.0, 100.0, 150.0]);
 
