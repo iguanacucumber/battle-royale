@@ -80,6 +80,11 @@
   `MAX_VOXEL_IMPORT_CELLS` (128M, still covering large400 at 122.88M).
   Tiny crafted files cannot force multi-GB allocations or i32 product
   overflow on any decode/import path.
+- **Map/dump writes are atomic**: `save_map` and the tools dump writer
+  write a sibling `.tmp` file and rename over the destination (temp
+  cleaned up on rename failure), so an interrupted write cannot
+  truncate a previously saved map/dump. Validation runs before the
+  temp file is touched in `save_map`.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (current 1-chunk-1-mesh renderer).
   large400 spawns 2,759 chunks — over the <1500 budget — so chunk
