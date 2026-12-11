@@ -1816,6 +1816,31 @@ mod tests {
     }
 
     #[test]
+    fn low_ceiling_cancels_slide_immediately() {
+        // A ceiling slab 1.75 m over the floor blocks the 1.0 m
+        // slide capsule: the low-ceiling cancel clears slide timer
+        // and boost this tick (full-map ceiling leaves the
+        // depenetration push with no free candidate, so position
+        // is untouched), ending grounded in Walk, not Sliding.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(IVec3::new(0, 7, 0), IVec3::new(159, 8, 159), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
