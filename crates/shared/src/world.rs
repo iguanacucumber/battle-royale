@@ -193,6 +193,8 @@ pub trait WorldQuery {
     /// cell centre vs its face). No hit within the segment counts as
     /// clear; a zero-length segment is trivially clear. Grapple-range /
     /// distance limiting is the caller's job (check `to - from` first).
+    /// Slack is clamped to 0 for non-positive/non-finite voxel sizes so
+    /// a degenerate mock cannot turn the comparison inside-out.
     fn has_line_of_sight(&self, from: Vec3, to: Vec3) -> bool {
         let delta = to - from;
         let dist = delta.length();
@@ -200,8 +202,9 @@ pub trait WorldQuery {
             return dist == 0.0;
         }
         let vs = self.voxel_size();
+        let slack = if vs.is_finite() && vs > 0.0 { vs } else { 0.0 };
         match self.raycast(from, delta, dist) {
-            Some(hit) => hit.dist >= dist - vs,
+            Some(hit) => hit.dist >= dist - slack,
             None => true,
         }
     }
