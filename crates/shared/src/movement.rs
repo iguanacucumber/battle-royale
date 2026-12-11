@@ -1567,6 +1567,38 @@ mod tests {
     }
 
     #[test]
+    fn hard_speed_cap_scales_unattached_but_not_attached() {
+        // The hard cap (sprint * speed_hard_cap_mult) scales down an
+        // impossible unattached velocity after friction/gravity,
+        // while a grapple-attached body is exempt: at 20 m/s toward
+        // the anchor (no pull accel added at/above pull speed) only
+        // the gentle attached ground friction (rate 0.5) applies.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let cap = cfg.sprint_speed * cfg.speed_hard_cap_mult;
+
+        let mut fast = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        fast.vel = Vec3::new(0.0, 0.0, -20.0);
+        let capped = step(&fast, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert!((hs(&capped) - cap).abs() < 1e-4, "hs {} want {cap}", hs(&capped));
+
+        let mut attached = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        attached.vel = Vec3::new(0.0, 0.0, -20.0);
+        attached.grapple.phase = GrapplePhase::Attached;
+        attached.grapple.anchor = Vec3::new(10.0, 2.62, -10.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+        let exempt = step(&attached, &inp, dt, &w, &cfg);
+        assert_eq!(exempt.grapple.phase, GrapplePhase::Attached);
+        assert!(
+            hs(&exempt) > 19.0 && hs(&exempt) < 20.0,
+            "hs {} want ~19.83 (attached friction only)",
+            hs(&exempt)
+        );
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
