@@ -209,6 +209,51 @@ pub fn build_server_world() -> VoxelGrid {
     shared::voxel::build_active_map()
 }
 
+/// Startup map validation with the default `tools::mapcheck` config.
+/// See `docs/MAP.md` for the rules and the dev-map `BorderOpen` pin.
+pub fn validate_startup_map(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+) -> Vec<tools::mapcheck::MapIssue> {
+    tools::mapcheck::validate_map(
+        grid,
+        spawns,
+        &tools::mapcheck::MapValidationConfig::default(),
+    )
+}
+
+/// Run [`validate_startup_map`] and log the outcome. Warn-only by
+/// design: dev maps intentionally fail `BorderOpen` (jumpable lip,
+/// zone containment), so issues must never abort startup. Returns the
+/// issues for callers/tests that want them.
+pub fn log_startup_map_validation(
+    grid: &VoxelGrid,
+    spawns: &[Vec3],
+) -> Vec<tools::mapcheck::MapIssue> {
+    let issues = validate_startup_map(grid, spawns);
+    let errors = issues
+        .iter()
+        .filter(|i| i.severity == tools::mapcheck::Severity::Error)
+        .count();
+    if issues.is_empty() {
+        eprintln!("[server] map validation: PASS (0 issues)");
+    } else {
+        eprintln!(
+            "[server] map validation: {} error(s), {} warning(s) \
+             (continuing; see docs/MAP.md)",
+            errors,
+            issues.len() - errors
+        );
+        for issue in &issues {
+            eprintln!(
+                "[server] mapcheck {:?} voxel {:?}: {}",
+                issue.kind, issue.voxel, issue.message
+            );
+        }
+    }
+    issues
+}
+
 /// Snap a spawn xz onto the active grid's surface (test map: 1.0 m as
 /// before; procedural plateau: 3.25 m). No surface found -> unchanged.
 /// Zone centre for a grid: the map centre in metres (test map: the
@@ -712,6 +757,12 @@ impl ServerSim {
         cfg.zone_start_radius = if is_large_grid(&world) { 160.0 } else { 40.0 };
         let zone = ZoneState::new(&cfg, zone_centre_for(&world));
         let loot = build_loot_on_grid(&weapons, &world);
+        // Warn-only startup validation (docs/MAP.md): log mapcheck
+        // issues for the 20 snapped join spawns; never abort startup.
+        let startup_spawns: Vec<Vec3> = (0..20)
+            .map(|i| snap_spawn_to_grid(&world, Self::spawn_pos_yaw_impl(&world, i).0))
+            .collect();
+        let _ = log_startup_map_validation(&world, &startup_spawns);
         Self {
             cfg,
             world,
@@ -2747,6 +2798,30 @@ mod tests {
             );
         }
         (sim, ids)
+    }
+
+    #[test]
+    fn startup_validation_flags_only_border_on_fixed_dev_map() {
+        // Fixed dev map (tests run without BR_MAP selection): with all
+        // 20 snapped spiral spawns the default validator must report
+        // the pinned BorderOpen error and no spawn errors (docs/MAP.md).
+        let grid = shared::voxel::build_test_map(shared::TEST_MAP_SEED);
+        let spawns: Vec<Vec3> = (0..20)
+            .map(|i| snap_spawn_to_grid(&grid, spawn_position_for(i).0))
+            .collect();
+        let issues = validate_startup_map(&grid, &spawns);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.kind == tools::mapcheck::MapIssueKind::BorderOpen),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().all(|i| i.kind == tools::mapcheck::MapIssueKind::BorderOpen),
+            "expected only BorderOpen on the fixed dev map: {issues:?}"
+        );
+        // The logging wrapper returns the same verdict.
+        assert_eq!(log_startup_map_validation(&grid, &spawns).len(), issues.len());
     }
 
     fn input(seq: u32) -> PlayerInput {
