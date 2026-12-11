@@ -37,6 +37,7 @@ landed — check the PR list.
 | Chunk helpers | `shared::voxel` / `shared::world` (PR #12) | `chunk_of`, `chunks_for_dims`, `chunk_bounds` (+ clamped variant), chunk voxel iteration, cylinder/sphere fills, counts, and `ground_height_within` for probes deeper than `ground_height`'s 4 m |
 | `.vox` import | `tools::parse_vox` / `parse_vox_file` (lib.rs, e819d82) | First SIZE/XYZI model; typed `VoxError`, never panics. Axis mapping: `grid.x = vox.x`, `grid.y = vox.z`, `grid.z = (size_y − 1) − vox.y` (flip keeps the model unmirrored in a right-handed y-up frame); dims `(size_x, size_z, size_y)`. Palette: RGBA file entry `i` → `palette_rgba[i+1]`, entry 255 padding dropped, index 0 unused |
 | Mesher | client `render.rs` | Greedy per-chunk meshing with baked AO exists upstream |
+| Chunk streaming/LOD | client `chunk_stream.rs` (PR #76/#95) | Camera-relative spawn/despawn with load/unload hysteresis, `VisibilityRange` LOD bands following the quality preset view distance; adopts upstream Startup chunk entities by name, no duplicate geometry |
 | Downloaded assets | `assets/MANIFEST.csv`, `docs/ASSETS_DOWNLOADED.md` (a7916d6) | CC0 voxel kit et al. are downloaded with a manifest; workflow in `docs/TOOLS.md` |
 
 An absorbed Agent-5 `.vox` importer (branch `feat/map-vox-import`,
