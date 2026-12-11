@@ -389,12 +389,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
                 if dist == 0.0 || dist > cfg.grapple_range_m {
                     continue;
                 }
-                let reachable = match grid.raycast(eye, to, dist) {
-                    Some(hit) => {
-                        hit.voxel == *a || hit.dist >= dist - shared::voxel::VOXEL_SIZE
-                    }
-                    None => false,
-                };
+                let reachable = grid.has_line_of_sight(eye, target);
                 if reachable {
                     count += 1;
                 }
