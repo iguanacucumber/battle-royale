@@ -1763,6 +1763,33 @@ mod tests {
     }
 
     #[test]
+    fn grounded_aligned_overspeed_decays_at_momentum_rate() {
+        // Grounded, wish-aligned overspeed (8 m/s toward a 7 m/s
+        // sprint target, under the hard cap) decays at
+        // MOMENTUM_DECAY_RATE (1.2), not GROUND_ACCEL_RATE (10):
+        // one tick closes only the small exponential fraction.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -8.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        let blend = 1.0 - (-1.2 * dt).exp();
+        let want_z = -8.0 + (8.0 - cfg.sprint_speed) * blend;
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sprint);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
