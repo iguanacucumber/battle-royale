@@ -3631,6 +3631,31 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_z_push_zeroes_velocity_toward_wall() {
+        // Z-axis complement of the into-wall zeroing pin: moving
+        // into the south wall face, depenetration pushes straight
+        // back to face+radius and zeroes vel.z this tick.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(36, 4, 32), IVec3::new(43, 11, 39), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.2), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -2.0);
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert!(
+            (out.pos.z - 10.4).abs() < 1e-4,
+            "pos.z {} want 10.4",
+            out.pos.z
+        );
+        assert_eq!(out.pos.x, 10.0);
+        assert_eq!(out.pos.y, 1.0);
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn depenetrate_no_free_candidate_leaves_position() {
         // Full-map ceiling overhead: every depenetration push
         // candidate lands in a solid (down into floor, sideways
