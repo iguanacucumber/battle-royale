@@ -1946,6 +1946,38 @@ mod tests {
     }
 
     #[test]
+    fn slide_slope_accel_one_tick_uphill() {
+        // Uphill mirror: ground 1 m ahead is 1.0 m higher, drop is
+        // -1.0, slope accel is negative and decelerates beyond
+        // linear friction for one tick, still Sliding grounded.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(64, 24, 200));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(63, 7, 36), 1); // top 2.0 m ahead
+        w.fill_box(IVec3::new(0, 0, 37), IVec3::new(63, 3, 199), 1); // top 1.0 m here
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        let drop = -1.0f32;
+        let sin = drop / (1.0 + drop * drop).sqrt();
+        let accel = (cfg.gravity * sin).clamp(-20.0, 20.0);
+        let want_speed = (7.0 - 1.5 * dt) + accel * dt;
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - (-want_speed)).abs() < 1e-4,
+            "vel.z {} want {}",
+            out.vel.z,
+            -want_speed
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sliding);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
