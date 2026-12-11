@@ -1291,6 +1291,14 @@ mod tests {
             VoxelGrid::world_to_voxel(Vec3::new(1e30, -1e30, 0.0)),
             IVec3::new(i32::MAX, i32::MIN, 0)
         );
+        // Non-finite inputs follow Rust float->int cast semantics:
+        // NaN -> 0, +inf -> i32::MAX, -inf -> i32::MIN. Callers that
+        // accept untrusted positions validate finiteness beforehand
+        // (validators/protocol do); this pins the conversion itself.
+        assert_eq!(
+            VoxelGrid::world_to_voxel(Vec3::new(f32::NAN, f32::INFINITY, f32::NEG_INFINITY)),
+            IVec3::new(0, i32::MAX, i32::MIN)
+        );
     }
 
     #[test]
