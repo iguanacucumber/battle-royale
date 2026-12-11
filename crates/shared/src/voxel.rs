@@ -1284,6 +1284,13 @@ mod tests {
             VoxelGrid::world_to_voxel(Vec3::new(0.24, 0.24, 0.24)),
             IVec3::ZERO
         );
+        // Absurd finite magnitudes saturate (Rust float->int cast) to
+        // i32 bounds instead of wrapping/panicking; callers validate
+        // the resulting cell against grid dims as usual.
+        assert_eq!(
+            VoxelGrid::world_to_voxel(Vec3::new(1e30, -1e30, 0.0)),
+            IVec3::new(i32::MAX, i32::MIN, 0)
+        );
     }
 
     #[test]
