@@ -2475,6 +2475,38 @@ mod tests {
     }
 
     #[test]
+    fn mantle_trigger_requires_wish_facing_wall() {
+        // best_dot gate: wish must face the wall appreciably
+        // (dot(normal, wish_dir) > 0.3). A mostly-strafe wish
+        // (dot approx 0.11) contacts the ledge face but never
+        // mantles; full forward wish on the same approach does.
+        let cfg = Config::default();
+        let run = |move_vec: Vec2| {
+            let mut w = VoxelGrid::empty(IVec3::new(80, 20, 80));
+            w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+            w.fill_box(IVec3::new(36, 4, 24), IVec3::new(43, 9, 31), 5);
+            let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 8.6), 0.0, &cfg);
+            s.vel = Vec3::new(-3.0, 0.0, -4.0);
+            let mut saw_mantling = false;
+            for i in 0..60u32 {
+                let mut inp = PlayerInput::neutral(i);
+                inp.move_vec = move_vec;
+                s = step(&s, &inp, cfg.tick_dt(), &w, &cfg);
+                if s.move_state == MoveState::Mantling {
+                    saw_mantling = true;
+                }
+            }
+            (s, saw_mantling)
+        };
+        let (low, low_mantled) = run(Vec2::new(1.0, 0.11));
+        assert!(!low_mantled, "strafe-dominant wish must not trigger a mantle");
+        assert!(low.grounded);
+
+        let (_high, high_mantled) = run(Vec2::new(0.0, 1.0));
+        assert!(high_mantled, "forward wish must trigger a mantle on contact");
+    }
+
+    #[test]
     fn grapple_los_blocked_by_wall_cancels_pull() {
         // Attached with the anchor across a wall from the eye
         // (eye in free space): the LOS term cancels the pull into
