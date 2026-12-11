@@ -225,6 +225,16 @@ impl VoxelGrid {
             .collect()
     }
 
+    /// Per-palette-id voxel counts (index 0 = empty cells included, so
+    /// the entries sum to `voxels.len()` on well-formed grids).
+    pub fn palette_counts(&self) -> [u32; 256] {
+        let mut counts = [0u32; 256];
+        for &v in &self.voxels {
+            counts[v as usize] += 1;
+        }
+        counts
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -741,6 +751,22 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn palette_counts_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        let counts = g.palette_counts();
+        assert_eq!(counts[0], 64);
+        assert_eq!(counts.iter().sum::<u32>(), 64);
+        g.set(IVec3::new(0, 0, 0), 7);
+        g.set(IVec3::new(1, 0, 0), 7);
+        g.set(IVec3::new(2, 0, 0), 255);
+        let counts = g.palette_counts();
+        assert_eq!(counts[7], 2);
+        assert_eq!(counts[255], 1);
+        assert_eq!(counts[0], 61);
+        assert_eq!(counts.iter().sum::<u32>(), 64);
     }
 
     #[test]

@@ -261,14 +261,11 @@ pub struct VoxStats {
 }
 
 pub fn vox_stats(import: &VoxImport) -> VoxStats {
-    let mut palette_counts = [0u32; 256];
-    let mut voxel_count = 0u64;
-    for &p in &import.grid.voxels {
-        if p != 0 {
-            palette_counts[p as usize] += 1;
-            voxel_count += 1;
-        }
-    }
+    // Shared counts include index 0 (empty cells); the VoxStats
+    // contract keeps palette_counts[0] at 0, so zero it after delegating.
+    let mut palette_counts = import.grid.palette_counts();
+    palette_counts[0] = 0;
+    let voxel_count: u64 = palette_counts.iter().sum::<u32>() as u64;
     VoxStats {
         dims: import.grid.dims,
         voxel_count,
