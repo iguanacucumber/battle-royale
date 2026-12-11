@@ -64,7 +64,34 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   `crates/client/src/chunk_stream.rs` (tools cannot import the client
   crate) driven along a centre-row camera path (chunk x across the
   map at the world-centre y/z chunk, camera at the camera-chunk
-  centre), one path step per throttled 0.25 s pass. Per step it
+  centre), one path step per throttled 0.25 s pass.
+  `--stream-sim-path circle|straight` (also `=value` form; implies
+  `--stream-sim`, usable with `--json` and with `all` — both kinds
+  loop; unknown/missing value is a usage error, exit 2) selects the
+  camera path. Absent, the default straight centre-row output is
+  byte-identical (text, JSON, footers) to before. `circle` is a
+  deterministic closed loop of `ceil(2*pi*R)` steps at 1-chunk arc
+  spacing (`angle = step / R`, offset `(round(cos*R),
+  round(sin*R))`, clamped to chunk bounds; consecutive steps differ
+  by at most 1 chunk per axis, last step equal/adjacent to the
+  first) around the chunk-grid XZ midpoint at the straight path's
+  centre-row y, with
+  `R = min(load_radius_chunks, (min(chunks_x, chunks_z)-1)/2)` where
+  `load_radius_chunks` is the mirrored config's (19 at Low 150 m) —
+  no separate magic radius. Grids with a chunk axis of ≤2 degenerate
+  to a single centre step. The JSON steps array is unchanged; the
+  summary gains a first `"path": "circle"` key (`"straight"` when
+  the flag is given explicitly; absent straight omits the key).
+  First `large400` circle smoke: 120 steps (R=19), peak managed
+  1852 (926 columns; straight 2474/1237), peak decimated 1012
+  (1496), churn 11376 (6416) plus 9912 category changes, final
+  managed 1688 vs step-0 1538 — equality is *not* expected: chunks
+  loaded en route still inside the unload radius at the final
+  camera sit in the hysteresis band and are retained (final ≥
+  initial is the provable invariant). Nonempty-aware circle peaks:
+  managed 996 / visible 923 / decimated 551, churn 6278, final
+  managed 920 (straight: 1297 / 1156 / 789, churn 3402, final 764).
+  Per step it
   reports managed/decimated counts plus spawned/despawned events
   (load within radius 19, unload strictly beyond 21 at the Low
   150 m defaults, LOD [50, 100, 150] m; decimated = Far+Beyond per
