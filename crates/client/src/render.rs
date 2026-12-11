@@ -35,6 +35,15 @@
 //! `MainPassResolutionOverride` with the TAA resolve as the temporal
 //! upscaler (see `apply_preset_side_effects`). TAA history reset is
 //! internal to Bevy (`TemporalAntiAliasing::reset`, auto-cleared).
+//!
+//! Post (graphics #4, applied in `apply_quality_to_cameras`): plan rule
+//! Low/Medium = no optional post FX, High = Bloom only (HDR-thresholded,
+//! see `bloom_for_preset`) plus a subtle built-in vignette; CAS strength
+//! scales with render-scale (`cas_strength_for_render_scale`, F4 opt-in,
+//! default off); X1's tonemapping/exposure pin (TonyMcMapface, EV100
+//! 9.7) is kept as-is and built on with 1.10 post-saturation grading
+//! (same pass, no extra cost). `BR_PRESET=low|medium|high` forces the
+//! preset for screenshot/bench captures, `BR_AA=` still overrides AA.
 
 use std::sync::Arc;
 
@@ -43,18 +52,19 @@ use bevy::anti_alias::fxaa::Fxaa;
 use bevy::anti_alias::smaa::Smaa;
 use bevy::anti_alias::taa::TemporalAntiAliasing;
 use bevy::asset::RenderAssetUsages;
-use bevy::camera::Exposure;
-use bevy::camera::MainPassResolutionOverride;
+use bevy::camera::{ClearColorConfig, Exposure, MainPassResolutionOverride};
 use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap, GlobalAmbientLight};
 use bevy::log::{info, warn};
 use bevy::mesh::Indices;
 use bevy::pbr::wireframe::{WireframeConfig, WireframePlugin};
+use bevy::post_process::bloom::{Bloom, BloomCompositeMode, BloomPrefilter};
+use bevy::post_process::effect_stack::Vignette;
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 use bevy::render::render_resource::PrimitiveTopology;
 use bevy::render::renderer::RenderAdapterInfo;
-use bevy::render::view::Tonemapping;
+use bevy::render::view::{ColorGrading, Tonemapping};
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
@@ -301,6 +311,76 @@ pub fn default_aa_for_preset(p: QualityPreset) -> AaMode {
         QualityPreset::Low => AaMode::Smaa,
         QualityPreset::Medium | QualityPreset::High => AaMode::Taa,
     }
+}
+
+/// Post-processing per preset (graphics #4; plan post-FX rule: Low/Medium
+/// get NO optional post FX, High gets Bloom only, plus the subtle built-in
+/// vignette below on High). Tonemapping/exposure are NOT optional post FX:
+/// X1 (#16) already pins TonyMcMapface + EV100 9.7 in
+/// `apply_quality_to_cameras` on every preset (no extra pass) — this module
+/// builds on that pin and only adds the saturation grading below.
+///
+/// Bloom (High only): HDR-thresholded so sunlit diffuse voxels and sky do
+/// not glow. Threshold is in pre-tonemap HDR units (exposure-scaled
+/// lighting, see bevy_pbr `pbr_functions.wesl`); sunlit snow/white top
+/// faces sit around ~1-2, so 2.0 keeps ordinary terrain out and only
+/// genuine HDR emitters (muzzle flash, tracers, emissive markers) bloom.
+/// Additive composite is required by Bevy docs when a prefilter is used.
+/// Low-frequency boost is cut from `Bloom::NATURAL`'s 0.7 to shrink the
+/// wide halo that would otherwise wash the sky.
+pub fn bloom_for_preset(p: QualityPreset) -> Option<Bloom> {
+    match p {
+        QualityPreset::High => Some(Bloom {
+            intensity: 0.10,
+            low_frequency_boost: 0.35,
+            low_frequency_boost_curvature: 0.7,
+            high_pass_frequency: 1.0,
+            prefilter: BloomPrefilter {
+                threshold: 2.0,
+                threshold_softness: 0.25,
+            },
+            composite_mode: BloomCompositeMode::Additive,
+            max_mip_dimension: 512,
+            scale: Vec2::ONE,
+        }),
+        QualityPreset::Low | QualityPreset::Medium => None,
+    }
+}
+
+/// Subtle vignette, High only (same gate as bloom). `Vignette` is the
+/// built-in effect-stack component in bevy_post_process 0.20.1
+/// (`effect_stack/vignette.rs`): one fullscreen pass in
+/// `Core3dSystems::PostProcess` after bloom, before tonemapping, skipped
+/// entirely when the component is absent — so Low/Medium pay nothing.
+/// Intensity 0.20 / radius 0.90 keeps corners barely shaded; Bevy's
+/// default (1.0 / 0.75) would blacken them.
+pub fn vignette_for_preset(p: QualityPreset) -> Option<Vignette> {
+    match p {
+        QualityPreset::High => Some(Vignette {
+            intensity: 0.20,
+            radius: 0.90,
+            smoothness: 1.5,
+            ..default()
+        }),
+        QualityPreset::Low | QualityPreset::Medium => None,
+    }
+}
+
+/// Post-tonemap saturation boost countering TonyMcMapface's bright-end
+/// desaturation on the (typically dimmer/washed) integrated-GPU displays
+/// that land on Low. Applied inside the existing tonemapping pass via
+/// `ColorGrading.global.post_saturation` — no extra pass on any preset.
+/// Uniform across presets so F2 preset cycling does not pop saturation.
+pub const POST_SATURATION: f32 = 1.10;
+
+/// CAS sharpening strength tied to render scale: upscaling blur grows as
+/// scale drops, so compensation should too. 0.70 -> 0.72 (strong),
+/// 0.85 -> 0.36 (moderate), 1.00 -> 0.0 (off: no upscale blur to undo,
+/// and CAS extraction also skips strength 0). Only applies when the user
+/// enables CAS (F4, default off — see `QualitySettings::cas_enabled`), so
+/// Low's default frame cost is unchanged.
+pub fn cas_strength_for_render_scale(render_scale: f32) -> f32 {
+    ((1.0 - render_scale.clamp(0.5, 1.0)) * 2.4).clamp(0.0, 0.85)
 }
 
 pub fn next_preset(p: QualityPreset) -> QualityPreset {
@@ -1465,11 +1545,23 @@ fn probe_adapter(mut settings: ResMut<QualitySettings>, adapter: Option<Res<Rend
     }
     if let Some(info) = adapter {
         let kind = format!("{:?}", info.device_type);
-        let preset = match kind.as_str() {
+        let mut preset = match kind.as_str() {
             "DiscreteGpu" => QualityPreset::High,
             "IntegratedGpu" | "Cpu" | "VirtualGpu" => QualityPreset::Low,
             _ => QualityPreset::Medium,
         };
+        // BR_PRESET=low|medium|high overrides the adapter-derived preset
+        // (screenshot/bench forcing, e.g. High bloom capture on an
+        // integrated-GPU dev box that would otherwise probe Low).
+        // BR_AA below still wins over the preset's default AA mode.
+        if let Ok(v) = std::env::var("BR_PRESET") {
+            preset = match v.to_ascii_lowercase().as_str() {
+                "low" => QualityPreset::Low,
+                "high" => QualityPreset::High,
+                "medium" => QualityPreset::Medium,
+                _ => preset,
+            };
+        }
         settings.preset = preset;
         settings.aa_mode = default_aa_for_preset(preset);
         // BR_AA=fsr1|smaa|taa|fxaa|off overrides the preset default
@@ -1530,8 +1622,10 @@ fn handle_keys(
     if keys.just_pressed(KeyCode::F4) {
         settings.cas_enabled = !settings.cas_enabled;
         info!(
-            "CAS sharpening -> {}",
-            if settings.cas_enabled { "on" } else { "off" }
+            "CAS sharpening -> {} (strength {:.2} at render_scale {:.2})",
+            if settings.cas_enabled { "on" } else { "off" },
+            cas_strength_for_render_scale(settings.render_scale),
+            settings.render_scale
         );
     }
     if keys.just_pressed(KeyCode::F5) {
@@ -1700,14 +1794,35 @@ fn apply_quality_to_cameras(
             Option<&mut ContrastAdaptiveSharpening>,
             Option<&mut Exposure>,
             Option<&mut Tonemapping>,
+            Option<&mut ColorGrading>,
+            Option<&Bloom>,
+            Option<&Vignette>,
+            Option<&Camera>,
         ),
         With<Camera3d>,
     >,
 ) {
     let table = settings.table();
     let fog = settings.fog_falloff();
-    for (entity, msaa, projection, fog_q, fxaa, smaa, taa, fsr1, cas, exposure, tonemapping) in
-        cameras.iter_mut()
+    let cas_strength = cas_strength_for_render_scale(settings.render_scale);
+    let cas_effective = settings.cas_enabled && cas_strength > 0.0;
+    for (
+        entity,
+        msaa,
+        projection,
+        fog_q,
+        fxaa,
+        smaa,
+        taa,
+        fsr1,
+        cas,
+        exposure,
+        tonemapping,
+        grading_q,
+        bloom_q,
+        vignette_q,
+        camera_q,
+    ) in cameras.iter_mut()
     {
         if let Some(mut m) = msaa {
             if *m != Msaa::Off {
@@ -1801,17 +1916,89 @@ fn apply_quality_to_cameras(
 
         match cas {
             Some(mut c) => {
-                if c.enabled != settings.cas_enabled {
-                    c.enabled = settings.cas_enabled;
+                if c.enabled != cas_effective {
+                    c.enabled = cas_effective;
+                }
+                if (c.sharpening_strength - cas_strength).abs() > f32::EPSILON {
+                    c.sharpening_strength = cas_strength;
+                }
+                if c.denoise {
+                    c.denoise = false;
                 }
             }
             None => {
                 commands.entity(entity).insert(ContrastAdaptiveSharpening {
-                    enabled: settings.cas_enabled,
-                    sharpening_strength: 0.6,
+                    enabled: cas_effective,
+                    sharpening_strength: cas_strength,
                     denoise: false,
                 });
             }
+        }
+
+        // Grading builds on X1's tonemapping/exposure pin above:
+        // ColorGrading is a required Camera3d component applied inside
+        // that same tonemapping pass (no extra pass on any preset).
+        match grading_q {
+            Some(mut g) => {
+                if (g.global.post_saturation - POST_SATURATION).abs() > f32::EPSILON {
+                    g.global.post_saturation = POST_SATURATION;
+                }
+            }
+            None => {
+                let mut g = ColorGrading::default();
+                g.global.post_saturation = POST_SATURATION;
+                commands.entity(entity).insert(g);
+            }
+        }
+
+        // Bloom/vignette (High only, world cameras only). Overlay
+        // cameras with no clear colour (the viewmodel camera) are
+        // excluded: a second bloom/vignette pass over the viewmodel
+        // would double-apply the effect and waste a mip chain.
+        let is_overlay = camera_q.is_some_and(|c| matches!(c.clear_color, ClearColorConfig::None));
+        let want_bloom = if is_overlay {
+            None
+        } else {
+            bloom_for_preset(settings.preset)
+        };
+        match (want_bloom, bloom_q) {
+            (Some(want), Some(existing)) => {
+                let stale = (existing.intensity - want.intensity).abs() > f32::EPSILON
+                    || (existing.prefilter.threshold - want.prefilter.threshold).abs()
+                        > f32::EPSILON
+                    || existing.composite_mode != want.composite_mode;
+                if stale {
+                    commands.entity(entity).insert(want);
+                }
+            }
+            (Some(want), None) => {
+                commands.entity(entity).insert(want);
+            }
+            (None, Some(_)) => {
+                commands.entity(entity).remove::<Bloom>();
+            }
+            (None, None) => {}
+        }
+        let want_vignette = if is_overlay {
+            None
+        } else {
+            vignette_for_preset(settings.preset)
+        };
+        match (want_vignette, vignette_q) {
+            (Some(want), Some(existing)) => {
+                if (existing.intensity - want.intensity).abs() > f32::EPSILON
+                    || (existing.radius - want.radius).abs() > f32::EPSILON
+                {
+                    commands.entity(entity).insert(want);
+                }
+            }
+            (Some(want), None) => {
+                commands.entity(entity).insert(want);
+            }
+            (None, Some(_)) => {
+                commands.entity(entity).remove::<Vignette>();
+            }
+            (None, None) => {}
         }
     }
 }
@@ -2026,6 +2213,45 @@ mod tests {
         s.preset = QualityPreset::High;
         s.fog_density_idx = 0;
         assert_eq!(linear(s.fog_falloff()), (140.0, 340.0));
+    }
+
+    #[test]
+    fn post_fx_gated_to_high_preset() {
+        // Plan post-FX rule: Low/Medium get no optional post FX.
+        assert!(bloom_for_preset(QualityPreset::Low).is_none());
+        assert!(bloom_for_preset(QualityPreset::Medium).is_none());
+        assert!(vignette_for_preset(QualityPreset::Low).is_none());
+        assert!(vignette_for_preset(QualityPreset::Medium).is_none());
+        let bloom = bloom_for_preset(QualityPreset::High).expect("High bloom");
+        assert!(bloom.intensity > 0.0 && bloom.intensity <= 0.15);
+        // HDR threshold above sunlit diffuse voxels/sky (~1-2 HDR units).
+        assert!(bloom.prefilter.threshold >= 1.5);
+        assert_eq!(bloom.composite_mode, BloomCompositeMode::Additive);
+        let vig = vignette_for_preset(QualityPreset::High).expect("High vignette");
+        assert!(vig.intensity > 0.0 && vig.intensity <= 0.25);
+        assert!(vig.radius >= 0.85);
+    }
+
+    #[test]
+    fn cas_strength_tied_to_render_scale() {
+        let s070 = cas_strength_for_render_scale(0.70);
+        let s085 = cas_strength_for_render_scale(0.85);
+        let s100 = cas_strength_for_render_scale(1.0);
+        assert!((s070 - 0.72).abs() < 1e-5, "0.70 -> {s070}");
+        assert!((s085 - 0.36).abs() < 1e-5, "0.85 -> {s085}");
+        assert_eq!(s100, 0.0, "native res: CAS off");
+        assert!(s070 > s085 && s085 > s100);
+        // Clamped outside the preset range.
+        assert_eq!(cas_strength_for_render_scale(2.0), 0.0);
+        assert!(cas_strength_for_render_scale(0.1) <= 0.85);
+    }
+
+    #[test]
+    fn saturation_builds_on_x1_tonemapping_pin() {
+        // X1 (#16) pin kept untouched: EV100 9.7 on every preset.
+        assert_eq!(EXPOSURE_EV100, 9.7);
+        assert_eq!(EXPOSURE_EV100, Exposure::EV100_BLENDER);
+        assert!(POST_SATURATION > 1.0 && POST_SATURATION <= 1.15);
     }
 
     #[test]
