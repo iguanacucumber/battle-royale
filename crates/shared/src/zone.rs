@@ -613,6 +613,42 @@ mod tests {
     }
 
     #[test]
+    fn stage15_shrink_settles_to_target_then_holds() {
+        // Stage-15 settled plateau at the floor (cf. stage-13
+        // settle/hold and stage-14 pinned-at-floor midpoint):
+        // stage 15 starts at 1350 s (15 * 90 s interval), so its
+        // nominal settle point is 1350 + 45 = 1395 s (shrink window
+        // is interval * 0.5) and stage 16 starts at 1440 s. Target
+        // is max(200 * 0.75^15, 5) = 5.0 exactly, and prev_radius
+        // is likewise floored: max(200 * 0.75^14, 5) = 5.0, since
+        // both apply `.max(cfg.zone_end_radius)`. After stage 13
+        // settles at 5.0, `current_radius == target_radius == 5.0`,
+        // so the `current > target` guard is false and
+        // shrink_progress stays at its 0.0 reset on stage advance
+        // instead of accumulating to the 1.0 clamp seen at
+        // geometric (unfloored) stages. Exact equality is
+        // therefore sound: no f32 accumulation happens once the
+        // guard stops progress, mirroring the stage-14 midpoint.
+        // `run` ticks `(secs / dt) as u64` times: 1395 s is 83700
+        // ticks, and a further 30 s (1800 ticks) reaches t=1425,
+        // before stage 16 at 1440 s.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 1395.0);
+        assert_eq!(z.stage, 15);
+        assert_eq!(z.target_radius, cfg.zone_end_radius);
+        assert_eq!(z.shrink_progress, 0.0);
+        assert_eq!(z.current_radius, cfg.zone_end_radius);
+        assert_eq!(z.damage_per_second(&cfg), 80.0); // 5 * (1 + 15)
+        let settled = z.current_radius;
+        run(&mut z, &cfg, 30.0); // t=1425, before stage 16 at 1440 s
+        assert_eq!(z.stage, 15);
+        assert_eq!(z.shrink_progress, 0.0);
+        assert_eq!(z.current_radius, settled);
+        assert_eq!(z.damage_per_second(&cfg), 80.0); // 5 * (1 + 15)
+    }
+
+    #[test]
     fn stage9_mid_shrink_radius_is_linear_midpoint() {
         // Stage-9 midpoint (t = 810 + 22.5 s): prev_radius is
         // 200 * 0.75^8 = 20.0225830078125, target is 200 * 0.75^9 =
