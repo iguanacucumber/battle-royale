@@ -188,6 +188,24 @@ pub trait WorldQuery {
         None
     }
 
+    /// True when nothing solid blocks the straight segment `from -> to`
+    /// before reaching `to` (within one voxel of slack, for targets at a
+    /// cell centre vs its face). No hit within the segment counts as
+    /// clear; a zero-length segment is trivially clear. Grapple-range /
+    /// distance limiting is the caller's job (check `to - from` first).
+    fn has_line_of_sight(&self, from: Vec3, to: Vec3) -> bool {
+        let delta = to - from;
+        let dist = delta.length();
+        if dist == 0.0 || !dist.is_finite() {
+            return dist == 0.0;
+        }
+        let vs = self.voxel_size();
+        match self.raycast(from, delta, dist) {
+            Some(hit) => hit.dist >= dist - vs,
+            None => true,
+        }
+    }
+
     /// World size of one voxel cell in metres. Grids override; mocks default
     /// to the plan's 0.25 m world voxel.
     fn voxel_size(&self) -> f32 {
@@ -291,6 +309,22 @@ mod tests {
         )
     }
     const VOXEL: f32 = 0.25;
+
+    #[test]
+    fn line_of_sight_clear_blocked_and_degenerate() {
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let far = cell_centre(IVec3::new(30, 20, 20));
+        let mut w = world();
+        assert!(w.has_line_of_sight(origin, far));
+        assert!(w.has_line_of_sight(origin, origin));
+        assert!(!w.has_line_of_sight(origin, Vec3::NAN));
+        // Wall voxel midway blocks the far point...
+        w.set(IVec3::new(24, 20, 20), 1);
+        assert!(!w.has_line_of_sight(origin, far));
+        // ...but the wall cell centre itself is reachable (face hit is
+        // within one voxel of the centre distance).
+        assert!(w.has_line_of_sight(origin, cell_centre(IVec3::new(24, 20, 20))));
+    }
 
     #[test]
     fn axis_rays_hit_with_correct_voxel_dist_and_normal() {
