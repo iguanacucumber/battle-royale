@@ -347,6 +347,9 @@ mod tests {
         let mut inside = world();
         inside.set(IVec3::new(20, 20, 20), 1);
         assert!(!inside.has_line_of_sight(origin, cell_centre(IVec3::new(30, 20, 20))));
+        // Zero-length segment inside the solid is trivially clear
+        // (early return before any raycast).
+        assert!(inside.has_line_of_sight(origin, origin));
     }
 
     #[test]
