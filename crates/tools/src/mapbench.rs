@@ -348,10 +348,14 @@ pub struct MapBenchStats {
 /// Compute every stat for `grid` (BRMP encode included; generation time
 /// is measured separately by [`build_map`]).
 pub fn compute_stats(grid: &VoxelGrid) -> MapBenchStats {
-    let chunks = per_chunk_stats(grid);
+    // Totals come from the shared early-exit/fast counters rather than
+    // building full per-chunk stats (identical results on well-formed
+    // grids: per-chunk exposed faces sum to the whole-grid count, and
+    // nonempty chunks are exactly the chunks per_chunk_stats keeps).
     let chunks_dims = VoxelGrid::chunks_for_dims(grid.dims);
     let nonempty_voxels = grid.solid_count() as u64;
-    let exposed_faces: u64 = chunks.iter().map(|c| c.exposed_faces).sum();
+    let exposed_faces = grid.exposed_face_count();
+    let nonempty_chunks = grid.nonempty_chunk_count();
     let voxel_bytes = grid.voxels.len() * std::mem::size_of::<u8>();
     let no_grapple_bytes = grid.no_grapple.len() * std::mem::size_of::<bool>();
     MapBenchStats {
@@ -364,10 +368,10 @@ pub fn compute_stats(grid: &VoxelGrid) -> MapBenchStats {
             * (chunks_dims.y.max(0) as u64)
             * (chunks_dims.z.max(0) as u64),
         chunks_dims,
-        nonempty_chunks: chunks.len() as u64,
+        nonempty_chunks,
         exposed_faces,
         naive_tris: exposed_faces * 2,
-        est_draw_calls: chunks.len() as u64,
+        est_draw_calls: nonempty_chunks,
         brmp_bytes: brmp_encoded_size(grid),
         grid_memory_bytes: voxel_bytes + no_grapple_bytes,
         voxel_bytes,
@@ -785,6 +789,26 @@ mod tests {
         let report = render_report(MapKind::Procedural, &built.source, &stats, built.generation);
         assert!(report.contains("generate_test_map"), "{report}");
         assert!(report.contains("remap_mapgen_grid"), "{report}");
+    }
+
+    #[test]
+    fn compute_stats_matches_per_chunk_sums() {
+        // Border-straddling solids: fast whole-grid counters must agree
+        // with the per-chunk aggregation they replaced.
+        let g = grid_with(
+            IVec3::new(64, 4, 4),
+            &[IVec3::new(31, 1, 1), IVec3::new(32, 1, 1)],
+        );
+        let stats = compute_stats(&g);
+        let per_chunk = per_chunk_stats(&g);
+        assert_eq!(stats.nonempty_chunks, per_chunk.len() as u64);
+        assert_eq!(stats.est_draw_calls, stats.nonempty_chunks);
+        assert_eq!(
+            stats.exposed_faces,
+            per_chunk.iter().map(|c| c.exposed_faces).sum::<u64>()
+        );
+        assert_eq!(stats.exposed_faces, 10);
+        assert_eq!(stats.nonempty_voxels, 2);
     }
 
     #[test]
