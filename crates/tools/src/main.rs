@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use tools::mapbench;
 use tools::mapcheck;
 use tools::{builtin_replay_scenario, parse_vox_file, replay_digest, vox_stats};
 
@@ -13,6 +14,7 @@ const HELP: &str = "\
 battle-royale tools
   vox <file.vox> [out.dump] import a MagicaVoxel .vox model, print stats (+ optional dump for mapcheck)
   mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
+  mapbench [active|fixed|procedural] headless map stats: dims/faces/draw-call est/BRMP size (default active, honors BR_MAP)
   replay --selftest    run the built-in replay scenario, print its digest
   credits [MANIFEST]   print credits grouped by license (default assets/MANIFEST.csv)
   bots                 headless server+bots harness (server crate, see crates/server)
@@ -35,6 +37,7 @@ fn main() -> ExitCode {
             args.get(4).is_some(),
         ),
         Some("mapcheck") => cmd_mapcheck(&args[2..]),
+        Some("mapbench") => cmd_mapbench(&args[2..]),
         Some("replay") => cmd_replay(&args[2..]),
         Some("credits") => cmd_credits(args.get(2)),
         Some(other) => {
@@ -42,6 +45,11 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn cmd_mapbench(args: &[String]) -> ExitCode {
+    // run_cli returns 0 (ok) or 2 (usage).
+    ExitCode::from(mapbench::run_cli(args) as u8)
 }
 
 fn cmd_mapcheck(args: &[String]) -> ExitCode {
