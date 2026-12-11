@@ -1649,6 +1649,20 @@ mod tests {
     }
 
     #[test]
+    fn loot_pickup_result_ok_exact_bytes() {
+        // Reliable(LootPickupResult) loot 300 ok true reason "x":
+        // tags + varint 300 + true + len 1 + 'x' = eight bytes.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::LootPickupResult {
+            loot_id: 300,
+            ok: true,
+            reason: "x".to_string(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 16, 0xAC, 0x02, 1, 1, 120]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
