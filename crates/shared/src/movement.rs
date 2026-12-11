@@ -1688,6 +1688,30 @@ mod tests {
     }
 
     #[test]
+    fn ground_accel_one_tick_moves_toward_sprint_target() {
+        // Grounded exponential approach: from standstill, one sprint
+        // tick closes (1 - exp(-GROUND_ACCEL_RATE*dt)) of the gap to
+        // the sprint-speed wish target along facing (-Z at yaw 0).
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        let want_z = -cfg.sprint_speed * (1.0 - (-10.0 * dt).exp());
+        assert_eq!(out.vel.x, 0.0);
+        assert!(
+            (out.vel.z - want_z).abs() < 1e-4,
+            "vel.z {} want {want_z}",
+            out.vel.z
+        );
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Sprint);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
