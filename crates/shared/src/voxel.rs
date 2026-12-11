@@ -242,16 +242,12 @@ impl VoxelGrid {
     }
 
     /// Sorted distinct non-zero palette ids actually used by this grid.
+    /// Delegates to [`VoxelGrid::palette_counts`] (non-zero entries).
     pub fn used_palette_ids(&self) -> Vec<u8> {
-        let mut seen = [false; 256];
-        for &v in &self.voxels {
-            if v != 0 {
-                seen[v as usize] = true;
-            }
-        }
-        seen.iter()
+        self.palette_counts()
+            .iter()
             .enumerate()
-            .filter(|&(_, &s)| s)
+            .filter(|&(i, &c)| i != 0 && c > 0)
             .map(|(i, _)| i as u8)
             .collect()
     }
