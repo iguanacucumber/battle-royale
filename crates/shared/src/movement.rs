@@ -1704,6 +1704,34 @@ mod tests {
     }
 
     #[test]
+    fn mantle_creep_speed_with_forward_wish() {
+        // Far below the ledge top (rise 1.0 m > 0.03 m), scripted
+        // mantle horizontal speed is MANTLE_CREEP_SPEED (0.6) along
+        // the wish direction; vel.y remains rise/remaining.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.move_state = MoveState::Mantling;
+        s.slide_timer = 0.3;
+        s.slide_boost_speed = 2.0;
+        let mut inp = PlayerInput::neutral(1);
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, -0.6);
+        assert!(
+            (out.vel.y - (1.0 / (0.3 - dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            1.0 / (0.3 - dt)
+        );
+        assert!((out.slide_timer - (0.3 - dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Mantling);
+    }
+
+    #[test]
     fn water_drag_and_sink_one_tick() {
         // Submerged with no input: horizontal speed decays by the
         // water drag factor exp(-1.1*dt) and gravity is the buoyant
