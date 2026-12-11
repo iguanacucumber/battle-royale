@@ -1843,6 +1843,79 @@ mod tests {
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
     }
 
+    // Exact-object pins for `issues_to_json`: the emitter is hand-rolled
+    // (no serde_json dependency; see docs/DECISIONS.md) with documented
+    // fixed field order, so full-string equality pins the parsed JSON
+    // object, key order, and null-vs-absent optionals at once.
+    #[test]
+    fn issues_to_json_exact_mixed_object() {
+        let issues = vec![
+            MapIssue {
+                severity: Severity::Error,
+                kind: MapIssueKind::SpawnInsideSolid,
+                voxel: Some(IVec3::new(4, 1, 4)),
+                message: "spawn inside solid".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::FloatingVoxel,
+                voxel: Some(IVec3::new(8, 5, 8)),
+                message: "floating voxel".to_string(),
+            },
+            MapIssue {
+                severity: Severity::Warning,
+                kind: MapIssueKind::ExcessNoGrapple,
+                voxel: None,
+                message: "no-grapple ratio exceeded".to_string(),
+            },
+        ];
+        let json = issues_to_json(
+            &issues,
+            "arena.brmp",
+            Some("arena"),
+            IVec3::new(32, 16, 32),
+            2,
+            false,
+        );
+        let expected = concat!(
+            "{\n",
+            "  \"source\": \"arena.brmp\",\n",
+            "  \"brmp_name\": \"arena\",\n",
+            "  \"dims\": [32, 16, 32],\n",
+            "  \"spawns\": 2,\n",
+            "  \"structure_only\": false,\n",
+            "  \"pass\": false,\n",
+            "  \"errors\": 1,\n",
+            "  \"warnings\": 2,\n",
+            "  \"issues\": [\n",
+            "    {\"severity\": \"error\", \"kind\": \"SpawnInsideSolid\", \"voxel\": [4, 1, 4], \"message\": \"spawn inside solid\"},\n",
+            "    {\"severity\": \"warning\", \"kind\": \"FloatingVoxel\", \"voxel\": [8, 5, 8], \"message\": \"floating voxel\"},\n",
+            "    {\"severity\": \"warning\", \"kind\": \"ExcessNoGrapple\", \"voxel\": null, \"message\": \"no-grapple ratio exceeded\"}\n",
+            "  ]\n",
+            "}",
+        );
+        assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn issues_to_json_exact_empty_object() {
+        let json = issues_to_json(&[], "clean.dump", None, IVec3::new(8, 8, 8), 0, true);
+        let expected = concat!(
+            "{\n",
+            "  \"source\": \"clean.dump\",\n",
+            "  \"brmp_name\": null,\n",
+            "  \"dims\": [8, 8, 8],\n",
+            "  \"spawns\": 0,\n",
+            "  \"structure_only\": true,\n",
+            "  \"pass\": true,\n",
+            "  \"errors\": 0,\n",
+            "  \"warnings\": 0,\n",
+            "  \"issues\": []\n",
+            "}",
+        );
+        assert_eq!(json, expected);
+    }
+
     #[test]
     fn summarize_map_issues_empty_is_pass() {
         assert_eq!(summarize_map_issues(&[]), "PASS (0 issues)");
