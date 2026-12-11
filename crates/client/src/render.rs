@@ -58,10 +58,18 @@ use bevy::render::view::Tonemapping;
 use bevy::window::PrimaryWindow;
 use glam::{IVec3, Vec3};
 use shared::config::QualityPreset;
-use shared::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
+use shared::{VoxelGrid, CHUNK_SIZE, VOXEL_SIZE};
 
 // ---------------------------------------------------------------------------
 // Palette (32 entries, index 0 = empty). Code constants, not assets.
+// Rules: ids are shared gameplay/surface ids (see shared::voxel::build_test_map:
+// 1 floor, 2 plateau, 3 cover, 4 stairs, 5 tower, 6 platform, 7 ruins, 8 pillar);
+// RGB here is the ONLY visual source (shared carries no colours) and is tuned
+// for that reading. Neighbouring structural ids must differ in luminance or
+// hue far enough to read at distance/fog: stone mid blue-grey vs stone_dark
+// dark; sandstone saturated warm vs sand pale; wood_plank light warm vs
+// wood_dark dark brown; dirt red-brown vs grass green. Per-voxel richness is
+// baked vertex colour only (see `detail_multiplier`) — no texture assets.
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)] // public palette API for other client modules (gameplay agent)
@@ -103,25 +111,25 @@ pub const PALETTE_NAMES: [&str; 32] = [
 /// sRGB bytes per palette index (index 0 unused).
 pub const PALETTE_RGB: [[u8; 3]; 32] = [
     [0, 0, 0],
-    [106, 176, 76],  // grass
-    [134, 96, 67],   // dirt
-    [128, 128, 130], // stone
-    [86, 86, 92],    // stone_dark
-    [196, 172, 122], // sandstone
-    [219, 203, 143], // sand
-    [172, 133, 84],  // wood_plank
-    [104, 74, 47],   // wood_dark
-    [91, 63, 40],    // trunk
-    [62, 122, 52],   // leaf
+    [94, 164, 62],   // grass: deep ground green, well below dirt in G/R balance
+    [126, 86, 54],   // dirt: red-brown (spawn plateau reads as a dirt patch)
+    [124, 128, 136], // stone: mid blue-grey cover
+    [72, 78, 90],    // stone_dark: clearly darker stairs/ramp than stone
+    [200, 166, 106], // sandstone: saturated warm towers, vs pale sand below
+    [228, 212, 162], // sand: pale platforms/step tops, vs sandstone above
+    [178, 136, 82],  // wood_plank: light warm ruins, vs dirt and wood_dark
+    [94, 64, 38],    // wood_dark: dark pillars/trims
+    [84, 58, 36],    // trunk
+    [56, 118, 44],   // leaf: darker than grass so canopies read above ground
     [156, 76, 64],   // brick
     [168, 52, 52],   // roof_red
     [58, 82, 160],   // roof_blue
-    [168, 168, 168], // concrete
+    [176, 178, 180], // concrete: light neutral, vs blue-grey stone/metal
     [90, 92, 104],   // arena_floor
     [238, 238, 238], // arena_line
     [240, 196, 40],  // hazard_yellow
-    [150, 156, 168], // metal
-    [168, 216, 238], // ice
+    [166, 176, 194], // metal: brighter cool steel (hue separates it from concrete)
+    [156, 214, 242], // ice: saturated pale cyan; opaque in the single chunk material (no map uses it yet — see create_chunk_material)
     [242, 245, 248], // snow
     [24, 24, 28],    // black
     [245, 245, 245], // white
@@ -173,6 +181,64 @@ fn palette_linear(idx: u8) -> [f32; 3] {
         (rgb[0] as f32 / 255.0).powf(2.2),
         (rgb[1] as f32 / 255.0).powf(2.2),
         (rgb[2] as f32 / 255.0).powf(2.2),
+    ]
+}
+
+/// Deterministic integer hash to `[0, 1)`: stable across runs/platforms (no
+/// RNG state, no clock), salted per use so value/chroma fields decorrelate.
+fn hash01(x: i32, y: i32, z: i32, salt: u32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841)
+        ^ (z as u32).wrapping_mul(0xcb1a_b31b)
+        ^ salt.wrapping_mul(0x9e37_79b9);
+    h = (h ^ (h >> 13)).wrapping_mul(0x1656_67b1);
+    h ^= h >> 16;
+    ((h >> 8) as f32) / 16_777_216.0
+}
+
+/// `(value amplitude, chroma amplitude)` of baked detail per palette class.
+/// Organic surfaces get the strongest mottling; stone/concrete less; accents,
+/// lines and near-black/white palettes least (avoids sparkle/clown noise).
+fn variation_strengths(pal: u8) -> (f32, f32) {
+    match pal {
+        PAL_GRASS | PAL_DIRT | PAL_SANDSTONE | PAL_SAND | PAL_LEAF => (0.30, 0.14),
+        PAL_WOOD_PLANK | PAL_WOOD_DARK | PAL_TRUNK | PAL_BRICK | PAL_ROOF_RED | PAL_ROOF_BLUE
+        | 31 => (0.20, 0.09), // 31 = brown (no PAL_* constant)
+        PAL_STONE | PAL_STONE_DARK | PAL_CONCRETE | PAL_ARENA_FLOOR => (0.14, 0.04),
+        _ => (0.07, 0.03),
+    }
+}
+
+/// Per-vertex baked detail multiplier (around 1.0) for a face corner at
+/// global voxel-grid position `pos` (the geometric corner point, not the
+/// corner voxel). Hashing the shared corner *point* makes adjacent quads —
+/// and adjacent chunks — agree at shared points, so there are no colour
+/// seams. The coarse field is constant over 4-voxel (1 m) blocks, the fine
+/// field is per point; both interpolate across a greedy quad, so large
+/// merged faces get soft mottling (never TV static at distance) while small
+/// faces resolve per-voxel/per-face. Amplitudes are sized for that worst
+/// case: a 32-voxel ground quad still shows a clear corner-to-corner
+/// gradient at the spawn view. Baked once at mesh time: zero per-frame
+/// GPU/CPU cost and greedy quad/index counts are unchanged.
+fn detail_multiplier(pos: IVec3, pal: u8) -> [f32; 3] {
+    let (value_amp, chroma_amp) = variation_strengths(pal);
+    // Coarse salt tuned so the 20-32 voxel spawn-area quads do not land on
+    // near-equal corner pairs (the salt-0x51ab draw left the spawn dirt
+    // foreground flat); the field distribution itself is salt-invariant.
+    let coarse = hash01(
+        pos.x.div_euclid(4),
+        pos.y.div_euclid(4),
+        pos.z.div_euclid(4),
+        0xb797,
+    );
+    let fine = hash01(pos.x, pos.y, pos.z, 0x37c5);
+    let v = 1.0 + (coarse - 0.5) * value_amp + (fine - 0.5) * value_amp * 0.55;
+    let r = v * (1.0 + (hash01(pos.x, pos.y, pos.z, 0x9e37) - 0.5) * chroma_amp);
+    let b = v * (1.0 + (hash01(pos.x, pos.y, pos.z, 0x85eb) - 0.5) * chroma_amp);
+    [
+        r.clamp(0.80, 1.20),
+        v.clamp(0.80, 1.20),
+        b.clamp(0.80, 1.20),
     ]
 }
 
@@ -915,7 +981,10 @@ const FACES: [FaceDir; 6] = [
     },
 ];
 
-const AO_FACTORS: [f32; 4] = [0.45, 0.65, 0.82, 1.0];
+/// Baked AO multipliers for levels 0..=3. Floor raised 0.45 -> 0.52 (and
+/// mid levels lifted slightly): fully-occluded corners stay grounded but no
+/// longer render as muddy near-black blotches on close geometry.
+const AO_FACTORS: [f32; 4] = [0.52, 0.68, 0.86, 1.0];
 
 fn axis_comp(v: IVec3, axis: usize) -> i32 {
     [v.x, v.y, v.z][axis]
@@ -1113,9 +1182,17 @@ fn emit_quad(
         // Small baked height tint on top of face shade + AO.
         let height_tint = 0.92 + 0.08 * (voxel.y.max(0) as f32 / grid.dims.y.max(1) as f32);
         let f = face.shade * height_tint * AO_FACTORS[ao as usize];
+        // Deterministic coarse+fine detail at this corner point (mean ~1.0,
+        // so overall luminance is preserved; see `detail_multiplier`).
+        let detail = detail_multiplier(pos, pal);
         out.positions.push(local.to_array());
         out.normals.push(normal.to_array());
-        out.colors.push([lin[0] * f, lin[1] * f, lin[2] * f, 1.0]);
+        out.colors.push([
+            lin[0] * f * detail[0],
+            lin[1] * f * detail[1],
+            lin[2] * f * detail[2],
+            1.0,
+        ]);
     }
 
     // Flip-quad heuristic: choose the diagonal that avoids interpolating
@@ -1215,6 +1292,11 @@ pub fn install(app: &mut App) {
     }
 }
 
+// Ice (PAL_ICE) deliberately stays opaque: neither shipped map places any
+// ice/glass voxel, and flipping this single shared material to a blend
+// alpha mode would move EVERY chunk into the transparent pass (per-chunk
+// sorting artefacts, changed draw structure) for zero visible voxels.
+// Revisit with a split transparent chunk mesh if a map ever ships glass.
 fn create_chunk_material(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
     let handle = materials.add(StandardMaterial {
         base_color: Color::WHITE,
@@ -1744,6 +1826,100 @@ mod tests {
         assert_eq!(PALETTE_NAMES.len(), 32);
         assert_eq!(PALETTE_NAMES[0], "empty");
         assert_eq!(PALETTE_RGB[0], [0, 0, 0]);
+    }
+
+    #[test]
+    fn detail_multiplier_is_deterministic_bounded_and_centred() {
+        let p = IVec3::new(7, 3, 11);
+        assert_eq!(
+            detail_multiplier(p, PAL_GRASS),
+            detail_multiplier(p, PAL_GRASS)
+        );
+        // Mean ~1.0 (luminance preserved), bounded, and actually varying;
+        // organic surfaces must vary more than accent/metal palettes.
+        let spread = |pal: u8| -> (f32, f32, f32, f32) {
+            let (mut sum, mut sumsq, mut lo, mut hi) = (0.0f32, 0.0f32, f32::MAX, 0.0f32);
+            let mut n = 0u32;
+            for x in 0..16 {
+                for y in 0..16 {
+                    for z in 0..16 {
+                        let m = detail_multiplier(IVec3::new(x, y, z), pal);
+                        for c in m {
+                            assert!(
+                                (0.80..=1.20).contains(&c),
+                                "pal {pal} multiplier {c} out of bounds"
+                            );
+                            sum += c;
+                            sumsq += c * c;
+                            lo = lo.min(c);
+                            hi = hi.max(c);
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            let mean = sum / n as f32;
+            let var = (sumsq / n as f32 - mean * mean).max(0.0);
+            (mean, var.sqrt(), lo, hi)
+        };
+        let (mean, std_grass, lo, hi) = spread(PAL_GRASS);
+        assert!(
+            (0.96..=1.04).contains(&mean),
+            "grass detail mean {mean} must stay centred on 1.0"
+        );
+        assert!(
+            hi > lo + 0.05,
+            "grass detail must actually vary: {lo}..{hi}"
+        );
+        let (_, std_metal, _, _) = spread(PAL_METAL);
+        assert!(
+            std_grass > std_metal * 1.5,
+            "organic {std_grass} should exceed metal {std_metal}"
+        );
+    }
+
+    #[test]
+    fn palette_separation_for_structural_ids() {
+        let lum = |pal: u8| -> f32 {
+            let c = PALETTE_RGB[pal as usize];
+            0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32
+        };
+        let sat = |pal: u8| -> i32 {
+            let c = PALETTE_RGB[pal as usize];
+            *c.iter().max().unwrap() as i32 - *c.iter().min().unwrap() as i32
+        };
+        // Ground vs plateau dirt vs wood: hue and luminance all separated.
+        assert!(PALETTE_RGB[PAL_GRASS as usize][1] > PALETTE_RGB[PAL_GRASS as usize][0] + 40);
+        assert!(PALETTE_RGB[PAL_DIRT as usize][0] > PALETTE_RGB[PAL_DIRT as usize][1]);
+        assert!(lum(PAL_WOOD_PLANK) > lum(PAL_DIRT) + 30.0);
+        assert!(lum(PAL_WOOD_PLANK) > lum(PAL_WOOD_DARK) + 40.0);
+        // Stone family: stairs clearly darker than cover stone.
+        assert!(lum(PAL_STONE) > lum(PAL_STONE_DARK) + 30.0);
+        // Sandstone (saturated, towers) vs sand (pale, platforms).
+        assert!(lum(PAL_SAND) > lum(PAL_SANDSTONE) + 25.0);
+        assert!(sat(PAL_SANDSTONE) > sat(PAL_SAND) + 10);
+        // Canopy darker than ground; metal cool vs concrete neutral.
+        assert!(lum(PAL_GRASS) > lum(PAL_LEAF) + 20.0);
+        let metal = PALETTE_RGB[PAL_METAL as usize];
+        let concrete = PALETTE_RGB[PAL_CONCRETE as usize];
+        assert!(metal[2] as i32 - metal[0] as i32 > 20);
+        assert!((concrete[2] as i32 - concrete[0] as i32).abs() < 10);
+    }
+
+    #[test]
+    fn meshing_with_detail_is_deterministic() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        g.set(IVec3::new(1, 1, 1), PAL_GRASS);
+        let a = mesh_chunk(&g, IVec3::ZERO, IVec3::new(4, 4, 4));
+        let b = mesh_chunk(&g, IVec3::ZERO, IVec3::new(4, 4, 4));
+        assert_eq!(a.colors, b.colors);
+        assert_eq!(a.indices, b.indices);
+        assert!(
+            a.colors.iter().all(|c| c[3] == 1.0),
+            "chunk alpha stays opaque"
+        );
+        // Detail must be visible somewhere on the cube's 24 corners.
+        assert!(a.colors.windows(2).any(|w| w[0] != w[1]));
     }
 
     #[test]
