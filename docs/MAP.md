@@ -94,12 +94,12 @@ maps should either accept that one error or disable the border check
 consciously; battle-royale maps must close the border.
 
 The 400 m map (`generate_large_map`, `BR_MAP=large400`) validates
-**structure-only PASS (0 errors, 0 warnings)** via
-`mapcheck --active large400` (smoke-run 2026-12-11; not a unit test —
-123M cells is too heavy for the suite, and reachability is skipped
-above 64M cells regardless). Its border/no-grapple/floating scans are
-clean; spawn-list validation for large400 is still pending the shared
-spawn unification (server-side large400 spawns).
+**PASS (0 errors, 1 warning)** via `mapcheck --active large400`
+(smoke-run 2026-12-11; not a unit test — 123M cells is too heavy for
+the suite). With the replicated server large-map spiral spawns
+(20 snapped spawns; ASSUMPTION pending shared spawn unification) all
+spawn/border/no-grapple/floating/grapple checks pass; the single
+warning is reachability being skipped above the 64M-cell guard.
 
 ## CLI
 
@@ -127,8 +127,9 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
 - `--active [fixed|procedural|large400|active]` validates the live
   generated map in-process (no file): fixed uses the server golden-spiral
   spawns replicated in tools (pending the shared spawn unification),
-  procedural uses `mapgen::spawn_points`, large400 is structure-only
-  (no spawn list yet). Combinable with `--json`; exit codes unchanged.
+  procedural uses `mapgen::spawn_points`, large400 uses the replicated
+  server large-map spiral spawns. Combinable with `--json`; exit codes
+  unchanged.
 - Spawnfile format (ASSUMPTION, still pending a mapgen owner): UTF-8
   text, one `x y z` feet position (finite floats) per non-blank,
   non-`#` line. In-process callers should prefer passing the server's

@@ -556,7 +556,7 @@ const USAGE: &str = "\
 usage: tools mapcheck [--json] [--active [fixed|procedural|large400|active]] <dumpfile|.brmp> [spawnfile]
   --active    validate the live generated map in-process instead of a
               file (kind defaults to `active`, i.e. BR_MAP selection);
-              large400 validates structure-only (no spawn list yet)
+              large400 uses the replicated server large-map spiral spawns
 
 Validate a voxel map. Prints issues grouped by severity, or one JSON
 object with `--json` (exit codes unchanged; usage/IO/format errors
@@ -792,11 +792,45 @@ pub fn active_fixed_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
         .collect()
 }
 
+/// Spawn list for `--active large400`: replica of the server's
+/// large-map spiral (`crates/server/src/sim.rs` `spawn_pos_yaw_impl`
+/// large branch — golden angle around the grid centre, radius
+/// 0 / min(1.5+i*2.2, 48) m) snapped to `grid`'s surface.
+/// ASSUMPTION: replicated here because tools cannot import the server
+/// crate; swap for the shared spawn fn when spawn unification lands.
+pub fn active_large_spawns(grid: &VoxelGrid, count: usize) -> Vec<Vec3> {
+    let centre = Vec3::new(
+        grid.dims.x as f32 * shared::voxel::VOXEL_SIZE * 0.5,
+        0.0,
+        grid.dims.z as f32 * shared::voxel::VOXEL_SIZE * 0.5,
+    );
+    let top_m = grid.dims.y as f32 * shared::voxel::VOXEL_SIZE;
+    (0..count)
+        .map(|i| {
+            let angle = i as f32 * 2.399_963;
+            let radius = if i == 0 {
+                0.0
+            } else {
+                (1.5 + i as f32 * 2.2).min(48.0)
+            };
+            let pos = Vec3::new(
+                centre.x + angle.cos() * radius,
+                1.0,
+                centre.z + angle.sin() * radius,
+            );
+            match grid.ground_height_within(pos, top_m, top_m) {
+                Some(y) => Vec3::new(pos.x, y, pos.z),
+                None => pos,
+            }
+        })
+        .collect()
+}
+
 /// Build the grid + spawn list for `--active <kind>` via
 /// [`crate::mapbench::build_map`] (same construction as the live game
 /// maps). Returns (grid, spawns, structure_only, source label).
-/// Large400 has no spawn list here yet (server-side spawns, pending
-/// spawn unification), so it validates structure-only.
+/// Large400 spawns replicate the server large-map spiral (see
+/// [`active_large_spawns`]); reachability still skips above 64M cells.
 pub fn active_map_and_spawns(
     kind: crate::mapbench::MapKind,
 ) -> (VoxelGrid, Vec<Vec3>, bool, String) {
@@ -806,10 +840,10 @@ pub fn active_map_and_spawns(
         crate::mapbench::MapKind::Procedural => {
             shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
         }
-        crate::mapbench::MapKind::Large400 => Vec::new(),
+        crate::mapbench::MapKind::Large400 => active_large_spawns(&built.grid, 20),
         crate::mapbench::MapKind::Active => {
             if shared::large_map_enabled() {
-                Vec::new()
+                active_large_spawns(&built.grid, 20)
             } else if shared::procedural_map_enabled() {
                 shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20)
             } else {
@@ -1392,6 +1426,23 @@ mod tests {
         assert!(empty.contains("\"pass\": true"), "{empty}");
         assert!(empty.contains("\"issues\": []"), "{empty}");
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
+    }
+
+    #[test]
+    fn active_large_spawns_centre_and_snap() {
+        // 512x8x512 voxels (128 m): the <=48 m spiral fits inside.
+        let mut g = VoxelGrid::empty(IVec3::new(512, 8, 512));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(511, 0, 511), 1);
+        let spawns = active_large_spawns(&g, 20);
+        assert_eq!(spawns.len(), 20);
+        // Centre of the 128 m grid at (64, _, 64), snapped to the floor
+        // top (y=0 voxel -> surface 0.25 m).
+        assert_eq!(spawns[0], Vec3::new(64.0, 0.25, 64.0));
+        for s in &spawns {
+            assert!(s.x >= 0.0 && s.x <= 128.0 && s.z >= 0.0 && s.z <= 128.0, "{s:?}");
+            assert_eq!(s.y, 0.25);
+        }
+        assert!(active_large_spawns(&g, 0).is_empty());
     }
 
     #[test]
