@@ -46,16 +46,17 @@
 //!   chunk streaming load/unload/LOD state machine (see the stream-sim
 //!   section below; tools cannot import the client crate, so the
 //!   `chunk_stream.rs` formulas are mirrored by hand with citations).
-//!   The positional sim needs only grid dims, so explicit kinds
-//!   (`fixed`/`procedural`/`large400`, and `all`) run dims-only via
-//!   [`sim_dims_for_kind`] — no grid is built (large400 avoids its
-//!   ~246 MB / seconds-long generation just to learn its chunk grid).
-//!   Positional results are identical to the grid path (same dims give
-//!   the same chunk grid); the grid path's nonempty-chunk ground truth
-//!   is therefore absent there and reported as null/skipped (see
-//!   [`StreamSimGridReport`]). Only `active` builds its grid in
-//!   stream-sim mode (env/BRMP selection has no dims const) and so
-//!   reports ground truth.
+//!   The positional sim needs only grid dims, but the nonempty-aware
+//!   bound (managed ∩ nonempty — the client spawns only mesh-nonempty
+//!   chunks) needs the nonempty chunk coords, so `fixed`/`procedural`
+//!   build their cheap 64 m grids in stream-sim mode (via
+//!   [`build_map`] + [`per_chunk_stats`] coords) and `active` builds
+//!   its env-selected grid as before. Only explicit `large400` stays
+//!   dims-only via [`sim_dims_for_kind`] — building its ~246 MB /
+//!   seconds-long grid just for truth would defeat the dims-only fast
+//!   path — so its nonempty-aware fields are positional-only null
+//!   (see [`StreamSimGridReport`]). Positional results are identical
+//!   on either path (same dims give the same chunk grid).
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -80,9 +81,11 @@ usage: tools mapbench [--json] [--chunks|--stream-sim] [active|fixed|procedural|
               streamer (load/unload hysteresis + LOD bands) along a
               centre-row camera path; combinable with `--json`, not
               with `--chunks`; `all` runs fixed+procedural sequentially.
-              Explicit kinds (fixed/procedural/large400/`all`) are
-              dims-only (no grid built; nonempty ground truth reported
-              as null/skipped); `active` builds its grid
+              Also reports a nonempty-aware bound (managed ∩ nonempty
+              chunks) when ground truth is available: `fixed` /
+              `procedural` / `active` build their grid for it, while
+              explicit `large400` stays dims-only positional (no grid
+              built; nonempty-aware fields reported as null)
   active      shared::build_active_map() (default; honors BR_MAP_FILE, \
 then BR_MAP=large400/procedural, else the fixed test map)
   fixed       shared::voxel::build_map_for_kind(ActiveMapKind::Fixed)
@@ -258,6 +261,20 @@ pub fn per_chunk_stats(grid: &VoxelGrid) -> Vec<ChunkStats> {
 /// chunk; no face counting, unlike [`per_chunk_stats`]).
 pub fn nonempty_chunk_count(grid: &VoxelGrid) -> u64 {
     grid.nonempty_chunk_count()
+}
+
+/// Coord set of every voxel-nonempty chunk of `grid`: exactly the
+/// coords [`per_chunk_stats`] keeps (its `len()` equals
+/// [`nonempty_chunk_count`]). This is the nonempty set the stream-sim
+/// nonempty-aware bound intersects the positional managed set with.
+/// Note it is voxel-nonempty, not full-res mesh-nonempty: a
+/// fully-buried solid chunk (no exposed face) is in the set, yet the
+/// client meshes it empty at full resolution and spawns nothing in
+/// Near/Mid — while its decimated mesh is non-empty (see the
+/// stream-sim divergences below). So the bound is exact for the
+/// decimated category and an upper bound for full-res bands.
+pub fn nonempty_chunk_set(grid: &VoxelGrid) -> HashSet<IVec3> {
+    per_chunk_stats(grid).into_iter().map(|c| c.chunk).collect()
 }
 
 /// Sorted distinct non-zero palette ids actually used by `grid`.
@@ -607,13 +624,27 @@ pub fn render_json_array(objects: &[String]) -> String {
 // Deliberate sim divergences (documented, counts unaffected or noted):
 // - Positional managed set: every in-bounds Y layer of a desired
 //   column counts as managed, mesh-empty or not. The client spawns
-//   only mesh-nonempty chunks and caches mesh-empty ones per mesh
-//   category (client lines 603-615, 725-736), so positional
-//   managed/decimated counts are upper bounds on spawned entities;
-//   [`stream_sim_for_grid`] reports the nonempty-chunk ground truth
-//   (the count `per_chunk_stats` keeps) alongside for comparison. The
-//   dims-only path ([`stream_sim_for_dims`], used for explicit kinds)
-//   cannot know it without building the grid, so it reports it as
+//   only mesh-nonempty chunks — no placeholder entity — and caches
+//   mesh-empty ones per mesh category (`chunk_stream.rs:805-816`;
+//   spawn paths at `chunk_stream.rs:899-911`, `964-969` and
+//   `1021-1031`; Startup spawn at `render.rs:1427-1431`), so
+//   positional managed/decimated counts are upper bounds on spawned
+//   entities. When a nonempty set is supplied ([`nonempty_chunk_set`]
+//   from a built grid), the sim additionally tracks the
+//   nonempty-aware intersection (managed ∩ nonempty, its visible
+//   subset excluding Beyond, its decimated Far+Beyond subset, and
+//   spawn/despawn events restricted to the set), mirroring those
+//   spawn-elsewhere semantics. The set is voxel-nonempty
+//   (`per_chunk_stats` coords): exact for the decimated category —
+//   a chunk "decimate-meshes empty iff it has no solid source voxel"
+//   (`chunk_stream.rs:814-815`) — but an upper bound at full
+//   resolution, where a fully-buried chunk meshes empty (no exposed
+//   face) despite being in the set (`chunk_stream.rs:808-812`,
+//   `900-902`). Category-change respawns of such a chunk (decimated
+//   shell -> nothing at full res) are therefore not modelled. The
+//   dims-only path ([`stream_sim_for_dims`], now used only for
+//   explicit `large400`) cannot know the set without building the
+//   ~246 MB grid, so it reports the nonempty-aware fields as
 //   null/skipped (`None`); positional counts are unaffected because
 //   they depend only on the chunk grid derived from the same dims.
 // - Category changes are counted (`category_changes`) but do not fold
@@ -794,7 +825,11 @@ pub fn stream_sim_chunk_center_world(coord: IVec3) -> Vec3 {
 /// (all Y layers; see module divergences), `visible` excludes Beyond
 /// chunks (culled by the empty visibility range), and `spawned` /
 /// `despawned` are load/unload events only (category changes are
-/// counted separately and keep the chunk managed).
+/// counted separately and keep the chunk managed). The
+/// `nonempty_*` fields are the same quantities restricted to the
+/// nonempty set supplied to [`simulate_stream_path`]: `Some(count)`
+/// when a set was provided (an empty set yields `Some(0)`), `None`
+/// when none was (dims-only path) — positional fields never change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSimStep {
     /// Camera chunk for this pass.
@@ -816,6 +851,21 @@ pub struct StreamSimStep {
     /// Full<->decimated category changes this pass (client
     /// despawn+respawns in place; chunk stays managed).
     pub category_changes: usize,
+    /// Managed chunks in the nonempty set (`managed ∩ nonempty`):
+    /// the spawned-entity bound (client spawns no entity for
+    /// mesh-empty chunks). `None` when no set was supplied.
+    pub nonempty_managed: Option<usize>,
+    /// `nonempty_managed` excluding Beyond (culled by the empty
+    /// visibility range), i.e. `visible ∩ nonempty`.
+    pub nonempty_visible: Option<usize>,
+    /// `nonempty_managed` in the decimated category (Far+Beyond,
+    /// per `uses_decimated_mesh`); Beyond members are spawned but
+    /// culled, so this is not a subset of `nonempty_visible`.
+    pub nonempty_decimated: Option<usize>,
+    /// Load events this pass restricted to the nonempty set.
+    pub nonempty_spawned_this_step: Option<usize>,
+    /// Unload events this pass restricted to the nonempty set.
+    pub nonempty_despawned_this_step: Option<usize>,
 }
 
 /// Aggregates over a simulated path.
@@ -839,6 +889,20 @@ pub struct StreamSimResult {
     pub final_far: usize,
     pub final_beyond: usize,
     pub final_visible: usize,
+    /// Aggregates of the per-step `nonempty_*` fields (see
+    /// [`StreamSimStep`]); all `None` when no nonempty set was
+    /// supplied, `Some(0)`-based when one was (even an empty set or
+    /// an empty path).
+    pub peak_nonempty_managed: Option<usize>,
+    pub peak_nonempty_visible: Option<usize>,
+    pub peak_nonempty_decimated: Option<usize>,
+    pub total_nonempty_spawned: Option<usize>,
+    pub total_nonempty_despawned: Option<usize>,
+    /// `total_nonempty_spawned + total_nonempty_despawned`.
+    pub nonempty_churn: Option<usize>,
+    pub final_nonempty_managed: Option<usize>,
+    pub final_nonempty_visible: Option<usize>,
+    pub final_nonempty_decimated: Option<usize>,
 }
 
 impl StreamSimResult {
@@ -861,6 +925,15 @@ impl StreamSimResult {
             final_far: 0,
             final_beyond: 0,
             final_visible: 0,
+            peak_nonempty_managed: None,
+            peak_nonempty_visible: None,
+            peak_nonempty_decimated: None,
+            total_nonempty_spawned: None,
+            total_nonempty_despawned: None,
+            nonempty_churn: None,
+            final_nonempty_managed: None,
+            final_nonempty_visible: None,
+            final_nonempty_decimated: None,
         }
     }
 }
@@ -872,18 +945,43 @@ impl StreamSimResult {
 /// every in-bounds Y layer of the desired XZ disc columns not
 /// already managed. `chunks_dims` clips loads to the grid (the
 /// client's `0 <= coord < n_chunks` check); distances are XZ-only.
+///
+/// `nonempty` optionally supplies the nonempty-chunk set (see
+/// [`nonempty_chunk_set`]): when `Some`, each step/result also
+/// records the nonempty-aware counts (managed ∩ nonempty and its
+/// visible/decimated subsets, spawn/despawn events restricted to
+/// the set) mirroring the client's spawn-only-nonempty behaviour;
+/// when `None` those fields stay `None` and every positional number
+/// is exactly as without the set. The managed set itself is always
+/// positional — only the accounting is filtered.
 pub fn simulate_stream_path(
     path: &[IVec3],
     chunks_dims: IVec3,
     cfg: &StreamSimConfig,
+    nonempty: Option<&HashSet<IVec3>>,
 ) -> StreamSimResult {
     let chunks_dims = chunks_dims.max(IVec3::ZERO);
     let mut result = StreamSimResult::empty();
+    if nonempty.is_some() {
+        // Truth was supplied (even for an empty set/path): seed the
+        // Option aggregates at Some(0) so they never read as null.
+        result.peak_nonempty_managed = Some(0);
+        result.peak_nonempty_visible = Some(0);
+        result.peak_nonempty_decimated = Some(0);
+        result.total_nonempty_spawned = Some(0);
+        result.total_nonempty_despawned = Some(0);
+        result.final_nonempty_managed = Some(0);
+        result.final_nonempty_visible = Some(0);
+        result.final_nonempty_decimated = Some(0);
+    }
+    let in_nonempty = |coord: &IVec3| nonempty.is_some_and(|s| s.contains(coord));
     let mut managed: HashMap<IVec3, StreamSimLodBand> = HashMap::new();
     for &camera_chunk in path {
         let camera_pos = stream_sim_chunk_center_world(camera_chunk);
         let mut spawned = 0usize;
         let mut despawned = 0usize;
+        let mut nonempty_spawned = 0usize;
+        let mut nonempty_despawned = 0usize;
         let mut category_changes = 0usize;
         // Pass step 1 (client lines 585-637): unload first, then band
         // refresh / category-change accounting for the survivors.
@@ -893,6 +991,9 @@ pub fn simulate_stream_path(
             if cfg.should_unload(dist_chunks) {
                 managed.remove(&coord);
                 despawned += 1;
+                if in_nonempty(&coord) {
+                    nonempty_despawned += 1;
+                }
                 continue;
             }
             let dist_m = (stream_sim_chunk_center_world(coord) - camera_pos).length();
@@ -922,10 +1023,16 @@ pub fn simulate_stream_path(
                 let dist_m = (stream_sim_chunk_center_world(coord) - camera_pos).length();
                 managed.insert(coord, cfg.lod_for_distance(dist_m));
                 spawned += 1;
+                if in_nonempty(&coord) {
+                    nonempty_spawned += 1;
+                }
             }
         }
         let mut far = 0usize;
         let mut beyond = 0usize;
+        let mut nonempty_managed = 0usize;
+        let mut nonempty_visible = 0usize;
+        let mut nonempty_decimated = 0usize;
         let mut columns: HashSet<(i32, i32)> = HashSet::new();
         for (coord, band) in &managed {
             columns.insert((coord.x, coord.z));
@@ -933,6 +1040,20 @@ pub fn simulate_stream_path(
                 StreamSimLodBand::Far => far += 1,
                 StreamSimLodBand::Beyond => beyond += 1,
                 _ => {}
+            }
+            if in_nonempty(coord) {
+                nonempty_managed += 1;
+                match band {
+                    // Far is visible (range [100,150) m at Low) and
+                    // decimated; Beyond is decimated but culled by
+                    // its empty range; Near/Mid are visible only.
+                    StreamSimLodBand::Far => {
+                        nonempty_visible += 1;
+                        nonempty_decimated += 1;
+                    }
+                    StreamSimLodBand::Beyond => nonempty_decimated += 1,
+                    _ => nonempty_visible += 1,
+                }
             }
         }
         let decimated = far + beyond;
@@ -948,6 +1069,11 @@ pub fn simulate_stream_path(
             spawned_this_step: spawned,
             despawned_this_step: despawned,
             category_changes,
+            nonempty_managed: nonempty.map(|_| nonempty_managed),
+            nonempty_visible: nonempty.map(|_| nonempty_visible),
+            nonempty_decimated: nonempty.map(|_| nonempty_decimated),
+            nonempty_spawned_this_step: nonempty.map(|_| nonempty_spawned),
+            nonempty_despawned_this_step: nonempty.map(|_| nonempty_despawned),
         };
         result.peak_managed = result.peak_managed.max(step.managed);
         result.peak_managed_columns = result.peak_managed_columns.max(step.managed_columns);
@@ -964,9 +1090,43 @@ pub fn simulate_stream_path(
         result.final_far = step.far;
         result.final_beyond = step.beyond;
         result.final_visible = step.visible;
+        if nonempty.is_some() {
+            result.peak_nonempty_managed = Some(
+                result
+                    .peak_nonempty_managed
+                    .unwrap_or(0)
+                    .max(step.nonempty_managed.unwrap_or(0)),
+            );
+            result.peak_nonempty_visible = Some(
+                result
+                    .peak_nonempty_visible
+                    .unwrap_or(0)
+                    .max(step.nonempty_visible.unwrap_or(0)),
+            );
+            result.peak_nonempty_decimated = Some(
+                result
+                    .peak_nonempty_decimated
+                    .unwrap_or(0)
+                    .max(step.nonempty_decimated.unwrap_or(0)),
+            );
+            result.total_nonempty_spawned =
+                Some(result.total_nonempty_spawned.unwrap_or(0) + nonempty_spawned);
+            result.total_nonempty_despawned =
+                Some(result.total_nonempty_despawned.unwrap_or(0) + nonempty_despawned);
+            result.final_nonempty_managed = step.nonempty_managed;
+            result.final_nonempty_visible = step.nonempty_visible;
+            result.final_nonempty_decimated = step.nonempty_decimated;
+        }
         result.steps.push(step);
     }
     result.churn = result.total_spawned + result.total_despawned;
+    result.nonempty_churn = match (
+        result.total_nonempty_spawned,
+        result.total_nonempty_despawned,
+    ) {
+        (Some(s), Some(d)) => Some(s + d),
+        _ => None,
+    };
     result
 }
 
@@ -1003,9 +1163,13 @@ pub fn stream_sim_camera_path(grid_dims: IVec3) -> Vec<IVec3> {
 ///
 /// `Active` returns `None`: its grid is selected by env (`BR_MAP_FILE`
 /// / `BR_MAP`) at build time and has no dims const, so stream-sim on
-/// `active` must build the grid via [`build_map`] (and can therefore
-/// report nonempty ground truth). Pure: no env reads, no allocation
-/// beyond the returned dims.
+/// `active` must build the grid via [`build_map`]. The CLI stream-sim
+/// path uses this dims-only route only for `Large400` (building its
+/// ~246 MB grid just for nonempty truth defeats the point); for
+/// `Fixed`/`Procedural` it now builds the cheap grid so the
+/// nonempty-aware fields carry truth. This function remains the
+/// positional-only dims source for callers/tests that want it.
+/// Pure: no env reads, no allocation beyond the returned dims.
 pub fn sim_dims_for_kind(kind: MapKind) -> Option<IVec3> {
     match kind {
         MapKind::Fixed => Some(TEST_MAP_DIMS),
@@ -1031,10 +1195,12 @@ pub fn sim_dims_source_label(kind: MapKind) -> Option<&'static str> {
 /// Stream-sim over one grid's dims: positional sim along
 /// [`stream_sim_camera_path`], plus ground-truth chunk totals.
 /// `nonempty_chunks` is `Some(nonempty_chunk_count(grid))` — the count
-/// `per_chunk_stats` keeps (see `compute_stats`), without per-chunk
-/// face counting. See [`stream_sim_for_dims`] for the grid-free
-/// variant; both share one core, so positional results for the same
-/// dims are identical and only the ground-truth field differs.
+/// `per_chunk_stats` keeps (see `compute_stats`) — and the result
+/// carries the full nonempty-aware fields from
+/// [`nonempty_chunk_set`] (built via `per_chunk_stats`, face counting
+/// included). See [`stream_sim_for_dims`] for the grid-free variant;
+/// both share one core, so positional results for the same dims are
+/// identical and only the ground-truth fields differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSimGridReport {
     pub chunks_dims: IVec3,
@@ -1044,6 +1210,8 @@ pub struct StreamSimGridReport {
     /// ([`stream_sim_for_dims`]), where knowing it would require
     /// building the grid the path exists to avoid. Rendered as
     /// `null`/skipped; every other field is present on both paths.
+    /// The result's `nonempty_*` fields follow the same rule: numbers
+    /// on the grid path, `null` on the dims-only path.
     pub nonempty_chunks: Option<u64>,
     pub path: Vec<IVec3>,
     pub result: StreamSimResult,
@@ -1053,13 +1221,14 @@ fn stream_sim_report_for_dims(
     grid_dims: IVec3,
     cfg: &StreamSimConfig,
     nonempty_chunks: Option<u64>,
+    nonempty: Option<&HashSet<IVec3>>,
 ) -> StreamSimGridReport {
     let chunks_dims = VoxelGrid::chunks_for_dims(grid_dims);
     let total_chunks = (chunks_dims.x.max(0) as u64)
         * (chunks_dims.y.max(0) as u64)
         * (chunks_dims.z.max(0) as u64);
     let path = stream_sim_camera_path(grid_dims);
-    let result = simulate_stream_path(&path, chunks_dims, cfg);
+    let result = simulate_stream_path(&path, chunks_dims, cfg, nonempty);
     StreamSimGridReport {
         chunks_dims,
         total_chunks,
@@ -1070,19 +1239,24 @@ fn stream_sim_report_for_dims(
 }
 
 /// Build the [`StreamSimGridReport`] for `grid` under `cfg` (grid
-/// path: reports nonempty ground truth).
+/// path: reports nonempty ground truth — the count plus the full
+/// nonempty-aware fields from [`nonempty_chunk_set`]).
 pub fn stream_sim_for_grid(grid: &VoxelGrid, cfg: &StreamSimConfig) -> StreamSimGridReport {
-    stream_sim_report_for_dims(grid.dims, cfg, Some(nonempty_chunk_count(grid)))
+    let set = nonempty_chunk_set(grid);
+    let truth = set.len() as u64;
+    debug_assert_eq!(truth, nonempty_chunk_count(grid));
+    stream_sim_report_for_dims(grid.dims, cfg, Some(truth), Some(&set))
 }
 
 /// Build the [`StreamSimGridReport`] for raw `grid_dims` under `cfg`
-/// without any grid existing (dims-only path, used for explicit kinds
-/// via [`sim_dims_for_kind`]): the positional sim is identical to
-/// [`stream_sim_for_grid`] on a grid of the same dims, but
-/// `nonempty_chunks` is `None` (null/skipped in reports) because the
-/// ground truth cannot be known without building the grid.
+/// without any grid existing (dims-only path, used for explicit
+/// `large400` via [`sim_dims_for_kind`]): the positional sim is
+/// identical to [`stream_sim_for_grid`] on a grid of the same dims,
+/// but `nonempty_chunks` and the result's `nonempty_*` fields are
+/// `None` (null/skipped in reports) because the ground truth cannot
+/// be known without building the grid.
 pub fn stream_sim_for_dims(grid_dims: IVec3, cfg: &StreamSimConfig) -> StreamSimGridReport {
-    stream_sim_report_for_dims(grid_dims, cfg, None)
+    stream_sim_report_for_dims(grid_dims, cfg, None, None)
 }
 
 fn stream_sim_lod_list(cfg: &StreamSimConfig) -> String {
@@ -1091,6 +1265,16 @@ fn stream_sim_lod_list(cfg: &StreamSimConfig) -> String {
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// `Option<usize>` as a report scalar: the number, or `null` when
+/// no nonempty set was supplied (dims-only path). Shared by the
+/// text and JSON stream-sim renderers so `None` reads identically.
+fn stream_sim_opt_usize(v: Option<usize>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
 }
 
 /// Render the plain-text stream-sim report: header, one line per
@@ -1126,8 +1310,8 @@ pub fn render_stream_sim_text(
         }
         _ => out.push_str("path: empty (no chunks)\n"),
     }
-    // Ground truth exists only on the grid path; dims-only explicit
-    // kinds report null/skipped (see StreamSimGridReport).
+    // Ground truth exists only on the grid path; the dims-only
+    // large400 path reports null/skipped (see StreamSimGridReport).
     let nonempty = match report.nonempty_chunks {
         Some(n) => format!("{n} (ground truth)"),
         None => "null (skipped: dims-only, no grid built)".to_string(),
@@ -1140,7 +1324,9 @@ pub fn render_stream_sim_text(
         out.push_str(&format!(
             "step {i}: chunk ({},{},{}) managed={} managed_columns={} decimated={} \
              far={} beyond={} visible={} spawned_this_step={} despawned_this_step={} \
-             category_changes={}\n",
+             category_changes={} nonempty_managed={} nonempty_visible={} \
+             nonempty_decimated={} nonempty_spawned_this_step={} \
+             nonempty_despawned_this_step={}\n",
             s.chunk.x,
             s.chunk.y,
             s.chunk.z,
@@ -1153,6 +1339,11 @@ pub fn render_stream_sim_text(
             s.spawned_this_step,
             s.despawned_this_step,
             s.category_changes,
+            stream_sim_opt_usize(s.nonempty_managed),
+            stream_sim_opt_usize(s.nonempty_visible),
+            stream_sim_opt_usize(s.nonempty_decimated),
+            stream_sim_opt_usize(s.nonempty_spawned_this_step),
+            stream_sim_opt_usize(s.nonempty_despawned_this_step),
         ));
     }
     out.push_str(&format!(
@@ -1173,9 +1364,36 @@ pub fn render_stream_sim_text(
         r.final_decimated,
         r.final_visible,
     ));
+    // Nonempty-aware summary (second footer line): numbers when a
+    // nonempty set was supplied (grid path), null/skipped dims-only.
+    if r.peak_nonempty_managed.is_some() {
+        out.push_str(&format!(
+            "nonempty-aware: peak nonempty managed: {} peak nonempty visible: {} \
+             peak nonempty decimated: {} total nonempty spawned: {} \
+             total nonempty despawned: {} nonempty churn (spawn+despawn): {} \
+             final nonempty managed: {} final nonempty visible: {} \
+             final nonempty decimated: {}\n",
+            stream_sim_opt_usize(r.peak_nonempty_managed),
+            stream_sim_opt_usize(r.peak_nonempty_visible),
+            stream_sim_opt_usize(r.peak_nonempty_decimated),
+            stream_sim_opt_usize(r.total_nonempty_spawned),
+            stream_sim_opt_usize(r.total_nonempty_despawned),
+            stream_sim_opt_usize(r.nonempty_churn),
+            stream_sim_opt_usize(r.final_nonempty_managed),
+            stream_sim_opt_usize(r.final_nonempty_visible),
+            stream_sim_opt_usize(r.final_nonempty_decimated),
+        ));
+    } else {
+        out.push_str(
+            "nonempty-aware: null (skipped: dims-only, no grid built; nonempty set unavailable)\n",
+        );
+    }
     out.push_str(
         "note: managed/decimated are positional upper bounds (all Y layers, mesh-empty \
-         chunks included; the client spawns only mesh-nonempty chunks). decimated = Far+Beyond \
+         chunks included; the client spawns only mesh-nonempty chunks). The nonempty-aware \
+         line intersects with the voxel-nonempty set (per_chunk_stats coords): exact for \
+         the decimated category, still an upper bound at full resolution (a fully-buried \
+         chunk meshes empty full-res but is in the set). decimated = Far+Beyond \
          (uses_decimated_mesh); visible excludes Beyond (empty VisibilityRange culled). \
          category_changes are client full<->decimated in-place respawns, not load/unload churn",
     );
@@ -1184,9 +1402,10 @@ pub fn render_stream_sim_text(
 
 /// Render one stream-sim report as a JSON object (see `--json`):
 /// config, per-step array, and summary aggregates. Pure (no I/O).
-/// `nonempty_chunks` is a number on the grid path (`active`) and
-/// `null` on the dims-only path (explicit kinds) — the key is always
-/// present, so the schema is unchanged apart from that nullable field.
+/// `nonempty_chunks` and every `nonempty_*` field are numbers on the
+/// grid path (`fixed`/`procedural`/`active`) and `null` on the
+/// dims-only path (explicit `large400`) — the keys are always
+/// present, so the schema is stable apart from those nullable fields.
 pub fn render_stream_sim_json(
     kind: MapKind,
     source: &str,
@@ -1202,7 +1421,10 @@ pub fn render_stream_sim_json(
                 "    {{\"chunk\": [{}, {}, {}], \"managed\": {}, \"managed_columns\": {}, \
                  \"decimated\": {}, \"far\": {}, \"beyond\": {}, \"visible\": {}, \
                  \"spawned_this_step\": {}, \"despawned_this_step\": {}, \
-                 \"category_changes\": {}}}",
+                 \"category_changes\": {}, \"nonempty_managed\": {}, \
+                 \"nonempty_visible\": {}, \"nonempty_decimated\": {}, \
+                 \"nonempty_spawned_this_step\": {}, \
+                 \"nonempty_despawned_this_step\": {}}}",
                 s.chunk.x,
                 s.chunk.y,
                 s.chunk.z,
@@ -1215,6 +1437,11 @@ pub fn render_stream_sim_json(
                 s.spawned_this_step,
                 s.despawned_this_step,
                 s.category_changes,
+                stream_sim_opt_usize(s.nonempty_managed),
+                stream_sim_opt_usize(s.nonempty_visible),
+                stream_sim_opt_usize(s.nonempty_decimated),
+                stream_sim_opt_usize(s.nonempty_spawned_this_step),
+                stream_sim_opt_usize(s.nonempty_despawned_this_step),
             )
         })
         .collect::<Vec<_>>()
@@ -1241,7 +1468,11 @@ pub fn render_stream_sim_json(
          \"total_spawned\": {}, \"total_despawned\": {}, \"churn\": {}, \
          \"category_changes\": {}, \"final_managed\": {}, \"final_managed_columns\": {}, \
          \"final_decimated\": {}, \"final_far\": {}, \"final_beyond\": {}, \
-         \"final_visible\": {}}}\n\
+         \"final_visible\": {}, \"peak_nonempty_managed\": {}, \"peak_nonempty_visible\": {}, \
+         \"peak_nonempty_decimated\": {}, \"total_nonempty_spawned\": {}, \
+         \"total_nonempty_despawned\": {}, \"nonempty_churn\": {}, \
+         \"final_nonempty_managed\": {}, \"final_nonempty_visible\": {}, \
+         \"final_nonempty_decimated\": {}}}\n\
          }}",
         kind.label(),
         json_escape(source),
@@ -1274,22 +1505,39 @@ pub fn render_stream_sim_json(
         r.final_far,
         r.final_beyond,
         r.final_visible,
+        stream_sim_opt_usize(r.peak_nonempty_managed),
+        stream_sim_opt_usize(r.peak_nonempty_visible),
+        stream_sim_opt_usize(r.peak_nonempty_decimated),
+        stream_sim_opt_usize(r.total_nonempty_spawned),
+        stream_sim_opt_usize(r.total_nonempty_despawned),
+        stream_sim_opt_usize(r.nonempty_churn),
+        stream_sim_opt_usize(r.final_nonempty_managed),
+        stream_sim_opt_usize(r.final_nonempty_visible),
+        stream_sim_opt_usize(r.final_nonempty_decimated),
     )
 }
 
-/// `(source, report)` for stream-sim on `kind`: explicit kinds run
-/// dims-only via [`sim_dims_for_kind`] (no grid built, ground truth
-/// null/skipped, source labels the dims const); `Active` builds its
-/// grid via [`build_map`] (env selection has no dims const) and reports
-/// ground truth. Positional results are identical either way (shared
-/// core in [`stream_sim_report_for_dims`]).
+/// `(source, report)` for stream-sim on `kind`, by truth availability:
+///
+/// | kind | grid built? | nonempty-aware fields |
+/// |---|---|---|
+/// | `Fixed` / `Procedural` | yes (cheap 64 m builds) | numbers |
+/// | `Active` | yes (env/BRMP selection, no dims const) | numbers |
+/// | `Large400` | no — dims-only via [`sim_dims_for_kind`] | `null` |
+///
+/// Building explicit `large400` (~246 MB, seconds of generation)
+/// just for truth would defeat the dims-only fast path, so it stays
+/// positional-only with null truth (documented in [`USAGE`]).
+/// Positional results are identical either way (shared core in
+/// [`stream_sim_report_for_dims`]).
 fn stream_sim_source_and_report(
     kind: MapKind,
     cfg: &StreamSimConfig,
 ) -> (String, StreamSimGridReport) {
-    if let Some(dims) = sim_dims_for_kind(kind) {
+    if kind == MapKind::Large400 {
+        let dims = sim_dims_for_kind(kind).expect("large400 has dims const");
         let source = sim_dims_source_label(kind)
-            .expect("explicit kinds have a dims source label")
+            .expect("large400 has a dims source label")
             .to_string();
         (source, stream_sim_for_dims(dims, cfg))
     } else {
@@ -1335,8 +1583,8 @@ pub fn run_cli(args: &[String]) -> i32 {
         if stream_sim_mode {
             // `all` loops fixed+procedural sequentially (like the
             // totals report); `--chunks` is the only single-kind mode.
-            // Both kinds are explicit, so each runs dims-only (no grid
-            // built; ground truth null/skipped).
+            // Both kinds build their cheap grid (helper decides) so
+            // the nonempty-aware fields carry ground truth.
             let cfg = StreamSimConfig::default();
             if json {
                 let parts: Vec<String> = kinds
@@ -1386,9 +1634,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     };
     if stream_sim_mode {
-        // Explicit kinds are dims-only (helper decides; `active`
-        // builds). Checked before build_map so no grid is built just
-        // to learn its dims.
+        // Truth availability per kind is decided by the helper:
+        // fixed/procedural/active build, explicit large400 alone
+        // stays dims-only positional (null truth).
         let cfg = StreamSimConfig::default();
         let (source, report) = stream_sim_source_and_report(kind, &cfg);
         if json {
@@ -1829,7 +2077,7 @@ mod tests {
             .iter()
             .map(|&x| IVec3::new(x, 0, 15))
             .collect();
-        let result = simulate_stream_path(&path, IVec3::new(30, 1, 30), &cfg);
+        let result = simulate_stream_path(&path, IVec3::new(30, 1, 30), &cfg, None);
         assert_eq!(result.steps.len(), 6);
         // Warm-up loads the r=2 disc (13 cells at ny=1); after that no
         // step may despawn, so the step-0 disc (incl. column 13, in
@@ -1857,7 +2105,7 @@ mod tests {
             check_interval_s: 0.25,
         };
         let dims = IVec3::new(30, 1, 1);
-        let one = simulate_stream_path(&[IVec3::new(15, 0, 0)], dims, &cfg);
+        let one = simulate_stream_path(&[IVec3::new(15, 0, 0)], dims, &cfg, None);
         let s0 = one.steps[0];
         // dx 0,1 Near; 2 Mid; 3 Far (24 m); 4,5 Beyond (>=32 m), both sides.
         assert_eq!(s0.managed, 11);
@@ -1868,7 +2116,12 @@ mod tests {
         assert_eq!(one.peak_decimated, 6);
         // Move 5 chunks west: 3 unloads (dx>7), 5 loads, and all 8
         // survivors cross the full<->decimated category.
-        let two = simulate_stream_path(&[IVec3::new(15, 0, 0), IVec3::new(10, 0, 0)], dims, &cfg);
+        let two = simulate_stream_path(
+            &[IVec3::new(15, 0, 0), IVec3::new(10, 0, 0)],
+            dims,
+            &cfg,
+            None,
+        );
         let s1 = two.steps[1];
         assert_eq!(s1.despawned_this_step, 3);
         assert_eq!(s1.spawned_this_step, 5);
@@ -1885,6 +2138,17 @@ mod tests {
         assert_eq!(two.total_despawned, 3);
         assert_eq!(two.churn, 19);
         assert_eq!(two.final_managed, 13);
+        // No nonempty set supplied: every nonempty-aware field is
+        // None (positional numbers above are unchanged).
+        assert!(two.steps.iter().all(|s| s.nonempty_managed.is_none()
+            && s.nonempty_visible.is_none()
+            && s.nonempty_decimated.is_none()
+            && s.nonempty_spawned_this_step.is_none()
+            && s.nonempty_despawned_this_step.is_none()));
+        assert_eq!(two.peak_nonempty_managed, None);
+        assert_eq!(two.peak_nonempty_visible, None);
+        assert_eq!(two.final_nonempty_managed, None);
+        assert_eq!(two.nonempty_churn, None);
     }
 
     #[test]
@@ -1924,6 +2188,24 @@ mod tests {
         assert!(truth > 0);
         assert!(truth <= report.total_chunks);
         assert!(truth <= r.final_managed as u64);
+        // Nonempty-aware (grid path): the 64 m map fits one load disc,
+        // so step 0 already loads every nonempty chunk and no
+        // chunk is ever Far/Beyond — the nonempty-aware visible and
+        // managed finals both equal the full nonempty truth.
+        assert_eq!(r.final_nonempty_managed, Some(truth as usize));
+        assert_eq!(r.final_nonempty_visible, Some(truth as usize));
+        assert_eq!(r.final_nonempty_decimated, Some(0));
+        assert_eq!(r.peak_nonempty_managed, Some(truth as usize));
+        assert_eq!(r.peak_nonempty_visible, Some(truth as usize));
+        assert_eq!(r.peak_nonempty_decimated, Some(0));
+        assert_eq!(r.total_nonempty_spawned, Some(truth as usize));
+        assert_eq!(r.total_nonempty_despawned, Some(0));
+        assert_eq!(r.nonempty_churn, Some(truth as usize));
+        assert!(
+            r.steps
+                .iter()
+                .all(|s| s.nonempty_managed == Some(truth as usize))
+        );
     }
 
     #[test]
@@ -1958,6 +2240,17 @@ mod tests {
         assert!(json.contains("\"spawned_this_step\": 2"), "{json}");
         assert!(json.contains("\"churn\": 2"), "{json}");
         assert!(json.contains("\"nonempty_chunks\": 2"), "{json}");
+        // Both chunks are nonempty and inside one load disc: the
+        // nonempty-aware fields carry numbers (2 managed/visible).
+        assert!(text.contains("nonempty_managed=2"), "{text}");
+        assert!(
+            text.contains("nonempty-aware: peak nonempty managed: 2"),
+            "{text}"
+        );
+        assert!(text.contains("final nonempty visible: 2"), "{text}");
+        assert!(json.contains("\"nonempty_managed\": 2"), "{json}");
+        assert!(json.contains("\"peak_nonempty_visible\": 2"), "{json}");
+        assert!(json.contains("\"nonempty_churn\": 2"), "{json}");
         // --chunks + --stream-sim is a usage error in either order,
         // before any map is built; unknown kinds still exit 2.
         assert_eq!(
@@ -2032,8 +2325,46 @@ mod tests {
                 "{kind:?}"
             );
             assert_eq!(dims_report.path, grid_report.path, "{kind:?}");
-            assert_eq!(dims_report.result, grid_report.result, "{kind:?}");
-            // Only the ground-truth field differs: grid path counts it,
+            // Positional results identical (shared core, same dims);
+            // only the nonempty-aware fields differ (grid numbers vs
+            // dims-only None), so compare positional fields directly.
+            let (dr, gr) = (&dims_report.result, &grid_report.result);
+            assert_eq!(dr.peak_managed, gr.peak_managed, "{kind:?}");
+            assert_eq!(dr.peak_managed_columns, gr.peak_managed_columns, "{kind:?}");
+            assert_eq!(dr.peak_decimated, gr.peak_decimated, "{kind:?}");
+            assert_eq!(dr.peak_far, gr.peak_far, "{kind:?}");
+            assert_eq!(dr.peak_beyond, gr.peak_beyond, "{kind:?}");
+            assert_eq!(dr.peak_visible, gr.peak_visible, "{kind:?}");
+            assert_eq!(dr.total_spawned, gr.total_spawned, "{kind:?}");
+            assert_eq!(dr.total_despawned, gr.total_despawned, "{kind:?}");
+            assert_eq!(dr.churn, gr.churn, "{kind:?}");
+            assert_eq!(
+                dr.total_category_changes, gr.total_category_changes,
+                "{kind:?}"
+            );
+            assert_eq!(dr.final_managed, gr.final_managed, "{kind:?}");
+            assert_eq!(dr.final_decimated, gr.final_decimated, "{kind:?}");
+            assert_eq!(dr.final_visible, gr.final_visible, "{kind:?}");
+            assert_eq!(dr.steps.len(), gr.steps.len(), "{kind:?}");
+            for (ds, gs) in dr.steps.iter().zip(&gr.steps) {
+                assert_eq!(ds.chunk, gs.chunk, "{kind:?}");
+                assert_eq!(ds.managed, gs.managed, "{kind:?}");
+                assert_eq!(ds.managed_columns, gs.managed_columns, "{kind:?}");
+                assert_eq!(ds.decimated, gs.decimated, "{kind:?}");
+                assert_eq!(ds.far, gs.far, "{kind:?}");
+                assert_eq!(ds.beyond, gs.beyond, "{kind:?}");
+                assert_eq!(ds.visible, gs.visible, "{kind:?}");
+                assert_eq!(ds.spawned_this_step, gs.spawned_this_step, "{kind:?}");
+                assert_eq!(ds.despawned_this_step, gs.despawned_this_step, "{kind:?}");
+                assert_eq!(ds.category_changes, gs.category_changes, "{kind:?}");
+                assert_eq!(ds.nonempty_managed, None, "{kind:?}");
+                assert!(gs.nonempty_managed.is_some(), "{kind:?}");
+            }
+            assert_eq!(dr.peak_nonempty_managed, None, "{kind:?}");
+            assert_eq!(dr.nonempty_churn, None, "{kind:?}");
+            assert!(gr.peak_nonempty_managed.is_some(), "{kind:?}");
+            assert!(gr.nonempty_churn.is_some(), "{kind:?}");
+            // Only the ground-truth fields differ: grid path counts it,
             // dims-only honestly reports None (null/skipped).
             assert_eq!(
                 grid_report.nonempty_chunks,
@@ -2052,6 +2383,11 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains("dims-only; no grid built"), "{text}");
+            assert!(
+                text.contains("nonempty-aware: null (skipped: dims-only"),
+                "{text}"
+            );
+            assert!(text.contains("nonempty_managed=null"), "{text}");
             let json = render_stream_sim_json(
                 kind,
                 sim_dims_source_label(kind).expect("explicit kind"),
@@ -2059,6 +2395,9 @@ mod tests {
                 &cfg,
             );
             assert!(json.contains("\"nonempty_chunks\": null"), "{json}");
+            assert!(json.contains("\"nonempty_managed\": null"), "{json}");
+            assert!(json.contains("\"peak_nonempty_visible\": null"), "{json}");
+            assert!(json.contains("\"nonempty_churn\": null"), "{json}");
         }
         // large400 dims-only, without building the large grid: 50x2x50
         // chunk grid, 50-step centre-row walk at (y=0, z=25).
@@ -2080,5 +2419,117 @@ mod tests {
         assert_eq!(large.result.peak_visible, 2202);
         assert_eq!(large.result.churn, 6416);
         assert_eq!(large.result.final_managed, 1384);
+        // large400 explicit stays dims-only positional: every
+        // nonempty-aware field is None (null in both renderers).
+        assert_eq!(large.result.final_nonempty_managed, None);
+        assert_eq!(large.result.peak_nonempty_visible, None);
+        assert_eq!(large.result.nonempty_churn, None);
+        let large_text = render_stream_sim_text(
+            MapKind::Large400,
+            sim_dims_source_label(MapKind::Large400).expect("explicit kind"),
+            &large,
+            &cfg,
+        );
+        assert!(
+            large_text.contains("nonempty-aware: null (skipped: dims-only"),
+            "{large_text}"
+        );
+        let large_json = render_stream_sim_json(
+            MapKind::Large400,
+            sim_dims_source_label(MapKind::Large400).expect("explicit kind"),
+            &large,
+            &cfg,
+        );
+        assert!(
+            large_json.contains("\"nonempty_chunks\": null"),
+            "{large_json}"
+        );
+        assert!(
+            large_json.contains("\"nonempty_managed\": null"),
+            "{large_json}"
+        );
+        assert!(
+            large_json.contains("\"final_nonempty_visible\": null"),
+            "{large_json}"
+        );
+    }
+
+    #[test]
+    fn stream_sim_nonempty_subset_intersects_positional() {
+        // Same 1-D setup as stream_sim_decimated_includes_beyond_*:
+        // load 5, unload 7, LOD [16, 24, 32] m (dx*8 m per chunk),
+        // path x=15 -> x=10. Nonempty subset = every even-x chunk.
+        let cfg = StreamSimConfig {
+            load_radius_chunks: 5,
+            unload_radius_chunks: 7,
+            lod_distances_m: [16.0, 24.0, 32.0],
+            hysteresis_m: 16.0,
+            check_interval_s: 0.25,
+        };
+        let dims = IVec3::new(30, 1, 1);
+        let path = [IVec3::new(15, 0, 0), IVec3::new(10, 0, 0)];
+        let nonempty: HashSet<IVec3> = (0..30)
+            .filter(|x| x % 2 == 0)
+            .map(|x| IVec3::new(x, 0, 0))
+            .collect();
+        let with_set = simulate_stream_path(&path, dims, &cfg, Some(&nonempty));
+        let no_set = simulate_stream_path(&path, dims, &cfg, None);
+        // Positional numbers identical with/without the set.
+        assert_eq!(with_set.peak_managed, no_set.peak_managed);
+        assert_eq!(with_set.peak_decimated, no_set.peak_decimated);
+        assert_eq!(with_set.peak_visible, no_set.peak_visible);
+        assert_eq!(with_set.churn, no_set.churn);
+        assert_eq!(with_set.final_managed, no_set.final_managed);
+        for (a, b) in with_set.steps.iter().zip(&no_set.steps) {
+            assert_eq!(a.managed, b.managed);
+            assert_eq!(a.decimated, b.decimated);
+            assert_eq!(a.visible, b.visible);
+            assert_eq!(a.spawned_this_step, b.spawned_this_step);
+            assert_eq!(a.despawned_this_step, b.despawned_this_step);
+            assert_eq!(b.nonempty_managed, None);
+        }
+        // Step 0 (camera x=15): positional managed x=10..=20 (11).
+        // Even-x subset ∩ managed = {10,12,14,16,18,20} (6); bands by
+        // dx: 10 Beyond, 12 Far, 14/16 Near, 18 Far, 20 Beyond, so
+        // visible = {12,14,16,18} (4), decimated = Far+Beyond ∩ set (4).
+        let s0 = with_set.steps[0];
+        assert_eq!(s0.managed, 11);
+        assert_eq!(s0.nonempty_managed, Some(6));
+        assert_eq!(s0.nonempty_visible, Some(4));
+        assert_eq!(s0.nonempty_decimated, Some(4));
+        assert_eq!(s0.nonempty_spawned_this_step, Some(6));
+        assert_eq!(s0.nonempty_despawned_this_step, Some(0));
+        // Step 1 (camera x=10): positional managed x=5..=17 (13);
+        // even ∩ managed = {6,8,10,12,14,16} (6); bands: 6 Beyond,
+        // 8/12 Mid, 10 Near, 14/16 Beyond, so visible = {8,10,12} (3),
+        // decimated = {6,14,16} (3). Events: despawned {18,19,20} ∩
+        // even = {18,20} (2); spawned {5,6,7,8,9} ∩ even = {6,8} (2).
+        let s1 = with_set.steps[1];
+        assert_eq!(s1.managed, 13);
+        assert_eq!(s1.nonempty_managed, Some(6));
+        assert_eq!(s1.nonempty_visible, Some(3));
+        assert_eq!(s1.nonempty_decimated, Some(3));
+        assert_eq!(s1.nonempty_spawned_this_step, Some(2));
+        assert_eq!(s1.nonempty_despawned_this_step, Some(2));
+        // Aggregates restricted to the set.
+        assert_eq!(with_set.peak_nonempty_managed, Some(6));
+        assert_eq!(with_set.peak_nonempty_visible, Some(4));
+        assert_eq!(with_set.peak_nonempty_decimated, Some(4));
+        assert_eq!(with_set.total_nonempty_spawned, Some(8));
+        assert_eq!(with_set.total_nonempty_despawned, Some(2));
+        assert_eq!(with_set.nonempty_churn, Some(10));
+        assert_eq!(with_set.final_nonempty_managed, Some(6));
+        assert_eq!(with_set.final_nonempty_visible, Some(3));
+        assert_eq!(with_set.final_nonempty_decimated, Some(3));
+        // A supplied-but-empty set is truth available: Some(0), not None.
+        let empty: HashSet<IVec3> = HashSet::new();
+        let zero = simulate_stream_path(&path, dims, &cfg, Some(&empty));
+        assert_eq!(zero.steps[0].nonempty_managed, Some(0));
+        assert_eq!(zero.steps[0].nonempty_visible, Some(0));
+        assert_eq!(zero.peak_nonempty_managed, Some(0));
+        assert_eq!(zero.total_nonempty_spawned, Some(0));
+        assert_eq!(zero.nonempty_churn, Some(0));
+        assert_eq!(zero.final_nonempty_managed, Some(0));
+        assert_eq!(zero.final_managed, no_set.final_managed);
     }
 }

@@ -71,21 +71,28 @@ cargo run -q -p tools -- bots            # points at the server-crate harness
   `uses_decimated_mesh`, while `visible` excludes Beyond, which the
   client culls with an empty visibility range). Managed counts are
   positional upper bounds — every Y layer of a desired column counts,
-  whereas the client spawns only mesh-nonempty chunks. The positional
-  sim needs only grid dims, so explicit kinds (`fixed` /
-  `procedural` / `large400`, and `all`) run dims-only from the shared
-  dims constants (`shared::TEST_MAP_DIMS`, `shared::mapgen::MAP_DIMS`,
-  `shared::mapgen::LARGE_MAP_DIMS`): no grid is built (so `large400`
-  no longer pays its ~246 MB / seconds-long generation just to be
-  simulated) and positional numbers are identical to the grid path.
-  The nonempty-chunk ground truth cannot be known without a grid, so
-  dims-only reports carry `nonempty_chunks` as `null` (JSON) /
-  skipped (text); only `active` builds its (env-selected) grid in
-  stream-sim mode and reports the ground truth to compare against —
-  get truth for explicit kinds from the plain/`--chunks` reports,
-  which still build. Full↔decimated category respawns are counted
-  separately (`category_changes`), not folded into churn. Latest
-  numbers + caveats in `docs/PERF.md`.
+  whereas the client spawns only mesh-nonempty chunks (no placeholder
+  entity; mesh-empty chunks are cached per mesh category in
+  `crates/client/src/chunk_stream.rs`). So when ground truth is
+  available the sim also reports a nonempty-aware bound: per step
+  and in summary, `nonempty_managed` = managed ∩ nonempty chunks,
+  `nonempty_visible` (that minus Beyond), `nonempty_decimated`
+  (Far+Beyond ∩ nonempty), and spawn/despawn churn restricted to
+  the nonempty set. Truth availability by kind: `fixed` /
+  `procedural` (and `all`) build their cheap 64 m grids in
+  stream-sim mode for the nonempty coords (`per_chunk_stats`), and
+  `active` builds its env-selected grid — all three report numbers.
+  Explicit `large400` alone stays dims-only positional from
+  `shared::mapgen::LARGE_MAP_DIMS` (building its ~246 MB grid just
+  for truth defeats the fast path), so its `nonempty_chunks` and
+  every `nonempty_*` field are `null` (JSON) / skipped (text) while
+  positional numbers stay identical to the grid path. The bounds
+  use the voxel-nonempty set: exact for the decimated category,
+  still an upper bound at full resolution (a fully-buried chunk
+  meshes empty full-res but is voxel-nonempty). Full↔decimated
+  category respawns are counted separately (`category_changes`),
+  not folded into churn. Latest numbers + caveats in
+  `docs/PERF.md`.
 - `replay [--json] --selftest` — runs the built-in scenario
   (`tools::builtin_replay_scenario`: flat floor, sprint + jump + slide,
   600 inputs) through `shared::step` via `tools::replay_digest` and
