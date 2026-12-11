@@ -760,6 +760,35 @@ mod tests {
     }
 
     #[test]
+    fn stage8_mid_shrink_radius_is_linear_midpoint() {
+        // Stage-8 midpoint (t = 720 + 22.5 s): prev_radius is
+        // 200 * 0.75^7 = 26.69677734375, target is
+        // max(200 * 0.75^8, 5) = 20.0225830078125, halfway through
+        // the shrink window the radius sits at their linear
+        // midpoint 26.69677734375 - 3.33709716796875 = 23.35968...,
+        // damage at stage 8. `run` ticks `(secs / dt) as u64`
+        // times: 742.5 s is 44550 ticks, so the 0.01 progress /
+        // 0.05 m bounds only cover f32 accumulation over those
+        // ticks (a few ticks' worth), mirroring the stage-7 test.
+        let cfg = Config::default();
+        let mut z = ZoneState::new(&cfg, Vec3::ZERO);
+        run(&mut z, &cfg, 742.5);
+        assert_eq!(z.stage, 8);
+        assert!((z.target_radius - 20.0226).abs() < 0.01);
+        assert!(
+            (z.shrink_progress - 0.5).abs() < 0.01,
+            "progress {} want ~0.5",
+            z.shrink_progress
+        );
+        assert!(
+            (z.current_radius - 23.3597).abs() < 0.05,
+            "current {} want ~23.3597",
+            z.current_radius
+        );
+        assert_eq!(z.damage_per_second(&cfg), 45.0); // 5 * (1 + 8)
+    }
+
+    #[test]
     fn stage6_shrink_settles_to_target_then_holds() {
         // Stage-6 settled plateau (cf. stage-2/3/4/5 settle/hold):
         // stage 6 starts at 540 s (6 * 90 s interval), target is
