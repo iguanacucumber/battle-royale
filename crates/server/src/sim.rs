@@ -152,12 +152,8 @@ pub fn loot_points_on_grid(grid: &VoxelGrid) -> Vec<Vec3> {
     .collect()
 }
 
-/// Build the full loot set for a weapon catalog (empty catalog = no loot).
-pub fn build_loot(weapons: &[WeaponDef]) -> Vec<LootEntity> {
-    build_loot_at(weapons, loot_points())
-}
-
-/// [`build_loot`] with positions for a specific grid (active map).
+/// Build the full loot set for a weapon catalog on a specific grid
+/// (active map; empty catalog = no loot).
 pub fn build_loot_on_grid(weapons: &[WeaponDef], grid: &VoxelGrid) -> Vec<LootEntity> {
     build_loot_at(weapons, loot_points_on_grid(grid))
 }
@@ -757,7 +753,7 @@ pub struct ServerSim {
     pub tick_count: u64,
     pub history: LagCompHistory,
     pub weapons: Vec<WeaponDef>,
-    /// Floor-loot entities for this match (see [`build_loot`]).
+    /// Floor-loot entities for this match (see [`build_loot_on_grid_with_embedded`]).
     pub loot: Vec<LootEntity>,
     pub skins: Vec<SkinDef>,
     /// Wallet/inventory persistence (shared `Store` trait, SQLite impl).
@@ -2231,7 +2227,7 @@ impl ServerSim {
             let radius = if index == 0 {
                 0.0
             } else {
-                ((1.5 + index as f32 * 2.2).min(48.0))
+                (1.5 + index as f32 * 2.2).min(48.0)
             };
             let pos = Vec3::new(
                 centre.x + angle.cos() * radius,
