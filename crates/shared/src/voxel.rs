@@ -267,8 +267,9 @@ impl VoxelGrid {
     }
 
     /// Number of non-empty (solid, palette != 0) voxels.
+    /// Delegates to [`VoxelGrid::count_nonempty`] (same count).
     pub fn solid_count(&self) -> usize {
-        self.voxels.iter().filter(|&&v| v != 0).count()
+        self.count_nonempty()
     }
 
     /// Number of solid voxels tagged no-grapple (flags on empty voxels
@@ -1230,6 +1231,7 @@ mod tests {
             g.palette_counts()[255],
             "solid_count agrees with palette_counts nonzero sum"
         );
+        assert_eq!(g.solid_count(), g.count_nonempty());
     }
 
     #[test]
