@@ -1566,6 +1566,30 @@ mod tests {
     }
 
     #[test]
+    fn shop_result_nonzero_exact_bytes() {
+        // Reliable(ShopResult) skin_id "x", ok true, reason "":
+        // tags + len 1 + 'x' + true + len 0 = [2, 4, 9, 1, 120, 1, 0].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::ShopResult {
+            skin_id: "x".to_string(),
+            ok: true,
+            reason: String::new(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 9, 1, 120, 1, 0]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
+    fn match_end_winner300_exact_bytes() {
+        // Reliable(MatchEnd) winner_id 300: tags + MatchEnd variant
+        // (7) + winner varint 300 = [2, 4, 7, 0xAC, 0x02].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::MatchEnd { winner_id: 300 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 7, 0xAC, 0x02]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
