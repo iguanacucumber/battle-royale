@@ -50,6 +50,13 @@
   the single `shared::build_active_map()` seam so server/client/prediction
   cannot drift onto different grids. A bad `BR_MAP_FILE` panics loudly
   at startup (fail-loud beats silent per-consumer fallback).
+- **Spawns have one shared source**: the `shared::voxel` spawn seam
+  (`spawn_points_on_grid` / `active_spawn_points`, PR #66) is consumed
+  by server, client and tools alike — fixed spawn #0 `(32, 1, 32)`
+  preserved verbatim, procedural uses the mapgen points, large400 the
+  snapped centre spiral, and BRMP-file mode the file's embedded
+  spawns (PR #94). No consumer rebuilds the active grid to re-derive
+  spawns.
 - **BRMP v1**: canonical encoding (magic + u16 version, maximal RLE,
   LSB-packed no-grapple, cm-quantized points; byte layout in
   `map_format.rs` module docs). `encode_map` is infallible, `save_map`/
