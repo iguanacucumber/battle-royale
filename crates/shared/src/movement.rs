@@ -3110,6 +3110,45 @@ mod tests {
     }
 
     #[test]
+    fn mantling_blocks_jump_input() {
+        // Jump block requires !mantling: a mantling body with jump
+        // held does not fire a jump — scripted mantle velocity runs
+        // instead (vel.y is rise/remaining, well below a fired jump's
+        // first-tick jump_speed-gravity*dt), slide_timer only ticks
+        // the mantle decrement, and boost storage (ledge top) is
+        // untouched.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.move_state = MoveState::Mantling;
+        s.slide_timer = 0.3;
+        s.slide_boost_speed = 2.0;
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert!(
+            (out.vel.y - (1.0 / (0.3 - dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            1.0 / (0.3 - dt)
+        );
+        assert!(
+            out.vel.y < cfg.jump_speed(),
+            "vel.y {} must stay below jump_speed {} (a fired jump would end at {})",
+            out.vel.y,
+            cfg.jump_speed(),
+            cfg.jump_speed() - cfg.gravity * dt
+        );
+        assert!((out.slide_timer - (0.3 - dt)).abs() < 1e-6);
+        assert_eq!(out.slide_boost_speed, 2.0);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Mantling);
+    }
+
+    #[test]
     fn airborne_slide_input_does_not_start_slide() {
         // Slide start requires on_ground: airborne at sprint speed
         // with slide held, no slide starts (timer/boost stay zero)
