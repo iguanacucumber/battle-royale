@@ -519,6 +519,33 @@ mod tests {
     }
 
     #[test]
+    fn welcome_and_pong_exact_byte_lengths() {
+        // Fixed-shape server messages: Welcome is tag + variant +
+        // varints (player 300 = 2 B, protocol 1 = 1 B, tick 60 = 1 B);
+        // Pong is tag + variant + two f32s. Both round-trip.
+        let welcome = ServerMsg::Welcome {
+            player_id: 300,
+            protocol: PROTOCOL_VERSION,
+            tick_rate: 60,
+        };
+        let bytes = encode_server(&welcome);
+        assert_eq!(bytes.len(), 6);
+        assert_eq!(bytes[0], 2); // server channel tag
+        assert_eq!(bytes[1], 0); // Welcome variant index
+        assert_eq!(decode_server(&bytes).unwrap(), welcome);
+
+        let pong = ServerMsg::Pong {
+            t: 1.5,
+            server_time: 2.5,
+        };
+        let bytes = encode_server(&pong);
+        assert_eq!(bytes.len(), 10);
+        assert_eq!(bytes[0], 2);
+        assert_eq!(bytes[1], 3); // Pong variant index
+        assert_eq!(decode_server(&bytes).unwrap(), pong);
+    }
+
+    #[test]
     fn snapshot_worst_case_at_max_players_within_budget() {
         // Worst-case single-snapshot size at the entity cap. The server
         // admits at most `Config::max_players` concurrent players
