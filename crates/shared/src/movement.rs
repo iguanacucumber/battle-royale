@@ -3453,6 +3453,30 @@ mod tests {
     }
 
     #[test]
+    fn depenetrate_no_free_candidate_leaves_position() {
+        // Full-map ceiling overhead: every depenetration push
+        // candidate lands in a solid (down into floor, sideways
+        // still under the slab), so position is left exactly as
+        // spawned; the slide still cancels via the low-ceiling rule.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(IVec3::new(0, 7, 0), IVec3::new(159, 8, 159), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.slide_timer = 0.5;
+        s.slide_boost_speed = 7.7;
+        s.grounded = true;
+        s.move_state = MoveState::Sliding;
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.pos, Vec3::new(10.0, 1.0, 10.0));
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn grapple_attach_pull_and_release_cancel() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
