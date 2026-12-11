@@ -758,8 +758,8 @@ impl ServerSim {
         let zone = ZoneState::new(&cfg, zone_centre_for(&world));
         let loot = build_loot_on_grid(&weapons, &world);
         // Warn-only startup validation (docs/MAP.md): log mapcheck
-        // issues for the 20 snapped join spawns; never abort startup.
-        let startup_spawns: Vec<Vec3> = (0..20)
+        // issues for the snapped join spawns; never abort startup.
+        let startup_spawns: Vec<Vec3> = (0..cfg.max_players)
             .map(|i| snap_spawn_to_grid(&world, Self::spawn_pos_yaw_impl(&world, i).0))
             .collect();
         let _ = log_startup_map_validation(&world, &startup_spawns);
