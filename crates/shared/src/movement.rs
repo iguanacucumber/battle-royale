@@ -1659,6 +1659,35 @@ mod tests {
     }
 
     #[test]
+    fn grounded_downward_velocity_clamped_to_zero_dry_and_wet() {
+        // On-ground gravity clamp: a grounded body with downward
+        // velocity has vel.y zeroed this tick (dry in the gravity
+        // branch, submerged in the buoyant branch after the sink
+        // clamp), instead of accumulating fall speed through the floor.
+        let cfg = Config::default();
+        let dt = cfg.tick_dt();
+
+        let w = flat_world();
+        let mut dry = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        dry.vel = Vec3::new(0.0, -5.0, 0.0);
+        let out = step(&dry, &PlayerInput::neutral(1), dt, &w, &cfg);
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+
+        let mut wets = flat_world();
+        wets.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let mut wet = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        wet.vel = Vec3::new(0.0, -5.0, 0.0);
+        let out = step(&wet, &PlayerInput::neutral(1), dt, &wets, &cfg);
+        assert_eq!(out.vel.y, 0.0);
+        assert!(out.grounded);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
