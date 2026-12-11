@@ -143,7 +143,11 @@ spawns only mesh-nonempty chunks): on both 64 m maps the whole map
 fits one load disc — peak managed 128 positional chunks (64/97
 nonempty), peak decimated 0, churn 128 spawns / 0 despawns along the
 centre walk. Far/Beyond behaviour is therefore only exercised on
-large400 (synthetic tests pin the band boundaries meanwhile).
+large400 (synthetic tests pin the band boundaries meanwhile). On
+large400 itself (dims-only sim, PR #128): peak managed 2,474
+positional chunks (1,237 columns), peak decimated 1,496, churn 6,416
+events (3,900 spawned / 2,516 despawned), final managed 1,384 —
+still a positional upper bound, not a per-frame measurement.
 
 Generation/memory cost (large400 smoke, PR #33, debug dev machine):
 4,005.9 ms construction (excludes stats/BRMP encode) and a
