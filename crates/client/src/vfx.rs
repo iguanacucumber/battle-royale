@@ -387,55 +387,54 @@ fn update_vfx(
         .find_map(|(tf, world)| world.is_some().then_some(*tf));
 
     // --- drain queued events (emitted by gameplay systems) ---
-    // Index-copy + clear (events are Copy): keeps the Vec capacity, so
+    // Copy-iterate + clear (events are Copy): keeps the Vec capacity, so
     // the steady-state drain allocates nothing.
     let n_events = queue.events.len();
-    for i in 0..n_events {
-        let ev = queue.events[i];
+    for ev in queue.events.iter().copied().take(n_events) {
         emit_event(&ev, density, &mut pool, &mut state, &mut mesh_mats);
     }
     queue.events.clear();
     queue.frames_emitted = queue.frames_emitted.wrapping_add(n_events as u64);
 
     // --- BR_TEST_VFX screenshot aid: continuous demo in front of camera ---
-    if state.test_vfx {
-        if let Some(tf) = cam_tf {
-            let fwd = tf.rotation.mul_vec3(Vec3::NEG_Z);
-            let anchor = tf.translation + fwd * 5.0 - Vec3::Y * 0.3;
-            // Throttled by frame count (not time) so high-refresh runs do
-            // not saturate the pool with demo particles.
-            if state.frame % 2 == 0 {
-                emit_burst(
-                    &mut pool,
-                    &mut state,
-                    &mut mesh_mats,
-                    anchor,
-                    ParticleKind::ImpactChip,
-                    3,
-                    2.8,
-                );
-            }
-            if state.frame % 6 == 0 {
-                emit_burst(
-                    &mut pool,
-                    &mut state,
-                    &mut mesh_mats,
-                    anchor,
-                    ParticleKind::Dust,
-                    1,
-                    0.7,
-                );
-            }
-            if state.frame % 54 == 0 {
-                fire_hit_pop(&mut pool, anchor + Vec3::Y * 0.4, true);
-            }
-            // Keep the muzzle flash lit and stream tracers so a screenshot
-            // at any frame catches muzzle + burst (+ usually a tracer).
-            local.muzzle_timer = 0.08;
-            local
-                .pending_tracers
-                .push((tf.translation + fwd * 0.8, anchor + Vec3::Y * 0.4));
+    if state.test_vfx
+        && let Some(tf) = cam_tf
+    {
+        let fwd = tf.rotation.mul_vec3(Vec3::NEG_Z);
+        let anchor = tf.translation + fwd * 5.0 - Vec3::Y * 0.3;
+        // Throttled by frame count (not time) so high-refresh runs do
+        // not saturate the pool with demo particles.
+        if state.frame.is_multiple_of(2) {
+            emit_burst(
+                &mut pool,
+                &mut state,
+                &mut mesh_mats,
+                anchor,
+                ParticleKind::ImpactChip,
+                3,
+                2.8,
+            );
         }
+        if state.frame.is_multiple_of(6) {
+            emit_burst(
+                &mut pool,
+                &mut state,
+                &mut mesh_mats,
+                anchor,
+                ParticleKind::Dust,
+                1,
+                0.7,
+            );
+        }
+        if state.frame.is_multiple_of(54) {
+            fire_hit_pop(&mut pool, anchor + Vec3::Y * 0.4, true);
+        }
+        // Keep the muzzle flash lit and stream tracers so a screenshot
+        // at any frame catches muzzle + burst (+ usually a tracer).
+        local.muzzle_timer = 0.08;
+        local
+            .pending_tracers
+            .push((tf.translation + fwd * 0.8, anchor + Vec3::Y * 0.4));
     }
 
     // --- local footstep/slide dust (sprint or sliding, grounded) ---
