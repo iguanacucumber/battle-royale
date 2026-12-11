@@ -43,6 +43,41 @@
   measure**, not claims. Each PR reports frame time before/after where it
   can measure; the 400×400 m map test needs real target hardware.
 
+## Map pipeline decisions (2026-12-11)
+
+- **Active-map selection precedence**: `BR_MAP_FILE=<path.brmp>` >
+  `BR_MAP=large400` > `BR_MAP=procedural` > fixed test map, all behind
+  the single `shared::build_active_map()` seam so server/client/prediction
+  cannot drift onto different grids. A bad `BR_MAP_FILE` panics loudly
+  at startup (fail-loud beats silent per-consumer fallback).
+- **BRMP v1**: canonical encoding (magic + u16 version, maximal RLE,
+  LSB-packed no-grapple, cm-quantized points; byte layout in
+  `map_format.rs` module docs). `encode_map` is infallible, `save_map`/
+  `validate` gate invariants — including finite spawn/loot points
+  (in-memory NaN/inf rejected; decoded file points are quantized ints).
+- **Exposedness semantics**: `VoxelGrid::is_exposed` /
+  `exposed_face_count` treat out-of-grid neighbours as empty
+  (`get()==0` on every side), deliberately unlike `WorldQuery::is_solid`'s
+  implicit solid floor at `y < 0` — geometry vs. physics. Malformed
+  storage (length != dims product) counts 0 faces, never panics.
+- **Validation is warn-only at server startup**: `Sim::build` logs
+  `mapcheck` issues for the active map + 20 snapped spawns but never
+  aborts, because the fixed dev map intentionally fails `BorderOpen`
+  (jumpable lip; zone containment). Hard gating belongs in CI via
+  `mapcheck` exit codes / `--json` / `--active`, not server boot.
+- **Grapple coverage is a heuristic count**: exposed grappleable solids
+  within the 25 m grapple range per spawn (default min 100), no
+  raycast/line-of-sight reachability modelled.
+- **Tool JSON is hand-rolled**: `mapcheck --json` / `mapbench --json`
+  emit fixed-shape objects with a small local escaper; no serde_json
+  dependency added. Exit codes unchanged; usage/IO errors stay text
+  on stderr.
+- **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
+  est. draw calls = nonempty chunks (current 1-chunk-1-mesh renderer).
+  large400 spawns 2,759 chunks — over the <1500 budget — so chunk
+  streaming/LOD/culling is required; per-frame counts remain
+  UNKNOWN until measured on target hardware (see `docs/PERF.md`).
+
 ## Milestones
 Built in parallel branches/PRs per user instruction (overrides plan's
 one-at-a-time gate). Milestone 0 = skeleton on `main`.
