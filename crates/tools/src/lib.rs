@@ -233,6 +233,13 @@ pub struct VoxBounds {
     pub size: IVec3,
 }
 
+/// Maximum grid cells a `.vox` import may allocate. Covers the largest
+/// legit map (large400: 122,880,000 cells, ~246 MB payload) while
+/// keeping a tiny hostile SIZE header from forcing a huge allocation
+/// (or i32 product overflow inside `VoxelGrid::empty`) before any voxel
+/// is read. Parser safety bound, not a format limit.
+pub const MAX_VOXEL_IMPORT_CELLS: u64 = 128_000_000;
+
 /// Result of importing one .vox model (the first SIZE/XYZI pair; later
 /// models in a PACK sequence are walked but not merged in v1).
 #[derive(Debug, Clone, PartialEq)]
@@ -472,6 +479,17 @@ pub fn parse_vox(bytes: &[u8]) -> Result<VoxImport, VoxError> {
             len: xyzi.len() as u32,
             num_voxels,
         });
+    }
+
+    // Bound the allocation before constructing the grid: SIZE dims are
+    // attacker-controlled i32s from a tiny file, and VoxelGrid::empty
+    // would otherwise multiply/allocate unboundedly.
+    let cells = (size.x as u64)
+        .checked_mul(size.z as u64)
+        .and_then(|n| n.checked_mul(size.y as u64));
+    match cells {
+        Some(n) if n <= MAX_VOXEL_IMPORT_CELLS => {}
+        _ => return Err(VoxError::InvalidSize { size }),
     }
 
     // .vox (x, y, z) -> grid (x, z, y-flipped); dims become (sx, sz, sy).
@@ -806,6 +824,29 @@ mod tests {
         match parse_vox(&out) {
             Err(VoxError::VoxelOutOfBounds { voxel, .. }) => assert_eq!(voxel, (9, 0, 0)),
             other => panic!("expected VoxelOutOfBounds, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vox_huge_size_rejected_before_allocation() {
+        // Tiny file, absurd SIZE: must fail typed, not allocate/panic.
+        let mut size = Vec::new();
+        for d in [100_000i32, 100_000, 100_000] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&1u32.to_le_bytes());
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        let children = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&chunk(b"MAIN", b"", &children));
+        match parse_vox(&out) {
+            Err(VoxError::InvalidSize { size }) => {
+                assert_eq!(size, IVec3::new(100_000, 100_000, 100_000));
+            }
+            other => panic!("expected InvalidSize, got {other:?}"),
         }
     }
 
