@@ -131,7 +131,10 @@
   bound and, where truth is available (built grids, or the voxel_at
   scan for large400), the nonempty-aware bound the client actually
   spawns toward; the pinned disc counts (r=1→5, r=2→13) cross-check
-  the mirror on both sides.
+  the mirror on both sides. Camera paths cover the straight centre
+  walk (default, unchanged), a circular patrol (PR #163), and a
+  corner-to-corner diagonal (PR #170); PERF.md records the large400
+  headlines for each.
 - **Draw-call estimates are spawn counts, not per-frame**: `mapbench`
   est. draw calls = nonempty chunks (one mesh per spawned chunk).
   large400 spawns 2,759 chunks — over the <1500 budget without
