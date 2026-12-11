@@ -36,6 +36,14 @@ pub const BORDER_WALL_VOXELS: i32 = 8;
 /// queue memory guard). The rest of the checks always run.
 pub const MAX_REACHABILITY_VOXELS: usize = 64_000_000;
 
+/// True when the per-spawn grapple anchor scan applies at this grid
+/// size. Above the guard the scan (an exposed-anchor list over the
+/// whole grid) is skipped silently — the reachability section emits
+/// its own skipped-warning for the same bound when spawns are given.
+pub fn grapple_coverage_applies(n_cells: usize) -> bool {
+    n_cells <= MAX_REACHABILITY_VOXELS
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -331,6 +339,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
         && cfg.min_grapple_anchors_per_spawn > 0
         && cfg.grapple_range_m.is_finite()
         && cfg.grapple_range_m > 0.0
+        && grapple_coverage_applies(n_cells)
     {
         let range_vox = (cfg.grapple_range_m / shared::voxel::VOXEL_SIZE).ceil() as i32;
         let range2 = range_vox as i64 * range_vox as i64;
@@ -1460,6 +1469,13 @@ mod tests {
         assert!(empty.contains("\"pass\": true"), "{empty}");
         assert!(empty.contains("\"issues\": []"), "{empty}");
         assert!(empty.contains("\"brmp_name\": \"arena\""), "{empty}");
+    }
+
+    #[test]
+    fn grapple_coverage_guard_boundaries() {
+        assert!(grapple_coverage_applies(0));
+        assert!(grapple_coverage_applies(MAX_REACHABILITY_VOXELS));
+        assert!(!grapple_coverage_applies(MAX_REACHABILITY_VOXELS + 1));
     }
 
     #[test]
