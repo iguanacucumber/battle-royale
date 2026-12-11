@@ -549,6 +549,40 @@ mod tests {
     }
 
     #[test]
+    fn raycast_from_inside_water_has_no_zero_hit() {
+        // Origin inside a water voxel: is_solid(water)==false, so
+        // the origin-inside-solid dist-0 hit does not fire; the ray
+        // passes through and hits the bed solid 0.375 m below.
+        let mut w = world();
+        w.set(IVec3::new(20, 20, 20), crate::voxel::WATER_PALETTE_ID);
+        w.set(IVec3::new(20, 18, 20), 7);
+        assert!(!w.is_solid(IVec3::new(20, 20, 20)));
+        assert!(w.is_solid(IVec3::new(20, 18, 20)));
+
+        let origin = cell_centre(IVec3::new(20, 20, 20));
+        let hit = w
+            .raycast(origin, Vec3::NEG_Y, 10.0)
+            .expect("ray from water hits bed");
+        assert_eq!(hit.voxel, IVec3::new(20, 18, 20));
+        assert_eq!(hit.palette, 7);
+        assert_eq!(hit.normal, Vec3::new(0.0, 1.0, 0.0));
+        // Origin y = 20.5*VOXEL = 5.125; bed entry face at
+        // (18+1)*VOXEL = 4.75, so dist = 0.375 (no dist-0 hit).
+        let expected = origin.y - 4.75;
+        assert!(
+            (hit.dist - expected).abs() < 1e-4,
+            "dist {} want {expected}",
+            hit.dist
+        );
+        assert!(
+            (hit.point.y - 4.75).abs() < 1e-4,
+            "point {:?} want y=4.75",
+            hit.point
+        );
+        assert!(!hit.no_grapple);
+    }
+
+    #[test]
     fn max_dist_cut() {
         let mut w = world();
         w.set(IVec3::new(40, 20, 20), 1); // face at x=10.0, origin centre x=5.125
