@@ -167,6 +167,11 @@ fn sanitize_loss_pct(loss_pct: f32) -> f32 {
 //                                         keeps the model unmirrored overall)
 // Grid dims are therefore (size_x, size_z, size_y).
 
+/// Maximum chunk nesting depth the recursive chunk walker descends.
+/// Real .vox files nest ~2 deep (MAIN > SIZE/XYZI/RGBA); the bound
+/// keeps a crafted deeply-nested file from overflowing the stack.
+pub const MAX_VOXEL_CHUNK_DEPTH: u32 = 32;
+
 /// Typed .vox parse errors. Never panics on malformed input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoxError {
@@ -176,6 +181,8 @@ pub enum VoxError {
     Truncated { offset: usize, needed: usize },
     /// Chunk content+children lengths exceed the enclosing region.
     BadChunkLen { id: String, offset: usize },
+    /// Chunk nesting deeper than [`MAX_VOXEL_CHUNK_DEPTH`].
+    TooDeep,
     /// No SIZE chunk found before any XYZI (a model needs its size first).
     MissingSize,
     /// No XYZI chunk found.
@@ -203,6 +210,9 @@ impl fmt::Display for VoxError {
             }
             VoxError::BadChunkLen { id, offset } => {
                 write!(f, "chunk {id:?} at offset {offset} overruns its parent")
+            }
+            VoxError::TooDeep => {
+                write!(f, "chunk nesting deeper than {MAX_VOXEL_CHUNK_DEPTH}")
             }
             VoxError::MissingSize => write!(f, ".vox has no SIZE chunk"),
             VoxError::MissingXyzi => write!(f, ".vox has no XYZI chunk"),
@@ -372,7 +382,11 @@ pub fn parse_vox(bytes: &[u8]) -> Result<VoxImport, VoxError> {
         size: &mut Option<IVec3>,
         xyzi: &mut Option<&'a [u8]>,
         palette_rgba: &mut [[u8; 4]; 256],
+        depth: u32,
     ) -> Result<(), VoxError> {
+        if depth > MAX_VOXEL_CHUNK_DEPTH {
+            return Err(VoxError::TooDeep);
+        }
         while pos < end {
             let header_end = pos + 12;
             if header_end > end {
@@ -443,7 +457,15 @@ pub fn parse_vox(bytes: &[u8]) -> Result<VoxImport, VoxError> {
             // chunks with children are walked the same way, unknown leaf
             // chunks are simply skipped by the advance below).
             if children_len > 0 {
-                walk(bytes, content_end, chunk_end, size, xyzi, palette_rgba)?;
+                walk(
+                    bytes,
+                    content_end,
+                    chunk_end,
+                    size,
+                    xyzi,
+                    palette_rgba,
+                    depth + 1,
+                )?;
             }
             pos = chunk_end;
         }
@@ -457,6 +479,7 @@ pub fn parse_vox(bytes: &[u8]) -> Result<VoxImport, VoxError> {
         &mut size,
         &mut xyzi,
         &mut palette_rgba,
+        0,
     )?;
 
     let size = size.ok_or(VoxError::MissingSize)?;
@@ -825,6 +848,28 @@ mod tests {
             Err(VoxError::VoxelOutOfBounds { voxel, .. }) => assert_eq!(voxel, (9, 0, 0)),
             other => panic!("expected VoxelOutOfBounds, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vox_deep_nesting_rejected() {
+        // SIZE+XYZI wrapped in 40 nested MAIN chunks: the recursive
+        // walker must fail typed instead of overflowing the stack.
+        let mut size = Vec::new();
+        for d in [4i32, 3, 5] {
+            size.extend_from_slice(&d.to_le_bytes());
+        }
+        let mut xyzi = Vec::new();
+        xyzi.extend_from_slice(&1u32.to_le_bytes());
+        xyzi.extend_from_slice(&[0, 0, 0, 1]);
+        let mut inner = [chunk(b"SIZE", &size, b""), chunk(b"XYZI", &xyzi, b"")].concat();
+        for _ in 0..40 {
+            inner = chunk(b"MAIN", b"", &inner);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"VOX ");
+        out.extend_from_slice(&150u32.to_le_bytes());
+        out.extend_from_slice(&inner);
+        assert_eq!(parse_vox(&out), Err(VoxError::TooDeep));
     }
 
     #[test]
