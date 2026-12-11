@@ -19,7 +19,7 @@ battle-royale tools
   mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
   mapbench [active|fixed|procedural] headless map stats: dims/faces/draw-call est/BRMP size (default active, honors BR_MAP)
   replay --selftest    run the built-in replay scenario, print its digest
-  credits [MANIFEST]   print credits grouped by license (default assets/MANIFEST.csv)
+  credits [--json] [MANIFEST] print credits grouped by license (default assets/MANIFEST.csv)
   bots                 headless server+bots harness (server crate, see crates/server)
   help                 this text";
 
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
         Some("mapcheck") => cmd_mapcheck(&args[2..]),
         Some("mapbench") => cmd_mapbench(&args[2..]),
         Some("replay") => cmd_replay(&args[2..]),
-        Some("credits") => cmd_credits(args.get(2)),
+        Some("credits") => cmd_credits(&args[2..]),
         Some(other) => {
             eprintln!("unknown subcommand {other} (try `help`)");
             ExitCode::from(2)
@@ -193,22 +193,127 @@ fn split_csv_line(line: &str) -> Vec<String> {
     out
 }
 
-fn cmd_credits(manifest_arg: Option<&String>) -> ExitCode {
-    let path: PathBuf = match manifest_arg {
+/// One manifest row, structured for both the text and JSON renderers.
+#[derive(Debug, Clone, PartialEq)]
+struct CreditRow {
+    license: String,
+    file: String,
+    id: String,
+    author: String,
+    modified: String,
+    attribution_required: bool,
+}
+
+fn render_credit_entry(row: &CreditRow) -> String {
+    let mut entry = format!("- `{}`", row.file);
+    if !row.id.is_empty() {
+        entry.push_str(&format!(" (id `{}`)", row.id));
+    }
+    if !row.author.is_empty() {
+        entry.push_str(&format!(" — {}", row.author));
+    }
+    if row.attribution_required {
+        entry.push_str(" — **attribution required**");
+    }
+    if !row.modified.is_empty() {
+        entry.push_str(&format!("; modified: {}", row.modified));
+    }
+    entry
+}
+
+fn credits_json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render grouped credits as one JSON object (licenses sorted via
+/// BTreeMap; entries keep manifest order within each license).
+fn credits_to_json(manifest: &str, rows: &[CreditRow]) -> String {
+    let mut by_license: BTreeMap<&str, Vec<&CreditRow>> = BTreeMap::new();
+    for row in rows {
+        by_license.entry(row.license.as_str()).or_default().push(row);
+    }
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"manifest\": \"{}\",\n",
+        credits_json_escape(manifest)
+    ));
+    if by_license.is_empty() {
+        out.push_str("  \"licenses\": []\n");
+    } else {
+        out.push_str("  \"licenses\": [\n");
+        let group_count = by_license.len();
+        for (gi, (license, entries)) in by_license.iter().enumerate() {
+            out.push_str(&format!(
+                "    {{\"license\": \"{}\", \"entries\": [",
+                credits_json_escape(license)
+            ));
+            for (ei, e) in entries.iter().enumerate() {
+                if ei > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&format!(
+                    "{{\"file\": \"{}\", \"id\": \"{}\", \"author\": \"{}\", \"modified\": \"{}\", \"attribution_required\": {}}}",
+                    credits_json_escape(&e.file),
+                    credits_json_escape(&e.id),
+                    credits_json_escape(&e.author),
+                    credits_json_escape(&e.modified),
+                    e.attribution_required,
+                ));
+            }
+            out.push_str("]}");
+            if gi + 1 < group_count {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ]\n");
+    }
+    out.push('}');
+    out
+}
+
+fn cmd_credits(args: &[String]) -> ExitCode {
+    let json = args.iter().any(|a| a == "--json");
+    let filtered: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+    if filtered.len() > 1 {
+        eprintln!("usage: tools credits [--json] [MANIFEST]");
+        return ExitCode::from(2);
+    }
+    let path: PathBuf = match filtered.first() {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from("assets/MANIFEST.csv"),
     };
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
-            // Mirror tools/gen_credits.py on an empty/missing manifest:
-            // a valid header-only credits listing, not a panic.
-            println!("# Credits");
-            println!();
-            println!(
-                "_Generated from {} (file not readable: {e}). No assets are credited._",
-                path.display()
-            );
+            if json {
+                println!(
+                    "{{\"manifest\": \"{}\", \"error\": \"{}\", \"licenses\": []}}",
+                    credits_json_escape(&path.display().to_string()),
+                    credits_json_escape(&e.to_string())
+                );
+            } else {
+                // Mirror tools/gen_credits.py on an empty/missing manifest:
+                // a valid header-only credits listing, not a panic.
+                println!("# Credits");
+                println!();
+                println!(
+                    "_Generated from {} (file not readable: {e}). No assets are credited._",
+                    path.display()
+                );
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -228,7 +333,7 @@ fn cmd_credits(manifest_arg: Option<&String>) -> ExitCode {
         col("attribution_required").unwrap_or(7),
     );
 
-    let mut by_license: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rows: Vec<CreditRow> = Vec::new();
     for line in lines {
         if line.trim().is_empty() {
             continue;
@@ -243,24 +348,28 @@ fn cmd_credits(manifest_arg: Option<&String>) -> ExitCode {
                 l
             }
         };
-        let mut entry = format!("- `{}`", get(file_i).trim());
-        if !get(id_i).trim().is_empty() {
-            entry.push_str(&format!(" (id `{}`)", get(id_i).trim()));
-        }
-        if !get(auth_i).trim().is_empty() {
-            entry.push_str(&format!(" — {}", get(auth_i).trim()));
-        }
-        if get(attr_i).trim().eq_ignore_ascii_case("yes")
-            || get(attr_i).trim().eq_ignore_ascii_case("true")
-        {
-            entry.push_str(" — **attribution required**");
-        }
-        if !get(mod_i).trim().is_empty() {
-            entry.push_str(&format!("; modified: {}", get(mod_i).trim()));
-        }
-        by_license.entry(license).or_default().push(entry);
+        rows.push(CreditRow {
+            license,
+            file: get(file_i).trim().to_string(),
+            id: get(id_i).trim().to_string(),
+            author: get(auth_i).trim().to_string(),
+            modified: get(mod_i).trim().to_string(),
+            attribution_required: get(attr_i).trim().eq_ignore_ascii_case("yes")
+                || get(attr_i).trim().eq_ignore_ascii_case("true"),
+        });
     }
 
+    if json {
+        println!("{}", credits_to_json(&path.display().to_string(), &rows));
+        return ExitCode::SUCCESS;
+    }
+    let mut by_license: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &rows {
+        by_license
+            .entry(row.license.clone())
+            .or_default()
+            .push(render_credit_entry(row));
+    }
     println!("# Credits");
     println!();
     println!(
@@ -279,4 +388,44 @@ fn cmd_credits(manifest_arg: Option<&String>) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row() -> CreditRow {
+        CreditRow {
+            license: "CC0".to_string(),
+            file: "a.ogg".to_string(),
+            id: "x1".to_string(),
+            author: "Ann \"A\"".to_string(),
+            modified: "yes".to_string(),
+            attribution_required: true,
+        }
+    }
+
+    #[test]
+    fn credit_entry_text_format() {
+        assert_eq!(
+            render_credit_entry(&sample_row()),
+            "- `a.ogg` (id `x1`) — Ann \"A\" — **attribution required**; modified: yes"
+        );
+    }
+
+    #[test]
+    fn credits_json_shape_and_escaping() {
+        let mut bare = sample_row();
+        bare.license = "MIT".to_string();
+        bare.attribution_required = false;
+        let json = credits_to_json("assets/MANIFEST.csv", &[sample_row(), bare]);
+        assert!(json.contains("\"manifest\": \"assets/MANIFEST.csv\""), "{json}");
+        assert!(json.contains("\"license\": \"CC0\""), "{json}");
+        assert!(json.contains("\"license\": \"MIT\""), "{json}");
+        assert!(json.contains("Ann \\\"A\\\""), "{json}");
+        assert!(json.contains("\"attribution_required\": true"), "{json}");
+        assert!(json.contains("\"attribution_required\": false"), "{json}");
+        let empty = credits_to_json("assets/MANIFEST.csv", &[]);
+        assert!(empty.contains("\"licenses\": []"), "{empty}");
+    }
 }
