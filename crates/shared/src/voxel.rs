@@ -1492,6 +1492,82 @@ mod tests {
     }
 
     #[test]
+    fn exposed_bottom_face_at_y_zero_cases() {
+        // Bottom face of a y=0 voxel counts exposed: the neighbour at
+        // y=-1 reads empty via get() (geometry), even though WorldQuery
+        // is_solid reports the implicit floor there (physics; see the
+        // DECISIONS exposedness bullet). (1,0,1) has every other
+        // neighbour solid (y=0-layer sides plus the voxel above), so
+        // its only exposed face is the downward out-of-grid one.
+        let mut g = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        g.fill_box(IVec3::new(0, 0, 0), IVec3::new(2, 0, 2), 1);
+        g.set(IVec3::new(1, 1, 1), 1);
+        assert_eq!(g.get(IVec3::new(1, -1, 1)), 0);
+        assert!(g.is_solid(IVec3::new(1, -1, 1))); // implicit floor
+        assert!(g.is_exposed(IVec3::new(1, 0, 1))); // via y=-1 face only
+        // Exact total: bottom-layer corners 4 voxels x 4 faces (2 side
+        // OOB + bottom OOB + empty above) = 16, bottom edge-centres
+        // 4 x 3 (1 side OOB + bottom + empty above) = 12, bottom
+        // centre 1 (bottom only; top covered), voxel above centre 5
+        // (top + 4 lateral; bottom covered) => 16+12+1+5 = 34,
+        // including all 9 downward out-of-grid faces.
+        assert_eq!(g.exposed_face_count(), 34);
+    }
+
+    #[test]
+    fn exposed_oob_corner_edge_and_interior_cases() {
+        // 1x1x1 grid: the sole voxel's 6 faces are all out-of-grid
+        // (min-side and max-side OOB on every axis at once).
+        let mut tiny = VoxelGrid::empty(IVec3::new(1, 1, 1));
+        tiny.set(IVec3::ZERO, 1);
+        assert!(tiny.is_exposed(IVec3::ZERO));
+        assert_eq!(tiny.exposed_face_count(), 6);
+        // Full 3x3x3 grid: every counted face is out-of-grid (there are
+        // no empty in-grid cells). Corners 8x3=24, edge-mids 12x2=24,
+        // face-centres 6x1=6, interior centre 0 (all 6 neighbours
+        // solid) => 54. The max corner (2,2,2) is exposed only via
+        // its +x/+y/+z out-of-grid faces (all -x/-y/-z neighbours solid).
+        let mut g = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        g.fill_box(IVec3::ZERO, IVec3::new(2, 2, 2), 1);
+        assert!(!g.is_exposed(IVec3::new(1, 1, 1)));
+        assert!(g.is_exposed(IVec3::new(2, 2, 2)));
+        assert_eq!(g.exposed_face_count(), 54);
+    }
+
+    #[test]
+    fn exposed_water_neighbour_cases() {
+        // Water (WATER_PALETTE_ID) is non-empty for exposedness:
+        // get()!=0 subjects and occludes, even though is_solid is
+        // false for it. Exposedness is grid geometry, not physics
+        // solidity. The centre (1,1,1) has solid neighbours on 5
+        // sides and water on +x, so it is NOT exposed: the face
+        // against water does not count.
+        let mut g = VoxelGrid::empty(IVec3::new(3, 3, 3));
+        g.set(IVec3::new(1, 1, 1), 1);
+        for c in [
+            IVec3::new(0, 1, 1),
+            IVec3::new(1, 0, 1),
+            IVec3::new(1, 2, 1),
+            IVec3::new(1, 1, 0),
+            IVec3::new(1, 1, 2),
+        ] {
+            g.set(c, 1);
+        }
+        let water = IVec3::new(2, 1, 1);
+        g.set(water, WATER_PALETTE_ID);
+        assert_eq!(g.get(water), WATER_PALETTE_ID);
+        assert!(!g.is_solid(water));
+        assert!(!g.is_exposed(IVec3::new(1, 1, 1)));
+        // Water itself is an exposed subject: 5 faces against
+        // empty/out-of-grid neighbours (only the centre side occludes).
+        assert!(g.is_exposed(water));
+        // Exact total: centre 0 + each of 6 arm voxels 5 (outward OOB
+        // face + 4 lateral empty faces; inward neighbour is the
+        // centre) = 30. The shared centre<->water face counts 0.
+        assert_eq!(g.exposed_face_count(), 30);
+    }
+
+    #[test]
     fn chunk_helpers() {
         assert_eq!(VoxelGrid::chunk_of(IVec3::new(0, 0, 0)), IVec3::ZERO);
         assert_eq!(
