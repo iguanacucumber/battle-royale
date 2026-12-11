@@ -1063,7 +1063,10 @@ mod tests {
 
     #[test]
     fn decimate_solid_2x2x2_block_collapses_to_one_voxel() {
-        let mut grid = VoxelGrid::empty(IVec3::new(64, 64, 64));
+        // Dims must contain chunk (1,0,2) (z in [64, 96)): with a
+        // 64^3 grid that chunk is entirely out of bounds, decimation
+        // correctly clamps it to empty, and the fill below is clipped.
+        let mut grid = VoxelGrid::empty(IVec3::new(96, 96, 96));
         // The whole 2x2x2 source block of output (0,0,0), chunk (1,0,2).
         grid.fill_box(IVec3::new(32, 0, 64), IVec3::new(33, 1, 65), 5);
         let out = decimate_chunk(&grid, IVec3::new(1, 0, 2));
@@ -1158,6 +1161,97 @@ mod tests {
                 .flatten()
                 .all(|c| (0.0..=8.0).contains(c)),
             "full mesh must stay within 0..8 m"
+        );
+    }
+
+    // --- Runtime preset-sync tests (headless Bevy App) -------------------
+    //
+    // `sync_config_from_preset` is registered standalone here: both of
+    // its parameters are `Option<...>` (`Option<Res<QualitySettings>>`,
+    // `Option<ResMut<ChunkStreamConfig>>`), so it needs no plugin, no
+    // `Time`, no `Assets<Mesh>`, no `WorldGrid`, no camera, and no
+    // window/GPU — a bare `App::new()` suffices. (`install` also
+    // registers `stream_chunks`, whose hard `ResMut<Assets<Mesh>>`
+    // requirement is irrelevant to preset sync and deliberately not
+    // pulled in.) Presets are switched the way `render.rs` switches
+    // them: by mutating the public `QualitySettings::preset` field,
+    // which `view_distance()` reads via the shared preset table.
+
+    fn quality_with_preset(preset: shared::config::QualityPreset) -> QualitySettings {
+        let mut quality = QualitySettings::default();
+        quality.preset = preset;
+        quality
+    }
+
+    fn preset_sync_app(preset: shared::config::QualityPreset, cfg: ChunkStreamConfig) -> App {
+        let mut app = App::new();
+        app.insert_resource(quality_with_preset(preset));
+        app.insert_resource(cfg);
+        app.add_systems(Update, sync_config_from_preset);
+        app
+    }
+
+    fn set_preset(app: &mut App, preset: shared::config::QualityPreset) {
+        app.world_mut()
+            .get_resource_mut::<QualitySettings>()
+            .expect("QualitySettings inserted")
+            .preset = preset;
+    }
+
+    fn current_config(app: &mut App) -> ChunkStreamConfig {
+        app.world_mut()
+            .get_resource::<ChunkStreamConfig>()
+            .expect("ChunkStreamConfig inserted")
+            .clone()
+    }
+
+    #[test]
+    fn preset_sync_reacts_to_runtime_preset_changes() {
+        use shared::config::QualityPreset;
+
+        // Start from a deliberately stale config (the Medium/250 m
+        // derivation) so the first update can only pass if the sync
+        // system actually ran and rewrote it for Low.
+        let mut app = preset_sync_app(QualityPreset::Low, config_for_view_distance(250.0));
+        app.update();
+        assert_eq!(current_config(&mut app), config_for_view_distance(150.0));
+        assert_eq!(current_config(&mut app).load_radius_chunks, 19);
+
+        // Switch preset at runtime exactly as F2/menu do: mutate the
+        // resource in place, then run another frame.
+        set_preset(&mut app, QualityPreset::High);
+        app.update();
+        let high = current_config(&mut app);
+        assert_eq!(high, config_for_view_distance(400.0));
+        assert_eq!(high.load_radius_chunks, 50); // load 50 at High
+        assert_eq!(high.unload_radius_chunks, 52);
+        assert_eq!(high.lod_distances_m, [133.0, 267.0, 400.0]);
+
+        // And back down: sync is a per-frame poll, not a one-shot.
+        set_preset(&mut app, QualityPreset::Medium);
+        app.update();
+        assert_eq!(current_config(&mut app), config_for_view_distance(250.0));
+    }
+
+    #[test]
+    fn preset_sync_preserves_check_interval_across_switches() {
+        use shared::config::QualityPreset;
+
+        let mut stale = config_for_view_distance(400.0);
+        stale.check_interval_s = 0.5;
+        let mut app = preset_sync_app(QualityPreset::Low, stale);
+        app.update();
+        let low = current_config(&mut app);
+        assert_eq!(low.load_radius_chunks, 19);
+        assert_eq!(low.check_interval_s, 0.5);
+
+        set_preset(&mut app, QualityPreset::High);
+        app.update();
+        let high = current_config(&mut app);
+        assert_eq!(high.load_radius_chunks, 50);
+        assert_eq!(
+            high.check_interval_s, 0.5,
+            "throttle interval must survive preset switches"
         );
     }
 }
