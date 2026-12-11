@@ -546,6 +546,21 @@ mod tests {
     }
 
     #[test]
+    fn small_hello_exact_byte_length() {
+        // Client tag + Hello variant + version varint + name
+        // length varint + name bytes: 1+1+1+1+3 = 7 for "ada".
+        let msg = ClientMsg::Hello {
+            version: PROTOCOL_VERSION,
+            name: "ada".to_string(),
+        };
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes.len(), 7);
+        assert_eq!(bytes[0], 1); // client channel tag
+        assert_eq!(bytes[1], 0); // Hello variant index
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn snapshot_worst_case_at_max_players_within_budget() {
         // Worst-case single-snapshot size at the entity cap. The server
         // admits at most `Config::max_players` concurrent players
