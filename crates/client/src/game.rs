@@ -14,7 +14,7 @@
 //! locally in [`NetClient`]; replace with shared ClockSync post-merge.
 
 use crate::audio::{
-    AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind, footstep,
+    footstep, AudioCue, AudioEventQueue, FootstepScheduler, SfxEvent, Surface, WeaponKind,
 };
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, PerspectiveProjection};
@@ -28,10 +28,10 @@ use glam::{IVec3, Vec2, Vec3};
 use shared::config::Config;
 use shared::data::WeaponDef;
 use shared::movement::{GrapplePhase, PlayerInput, PlayerState};
-use shared::netcode::{PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer, reconcile};
+use shared::netcode::{reconcile, PendingBuffer, PendingEntry, ReconAction, SnapshotBuffer};
 use shared::protocol::{
-    ClientMsg, PROTOCOL_VERSION, ReliableClientEvent, ReliableServerEvent, ServerMsg,
-    decode_server, dequantize_cm, dequantize_vel, encode_client,
+    decode_server, dequantize_cm, dequantize_vel, encode_client, ClientMsg, ReliableClientEvent,
+    ReliableServerEvent, ServerMsg, PROTOCOL_VERSION,
 };
 use shared::voxel::VoxelGrid;
 use shared::world::WorldQuery;
@@ -1417,6 +1417,9 @@ fn camera_input(
     gamepads: Query<&Gamepad>,
     mut cam: ResMut<CameraState>,
     menu: Res<MenuState>,
+    // Settings mouse-sensitivity multiplier (menu.rs, persisted);
+    // absent/invalid falls back to 1.0 == historical behaviour.
+    user_settings: Option<Res<crate::menu::UserSettings>>,
 ) {
     let dt = time.delta_secs();
     for (mut cursor, _win) in windows.iter_mut() {
@@ -1444,8 +1447,13 @@ fn camera_input(
         delta += m.delta;
     }
     if cam.locked {
-        cam.yaw -= delta.x * MOUSE_SENS;
-        cam.pitch = (cam.pitch - delta.y * MOUSE_SENS).clamp(-1.45, 1.45);
+        let sens_mult = user_settings
+            .as_deref()
+            .map(|u| u.persisted.mouse_sensitivity)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        cam.yaw -= delta.x * MOUSE_SENS * sens_mult;
+        cam.pitch = (cam.pitch - delta.y * MOUSE_SENS * sens_mult).clamp(-1.45, 1.45);
     }
     if let Some(pad) = gamepads.iter().next() {
         let rx = deadzone(pad.get(GamepadAxis::RightStickX).unwrap_or(0.0));
