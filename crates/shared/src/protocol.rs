@@ -844,6 +844,19 @@ mod tests {
     }
 
     #[test]
+    fn switch_weapon_exact_bytes() {
+        // Reliable(SwitchWeapon): client tag + Reliable variant (4) +
+        // SwitchWeapon variant (4) + weapon_id len varint + payload:
+        // [1, 4, 4, 1, b'a'] for weapon_id "a".
+        let msg = ClientMsg::Reliable(ReliableClientEvent::SwitchWeapon {
+            weapon_id: "a".to_string(),
+        });
+        let bytes = encode_client(&msg);
+        assert_eq!(bytes, [1, 4, 4, 1, b'a']);
+        assert_eq!(decode_client(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn decode_ignores_trailing_bytes_both_directions() {
         // CHARACTERIZATION pin (tests-only, not a strictness endorsement):
         // `decode` passes `&bytes[1..]` to `postcard::from_bytes`
