@@ -1235,6 +1235,16 @@ mod tests {
     }
 
     #[test]
+    fn hit_retract_exact_bytes() {
+        // Reliable(HitRetract): server tag + Reliable variant (4) +
+        // HitRetract variant (5) + seq varint 300 = [2,4,5,0xAC,0x02].
+        let msg = ServerMsg::Reliable(ReliableServerEvent::HitRetract { seq: 300 });
+        let bytes = encode_server(&msg);
+        assert_eq!(bytes, [2, 4, 5, 0xAC, 0x02]);
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
