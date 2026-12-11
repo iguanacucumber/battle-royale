@@ -1,8 +1,9 @@
 //! Map validation: pure structural checks over a [`VoxelGrid`] plus spawn points.
 //!
 //! The library entry point is [`validate_map`]. It depends only on `shared`
-//! (`VoxelGrid`, `Vec3`), never on in-flight mapgen/map-format modules, so it
-//! can gate any generated or imported map before meshing/streaming exists.
+//! (`VoxelGrid`, `Vec3`), so it can gate any generated or imported map before
+//! meshing/streaming exists. [`validate_map_data`] adapts a BRMP
+//! [`MapData`] (see [`shared::map_format`]) to the same checks.
 //!
 //! Spawn semantics (ASSUMPTION, documented for the integrator): a spawn
 //! `Vec3` is a *feet* position in world metres, matching
@@ -17,6 +18,7 @@
 
 use glam::{IVec3, Vec3};
 use shared::VoxelGrid;
+use shared::map_format::{MAP_MAGIC, MapData, MapFormatError};
 
 /// Solid ground is only accepted within this many voxels below the feet cell
 /// (4 voxels = 1.0 m of drop tolerance). Ground must be an in-grid solid;
@@ -407,21 +409,62 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
     issues
 }
 
+/// Convert BRMP spawn points (`[f32; 3]` metres) to the feet-position
+/// `Vec3`s [`validate_map`] expects.
+fn map_data_spawns(data: &MapData) -> Vec<Vec3> {
+    data.spawn_points
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect()
+}
+
+/// Validate a BRMP [`MapData`] without any filesystem access: convert it
+/// with [`MapData::to_grid`] and run [`validate_map`] with its embedded
+/// spawn points. Returns the [`MapFormatError`] from `to_grid` when the
+/// `MapData` itself is inconsistent with its dims (bad lengths/palette);
+/// data produced by [`shared::map_format::decode_map`] always converts.
+pub fn validate_map_data(
+    data: &MapData,
+    cfg: &MapValidationConfig,
+) -> Result<Vec<MapIssue>, MapFormatError> {
+    let grid = data.to_grid()?;
+    Ok(validate_map(&grid, &map_data_spawns(data), cfg))
+}
+
+/// True when `path` ends in `.brmp` (case-insensitive).
+fn is_brmp_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("brmp"))
+        .unwrap_or(false)
+}
+
+/// True when the CLI input should be read as BRMP: the path ends in
+/// `.brmp` (case-insensitive) or the bytes start with the BRMP magic.
+fn is_brmp_input(path: &str, data: &[u8]) -> bool {
+    is_brmp_path(path) || data.starts_with(&MAP_MAGIC)
+}
+
 // ===========================================================================
 // CLI layer (dump format shared by the `vox` writer and this reader;
 // see docs/MAP.md)
 // ===========================================================================
 
 const USAGE: &str = "\
-usage: tools mapcheck <dumpfile> [spawnfile]
+usage: tools mapcheck <dumpfile|.brmp> [spawnfile]
 
-Validate a voxel map dump. Prints issues grouped by severity.
+Validate a voxel map. Prints issues grouped by severity.
 Exit code: 0 = no errors (warnings allowed), 1 = at least one error,
 2 = usage / IO / format error.
 
-Without a spawnfile the map is validated structurally only (border,
-no-grapple ratio, floating voxels): spawn checks and reachability are
-skipped and the output says so.
+Input format is auto-detected: `.brmp` extension or BRMP magic bytes
+select the BRMP reader (`shared::map_format`), anything else is read as
+the dump format below. BRMP maps are validated with their embedded
+spawn points unless a spawnfile is given, which then overrides them.
+
+With the dump format and no spawnfile the map is validated structurally
+only (border, no-grapple ratio, floating voxels): spawn checks and
+reachability are skipped and the output says so.
 
 Dump format (written by `tools vox <file.vox> [out.dump]`):
   little-endian i32 x, y, z (dims.x, dims.y, dims.z), then dims.x*dims.y*dims.z
@@ -561,18 +604,46 @@ pub fn run_cli(args: &[String]) -> i32 {
     let data = match std::fs::read(dump_path) {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("mapcheck: cannot read dump `{dump_path}`: {e}");
+            if is_brmp_path(dump_path) {
+                eprintln!("mapcheck: cannot read BRMP map `{dump_path}`: {e}");
+            } else {
+                eprintln!("mapcheck: cannot read dump `{dump_path}`: {e}");
+            }
             return 2;
         }
     };
-    let grid = match parse_dump_bytes(&data) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("mapcheck: {e}");
-            return 2;
+    // BRMP input (by extension or magic) goes through the shared BRMP
+    // codec; everything else keeps the original dump reader untouched.
+    let brmp_data: Option<MapData> = if is_brmp_input(dump_path, &data) {
+        match shared::map_format::decode_map(&data) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("mapcheck: {e}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    let grid = if let Some(md) = &brmp_data {
+        match md.to_grid() {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("mapcheck: {e}");
+                return 2;
+            }
+        }
+    } else {
+        match parse_dump_bytes(&data) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("mapcheck: {e}");
+                return 2;
+            }
         }
     };
-    let (spawns, structure_only) = if args.len() == 2 {
+    let spawnfile_given = args.len() == 2;
+    let (spawns, structure_only) = if spawnfile_given {
         match std::fs::read_to_string(&args[1]) {
             Ok(text) => match parse_spawns_text(&text) {
                 Ok(s) => (s, false),
@@ -586,11 +657,27 @@ pub fn run_cli(args: &[String]) -> i32 {
                 return 2;
             }
         }
+    } else if let Some(md) = &brmp_data {
+        // No spawnfile: the BRMP embedded spawns are the spawn list
+        // (structure-only only when the map embeds none at all).
+        let embedded = map_data_spawns(md);
+        let structure_only = embedded.is_empty();
+        (embedded, structure_only)
     } else {
         (Vec::new(), true)
     };
 
-    let issues = validate_map(&grid, &spawns, &MapValidationConfig::default());
+    let cfg = MapValidationConfig::default();
+    let issues = match (&brmp_data, spawnfile_given) {
+        (Some(md), false) => match validate_map_data(md, &cfg) {
+            Ok(i) => i,
+            Err(e) => {
+                eprintln!("mapcheck: {e}");
+                return 2;
+            }
+        },
+        _ => validate_map(&grid, &spawns, &cfg),
+    };
     let errors: Vec<&MapIssue> = issues
         .iter()
         .filter(|i| i.severity == Severity::Error)
@@ -600,11 +687,23 @@ pub fn run_cli(args: &[String]) -> i32 {
         .filter(|i| i.severity == Severity::Warning)
         .collect();
 
-    println!(
-        "mapcheck: {dump_path} dims={:?} spawns={}",
-        grid.dims,
-        spawns.len()
-    );
+    if let Some(md) = &brmp_data {
+        println!(
+            "mapcheck: BRMP source {dump_path} name={:?} dims={:?} spawns={}",
+            md.name,
+            md.dims,
+            spawns.len()
+        );
+        if spawnfile_given {
+            println!("note: spawnfile given; its spawns override the BRMP embedded spawns");
+        }
+    } else {
+        println!(
+            "mapcheck: {dump_path} dims={:?} spawns={}",
+            grid.dims,
+            spawns.len()
+        );
+    }
     if structure_only {
         println!(
             "note: no spawnfile given; validating structure only \
@@ -871,6 +970,126 @@ mod tests {
         assert_eq!(issues, Vec::new(), "issues: {issues:?}");
     }
 
+    /// The live procedural map exactly as `build_active_map` builds it in
+    /// its `BR_MAP=procedural` branch (`voxel.rs`), but constructed
+    /// directly (no env var, which would race other tests).
+    fn procedural_live_grid() -> VoxelGrid {
+        let mut g = shared::mapgen::generate_test_map(shared::TEST_MAP_SEED as u64);
+        shared::remap_mapgen_grid(&mut g);
+        g
+    }
+
+    fn test_palette() -> Vec<[u8; 4]> {
+        // Palette content is irrelevant to grid validation; entry 0 is
+        // forced to transparent by `MapData::from_grid` anyway.
+        (0..256u16)
+            .map(|i| [(i % 256) as u8, (i % 251) as u8, 128, 255])
+            .collect()
+    }
+
+    #[test]
+    fn procedural_map_validates_clean() {
+        // Pinned outcome for the live procedural map (seed 1337, remapped
+        // exactly like `build_active_map`'s procedural branch, all 20
+        // mapgen spawns): NO issues at all — not even a warning.
+        //
+        // Why this differs from `build_test_map` above (which pins exactly
+        // `[BorderOpen]`): the procedural perimeter is terrain
+        // (`y <= surface`, surface clamped >= 2) backed by concrete
+        // boundary walls solid up to `y=40`, so every perimeter column is
+        // solid for `y in [0, 8)`. Every column also has terrain from
+        // `y=0` (no floating heuristic hits), no-grapple voxels are only
+        // glass + boundary caps (ratio far below 0.5), houses/tower have
+        // door/window gaps so no air is fully enclosed, and the mapgen
+        // spawns guarantee ground directly below + 8 voxels headroom
+        // (the palette remap sends non-zero -> non-zero, preserving
+        // solidity). If any of that regresses, this pin fails on purpose:
+        // update it only with a matching mapgen/validator change.
+        let g = procedural_live_grid();
+        assert_eq!(g.dims, shared::mapgen::MAP_DIMS);
+        let spawns = shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20);
+        assert_eq!(spawns.len(), 20);
+        let issues = validate_map(&g, &spawns, &MapValidationConfig::default());
+        assert_eq!(
+            kinds(&issues),
+            Vec::<MapIssueKind>::new(),
+            "procedural map must validate clean, issues: {issues:?}"
+        );
+        assert_eq!(issues, Vec::new(), "issues: {issues:?}");
+    }
+
+    #[test]
+    fn procedural_brmp_round_trip_validates_identically() {
+        // Same pinned set as the in-memory procedural map (empty), via
+        // BRMP: `from_grid` (spawns = mapgen spawn points) -> encode ->
+        // decode -> `validate_map_data`. Cm quantization of the spawns
+        // must not move any spawn out of its voxel cell.
+        let g = procedural_live_grid();
+        let spawns = shared::mapgen::spawn_points(shared::TEST_MAP_SEED as u64, 20);
+        let spawns_f32: Vec<[f32; 3]> = spawns.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let data = shared::map_format::MapData::from_grid(
+            &g,
+            "procedural-live",
+            test_palette(),
+            spawns_f32,
+        );
+
+        let direct = validate_map_data(&data, &MapValidationConfig::default()).unwrap();
+        assert_eq!(kinds(&direct), Vec::<MapIssueKind>::new(), "{direct:?}");
+
+        let bytes = shared::map_format::encode_map(&data);
+        let decoded = shared::map_format::decode_map(&bytes).unwrap();
+        assert_eq!(decoded.name, "procedural-live");
+        assert_eq!(decoded.dims, g.dims);
+        assert_eq!(decoded.to_grid().unwrap(), g);
+        assert_eq!(decoded.spawn_points.len(), spawns.len());
+        for (decoded_p, orig) in decoded.spawn_points.iter().zip(spawns.iter()) {
+            let dv = Vec3::new(decoded_p[0], decoded_p[1], decoded_p[2]);
+            assert_eq!(
+                VoxelGrid::world_to_voxel(dv),
+                VoxelGrid::world_to_voxel(*orig),
+                "cm quantization moved spawn {orig:?} to {dv:?}"
+            );
+        }
+
+        let round_tripped = validate_map_data(&decoded, &MapValidationConfig::default()).unwrap();
+        assert_eq!(
+            kinds(&round_tripped),
+            kinds(&direct),
+            "BRMP round-trip changed validation outcome: {round_tripped:?}"
+        );
+        assert_eq!(round_tripped, Vec::new(), "{round_tripped:?}");
+    }
+
+    #[test]
+    fn validate_map_data_converts_spawns_and_rejects_bad_data() {
+        // Pure helper (no fs): embedded [f32;3] spawns are converted and
+        // actually checked — a spawn inside the arena wall must be caught,
+        // not silently skipped (the procedural pin above is `[]`, so it
+        // alone could not catch a conversion that drops spawns).
+        let g = arena();
+        let inside_wall = spawn_at(IVec3::new(0, 1, 8));
+        let data = shared::map_format::MapData::from_grid(
+            &g,
+            "arena",
+            test_palette(),
+            vec![[inside_wall.x, inside_wall.y, inside_wall.z]],
+        );
+        let issues = validate_map_data(&data, &MapValidationConfig::default()).unwrap();
+        assert!(
+            kinds(&issues).contains(&MapIssueKind::SpawnInsideSolid),
+            "{issues:?}"
+        );
+
+        // Inconsistent MapData is a format error, not a silent pass.
+        let mut bad = data.clone();
+        bad.voxels.pop();
+        assert_eq!(
+            validate_map_data(&bad, &MapValidationConfig::default()),
+            Err(MapFormatError::LengthMismatch)
+        );
+    }
+
     #[test]
     fn dump_round_trip_and_spawnfile_parse() {
         let g = arena();
@@ -913,5 +1132,79 @@ mod tests {
         let _ = std::fs::remove_file(&dump);
         let _ = std::fs::remove_file(&bad_dump);
         let _ = std::fs::remove_file(&spawnfile);
+    }
+
+    #[test]
+    fn cli_brmp_exit_codes_and_detection() {
+        let dir = std::env::temp_dir();
+        let stamp = format!("mapcheck-brmp-test-{}", std::process::id());
+        let good_brmp = dir.join(format!("{stamp}-good.brmp"));
+        let good_bin = dir.join(format!("{stamp}-good.bin"));
+        let bad_brmp = dir.join(format!("{stamp}-bad.brmp"));
+        let bad_spawn_brmp = dir.join(format!("{stamp}-badspawn.brmp"));
+        let corrupt_brmp = dir.join(format!("{stamp}-corrupt.brmp"));
+        let spawnfile = dir.join(format!("{stamp}-spawns.txt"));
+
+        let good_spawn = [2.125f32, 0.375, 2.125]; // arena cell (8,1,8) centre
+        let good_data = shared::map_format::MapData::from_grid(
+            &arena(),
+            "arena-brmp",
+            test_palette(),
+            vec![good_spawn],
+        );
+        let good_bytes = shared::map_format::encode_map(&good_data);
+        std::fs::write(&good_brmp, &good_bytes).unwrap();
+        // Same BRMP bytes under a non-.brmp name: magic detection.
+        std::fs::write(&good_bin, &good_bytes).unwrap();
+
+        let mut bad = arena();
+        for y in 0..8 {
+            bad.set(IVec3::new(8, y, 0), 0); // BorderOpen
+        }
+        let bad_data = shared::map_format::MapData::from_grid(
+            &bad,
+            "arena-brmp-bad-border",
+            test_palette(),
+            vec![good_spawn],
+        );
+        std::fs::write(&bad_brmp, shared::map_format::encode_map(&bad_data)).unwrap();
+
+        // Embedded spawn inside a wall solid; a good spawnfile overrides it.
+        let wall_spawn = spawn_at(IVec3::new(0, 1, 8));
+        let bad_spawn_data = shared::map_format::MapData::from_grid(
+            &arena(),
+            "arena-brmp-bad-spawn",
+            test_palette(),
+            vec![[wall_spawn.x, wall_spawn.y, wall_spawn.z]],
+        );
+        std::fs::write(
+            &bad_spawn_brmp,
+            shared::map_format::encode_map(&bad_spawn_data),
+        )
+        .unwrap();
+        std::fs::write(&corrupt_brmp, &good_bytes[..10]).unwrap();
+        std::fs::write(&spawnfile, "2.125 0.375 2.125\n").unwrap();
+
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        // Embedded spawns are used when no spawnfile is given.
+        assert_eq!(run_cli(&[s(&good_brmp)]), 0);
+        assert_eq!(run_cli(&[s(&good_bin)]), 0);
+        assert_eq!(run_cli(&[s(&bad_brmp)]), 1);
+        assert_eq!(run_cli(&[s(&bad_spawn_brmp)]), 1);
+        // Explicit spawnfile overrides the embedded spawns.
+        assert_eq!(run_cli(&[s(&bad_spawn_brmp), s(&spawnfile)]), 0);
+        // Truncated BRMP is a format error (2), not a validation failure.
+        assert_eq!(run_cli(&[s(&corrupt_brmp)]), 2);
+
+        for p in [
+            &good_brmp,
+            &good_bin,
+            &bad_brmp,
+            &bad_spawn_brmp,
+            &corrupt_brmp,
+            &spawnfile,
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

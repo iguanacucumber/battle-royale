@@ -19,6 +19,16 @@ fn voxel_center(v: IVec3) -> Vec3 {
     )
 }
 
+/// The live procedural map exactly as `build_active_map` builds it in its
+/// `BR_MAP=procedural` branch (`voxel.rs`): `mapgen::generate_test_map`
+/// at `TEST_MAP_SEED`, then the pub `remap_mapgen_grid` rewrite. Built
+/// directly (no env var, which would race other tests).
+fn procedural_live_grid() -> VoxelGrid {
+    let mut g = shared::mapgen::generate_test_map(TEST_MAP_SEED as u64);
+    shared::remap_mapgen_grid(&mut g);
+    g
+}
+
 /// 16x16x16 arena: floor slab at y=0, perimeter walls solid y=0..8.
 fn arena() -> VoxelGrid {
     let mut g = VoxelGrid::empty(IVec3::new(16, 16, 16));
@@ -102,6 +112,123 @@ fn upstream_test_map_spawn_zero_invariants() {
         );
     }
     assert!(grid.ground_height(spawn, spawn.y + 1.0).is_some());
+}
+
+/// The procedural live map under the same mirrored rules (tools'
+/// `validate_map` pins the exact outcome — clean, no issues — in
+/// `crates/tools/src/mapcheck.rs`; shared cannot import tools, so the
+/// rules are mirrored here as invariants). Unlike `build_test_map`, the
+/// procedural border is closed: terrain (`y <= surface`, clamped >= 2)
+/// plus concrete boundary walls solid to `y=40` cover `y in [0, 8)` on
+/// every perimeter column, and every column has terrain from `y=0`.
+#[test]
+fn procedural_map_spawns_border_and_structure_invariants() {
+    let grid = procedural_live_grid();
+    assert_eq!(grid.dims, shared::mapgen::MAP_DIMS);
+
+    // All 20 mapgen spawns: in bounds, clear feet cell, ground directly
+    // below, 8 voxels headroom (mirrors the validator's spawn rules with
+    // its documented thresholds; ground-directly-below is stronger than
+    // the validator's within-4-voxels rule).
+    let spawns = shared::mapgen::spawn_points(TEST_MAP_SEED as u64, 20);
+    assert_eq!(spawns.len(), 20);
+    for spawn in &spawns {
+        let cell = VoxelGrid::world_to_voxel(*spawn);
+        assert!(
+            cell.x >= 0
+                && cell.y >= 1
+                && cell.z >= 0
+                && cell.x < grid.dims.x
+                && cell.y < grid.dims.y
+                && cell.z < grid.dims.z,
+            "spawn cell {cell:?} out of bounds for {spawn:?}"
+        );
+        assert!(!grid.is_solid(cell), "spawn cell {cell:?} inside solid");
+        assert!(
+            grid.is_solid(IVec3::new(cell.x, cell.y - 1, cell.z)),
+            "no solid ground directly below spawn {spawn:?} cell {cell:?}"
+        );
+        for dy in 0..8 {
+            let above = IVec3::new(cell.x, cell.y + dy, cell.z);
+            assert!(
+                above.y >= grid.dims.y || !grid.is_solid(above),
+                "blocked headroom at {above:?} for spawn {spawn:?}"
+            );
+        }
+        assert!(grid.ground_height(*spawn, spawn.y + 1.0).is_some());
+    }
+
+    // Border rule: every perimeter column solid for y in [0, 8).
+    for z in 0..grid.dims.z {
+        for x in 0..grid.dims.x {
+            if x != 0 && z != 0 && x != grid.dims.x - 1 && z != grid.dims.z - 1 {
+                continue;
+            }
+            for y in 0..8 {
+                assert!(
+                    grid.is_solid(IVec3::new(x, y, z)),
+                    "open border column ({x},{z}) at y={y}"
+                );
+            }
+        }
+    }
+
+    // Floating-voxel mirror: every column's lowest solid is at y=0
+    // (terrain fills from the bottom), so no column floats.
+    for z in 0..grid.dims.z {
+        for x in 0..grid.dims.x {
+            assert!(
+                grid.is_solid(IVec3::new(x, 0, z)),
+                "column ({x},{z}) has no solid at y=0"
+            );
+        }
+    }
+
+    // No-grapple ratio at or below the validator threshold (0.5).
+    let solid = grid.voxels.iter().filter(|&&v| v != 0).count();
+    let no_grapple = grid
+        .voxels
+        .iter()
+        .zip(grid.no_grapple.iter())
+        .filter(|pair| *pair.0 != 0 && *pair.1)
+        .count();
+    assert!(solid > 0);
+    assert!(
+        (no_grapple as f32 / solid as f32) <= 0.5,
+        "no-grapple ratio {no_grapple}/{solid} exceeds 0.5"
+    );
+}
+
+/// BRMP round-trip of the procedural live map (the format `tools
+/// mapcheck` now reads and validates): grid and spawn cells survive
+/// `from_grid -> encode -> decode -> to_grid`. Cm quantization of the
+/// mapgen spawns (centres at .125 m offsets) must stay inside the
+/// original voxel cells, so validation outcomes are unchanged.
+#[test]
+fn procedural_brmp_round_trip_preserves_grid_and_spawn_cells() {
+    let grid = procedural_live_grid();
+    let spawns = shared::mapgen::spawn_points(TEST_MAP_SEED as u64, 20);
+    let spawns_f32: Vec<[f32; 3]> = spawns.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let palette: Vec<[u8; 4]> = (0..256u16)
+        .map(|i| [(i % 256) as u8, (i % 251) as u8, 128, 255])
+        .collect();
+    let data =
+        shared::map_format::MapData::from_grid(&grid, "procedural-live", palette, spawns_f32);
+
+    let bytes = shared::map_format::encode_map(&data);
+    let decoded = shared::map_format::decode_map(&bytes).unwrap();
+    assert_eq!(decoded.name, "procedural-live");
+    assert_eq!(decoded.dims, grid.dims);
+    assert_eq!(decoded.to_grid().unwrap(), grid);
+    assert_eq!(decoded.spawn_points.len(), spawns.len());
+    for (decoded_p, orig) in decoded.spawn_points.iter().zip(spawns.iter()) {
+        let dv = Vec3::new(decoded_p[0], decoded_p[1], decoded_p[2]);
+        assert_eq!(
+            VoxelGrid::world_to_voxel(dv),
+            VoxelGrid::world_to_voxel(*orig),
+            "cm quantization moved spawn {orig:?} to {dv:?}"
+        );
+    }
 }
 
 #[test]
