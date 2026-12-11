@@ -2600,6 +2600,30 @@ mod tests {
     }
 
     #[test]
+    fn airborne_slide_input_does_not_start_slide() {
+        // Slide start requires on_ground: airborne at sprint speed
+        // with slide held, no slide starts (timer/boost stay zero)
+        // and only gravity applies this tick.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 3.0, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -7.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.sprint = true;
+        inp.move_vec = Vec2::new(0.0, 1.0);
+        inp.slide = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.slide_timer, 0.0);
+        assert_eq!(out.slide_boost_speed, 0.0);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, -7.0);
+        assert!((out.vel.y - (-cfg.gravity * dt)).abs() < 1e-6);
+        assert!(!out.grounded);
+        assert_eq!(out.move_state, MoveState::Airborne);
+    }
+
+    #[test]
     fn ceiling_hit_zeroes_vertical_velocity() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
