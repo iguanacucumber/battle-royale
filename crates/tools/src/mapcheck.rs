@@ -1933,9 +1933,9 @@ mod tests {
             message: "floating".to_string(),
         };
         // Strict + error -> fail; strict + warnings-only / empty -> pass.
-        assert!(strict_should_fail(&[err.clone()], true));
+        assert!(strict_should_fail(std::slice::from_ref(&err), true));
         assert!(strict_should_fail(&[warn.clone(), err.clone()], true));
-        assert!(!strict_should_fail(&[warn.clone()], true));
+        assert!(!strict_should_fail(std::slice::from_ref(&warn), true));
         assert!(!strict_should_fail(&[], true));
         // Non-strict never fails, even with errors.
         assert!(!strict_should_fail(&[err], false));
