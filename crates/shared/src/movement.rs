@@ -2475,6 +2475,31 @@ mod tests {
     }
 
     #[test]
+    fn grapple_los_blocked_by_wall_cancels_pull() {
+        // Attached with the anchor across a wall from the eye
+        // (eye in free space): the LOS term cancels the pull into
+        // full Cooldown this tick, anchor untouched.
+        let cfg = Config::default();
+        let mut w = VoxelGrid::empty(IVec3::new(80, 24, 80));
+        w.fill_box(IVec3::new(0, 0, 0), IVec3::new(79, 3, 79), 1);
+        w.fill_box(IVec3::new(36, 4, 32), IVec3::new(43, 15, 39), 5);
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 12.0), 0.0, &cfg);
+        s.grapple.phase = GrapplePhase::Attached;
+        s.grapple.anchor = Vec3::new(10.0, 2.62, 6.0);
+        let mut inp = PlayerInput::neutral(1);
+        inp.grapple_held = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Cooldown);
+        assert_eq!(out.grapple.cooldown_timer, cfg.grapple_cooldown);
+        assert_eq!(out.grapple.pull_timer, 0.0);
+        assert_eq!(out.grapple.anchor, Vec3::new(10.0, 2.62, 6.0));
+        assert_eq!(out.vel, Vec3::ZERO);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn step_attach_sets_exact_anchor_and_pulls_same_tick() {
         // step() attach path (Ready + held + validate Ok): anchor is
         // the exact wall-face point at eye height, and the pull
