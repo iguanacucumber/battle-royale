@@ -1636,6 +1636,29 @@ mod tests {
     }
 
     #[test]
+    fn grapple_cooldown_expires_exactly_at_zero() {
+        // Cooldown decrement uses <= 0 expiry: a timer exactly equal
+        // to this tick's dt re-readies the grapple in the same step,
+        // while a full extra tick of timer remains in Cooldown.
+        let cfg = Config::default();
+        let w = flat_world();
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s.grapple.phase = GrapplePhase::Cooldown;
+        s.grapple.cooldown_timer = dt;
+        let out = step(&s, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert_eq!(out.grapple.phase, GrapplePhase::Ready);
+        assert_eq!(out.grapple.cooldown_timer, 0.0);
+
+        let mut s2 = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        s2.grapple.phase = GrapplePhase::Cooldown;
+        s2.grapple.cooldown_timer = dt * 2.0;
+        let out2 = step(&s2, &PlayerInput::neutral(0), dt, &w, &cfg);
+        assert_eq!(out2.grapple.phase, GrapplePhase::Cooldown);
+        assert!((out2.grapple.cooldown_timer - dt).abs() < 1e-6);
+    }
+
+    #[test]
     fn grapple_cancel_rules() {
         let cfg = Config::default();
         let mut w = VoxelGrid::empty(IVec3::new(120, 40, 120));
