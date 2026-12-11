@@ -1590,6 +1590,28 @@ mod tests {
     }
 
     #[test]
+    fn remote_shot_nonzero_exact_bytes() {
+        // Reliable(RemoteShot) shooter 300, origin_cm [300,-1,0],
+        // dir_milli [1000,-1000,0], weapon_id "x": tags + u16 varint
+        // + i32 zigzag varints + i16 zigzag varints + string.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::RemoteShot {
+            shooter: 300,
+            origin_cm: [300, -1, 0],
+            dir_milli: [1000, -1000, 0],
+            weapon_id: "x".to_string(),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(
+            bytes,
+            [
+                2, 4, 6, 0xAC, 0x02, 0xD8, 0x04, 0x01, 0x00, 0xD0, 0x0F, 0xCF, 0x0F, 0x00, 1,
+                120
+            ]
+        );
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
