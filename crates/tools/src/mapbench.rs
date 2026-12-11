@@ -278,18 +278,9 @@ pub fn nonempty_chunk_count(grid: &VoxelGrid) -> u64 {
 }
 
 /// Sorted distinct non-zero palette ids actually used by `grid`.
+/// Delegates to [`VoxelGrid::used_palette_ids`] (shared impl).
 pub fn used_palette_ids(grid: &VoxelGrid) -> Vec<u8> {
-    let mut seen = [false; 256];
-    for &v in &grid.voxels {
-        if v != 0 {
-            seen[v as usize] = true;
-        }
-    }
-    seen.iter()
-        .enumerate()
-        .filter(|&(_, &s)| s)
-        .map(|(i, _)| i as u8)
-        .collect()
+    grid.used_palette_ids()
 }
 
 /// Deterministic placeholder palette for the BRMP size estimate: entry

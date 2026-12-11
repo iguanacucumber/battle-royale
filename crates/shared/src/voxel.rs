@@ -210,6 +210,21 @@ impl VoxelGrid {
         n
     }
 
+    /// Sorted distinct non-zero palette ids actually used by this grid.
+    pub fn used_palette_ids(&self) -> Vec<u8> {
+        let mut seen = [false; 256];
+        for &v in &self.voxels {
+            if v != 0 {
+                seen[v as usize] = true;
+            }
+        }
+        seen.iter()
+            .enumerate()
+            .filter(|&(_, &s)| s)
+            .map(|(i, _)| i as u8)
+            .collect()
+    }
+
     pub fn set_no_grapple(&mut self, v: IVec3, val: bool) {
         if let Some(i) = self.idx(v) {
             self.no_grapple[i] = val;
@@ -726,6 +741,17 @@ mod tests {
         let bytes = crate::map_format::encode_map(&data);
         let truncated = &bytes[..bytes.len() / 2];
         assert!(build_map_from_brmp_bytes(truncated).is_err());
+    }
+
+    #[test]
+    fn used_palette_ids_cases() {
+        let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
+        assert_eq!(g.used_palette_ids(), Vec::<u8>::new());
+        g.set(IVec3::new(0, 0, 0), 7);
+        g.set(IVec3::new(1, 0, 0), 1);
+        g.set(IVec3::new(2, 0, 0), 7);
+        g.set(IVec3::new(3, 0, 0), 255);
+        assert_eq!(g.used_palette_ids(), vec![1, 7, 255]);
     }
 
     #[test]
