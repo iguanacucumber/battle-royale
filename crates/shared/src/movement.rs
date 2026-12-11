@@ -2533,6 +2533,31 @@ mod tests {
     }
 
     #[test]
+    fn grounded_lakebed_jump_swimup_clamps_to_cap() {
+        // Grounded jump on the lakebed: jump velocity is set, then
+        // the water branch adds swim-up and clamps vel.y to exactly
+        // +2.4 this tick; the body remains grounded (probe tolerance).
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+        let s = PlayerState::spawn(Vec3::new(10.0, 1.0, 10.0), 0.0, &cfg);
+        let mut inp = PlayerInput::neutral(1);
+        inp.jump = true;
+        let out = step(&s, &inp, dt, &w, &cfg);
+        assert_eq!(out.vel.y, 2.4);
+        assert_eq!(out.vel.x, 0.0);
+        assert_eq!(out.vel.z, 0.0);
+        assert_eq!(out.slide_timer, 0.0);
+        assert!(out.grounded);
+        assert_eq!(out.move_state, MoveState::Walk);
+    }
+
+    #[test]
     fn mantling_blocks_grapple_attach() {
         // Attach block requires !mantling: even Ready + held + a
         // valid wall aim (the #235 geometry), a mantling body does
