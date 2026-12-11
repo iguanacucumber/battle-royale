@@ -278,6 +278,25 @@ pub fn vox_stats(import: &VoxImport) -> VoxStats {
     }
 }
 
+/// Convert an import to BRMP [`MapData`](shared::map_format::MapData):
+/// grid and full 256-entry palette carry over (grid ids are raw .vox
+/// color indices, matching `palette_rgba` indexing), no spawn/loot
+/// points (a .vox model has none). The result encodes with
+/// `map_format::encode_map` for `BR_MAP_FILE` / `mapcheck` BRMP input.
+pub fn vox_import_to_map_data(import: &VoxImport, name: &str) -> shared::map_format::MapData {
+    shared::map_format::MapData::from_grid(
+        &import.grid,
+        name,
+        import.palette_rgba.to_vec(),
+        Vec::new(),
+    )
+}
+
+/// Encode an import as BRMP v1 bytes (see [`vox_import_to_map_data`]).
+pub fn vox_import_to_brmp_bytes(import: &VoxImport, name: &str) -> Vec<u8> {
+    shared::map_format::encode_map(&vox_import_to_map_data(import, name))
+}
+
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, VoxError> {
     let end = offset
         .checked_add(4)
@@ -762,6 +781,35 @@ mod tests {
             Err(VoxError::Io(msg)) => assert!(!msg.is_empty()),
             other => panic!("expected Io error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vox_import_converts_to_brmp_round_trip() {
+        let mut grid = VoxelGrid::empty(IVec3::new(2, 2, 2));
+        grid.set(IVec3::new(0, 0, 0), 1);
+        grid.set_no_grapple(IVec3::new(0, 0, 0), true);
+        let mut palette_rgba = [[0u8; 4]; 256];
+        palette_rgba[1] = [10, 20, 30, 255];
+        let import = VoxImport {
+            grid: grid.clone(),
+            palette_rgba,
+            bounds: VoxBounds {
+                min: IVec3::ZERO,
+                max: IVec3::new(1, 1, 1),
+                size: IVec3::new(2, 2, 2),
+            },
+            voxel_count: 1,
+        };
+        let data = vox_import_to_map_data(&import, "arena");
+        assert_eq!(data.name, "arena");
+        assert_eq!(data.palette[1], [10, 20, 30, 255]);
+        assert!(data.spawn_points.is_empty() && data.loot_points.is_empty());
+        let bytes = vox_import_to_brmp_bytes(&import, "arena");
+        let decoded = shared::map_format::decode_map(&bytes).expect("BRMP must decode");
+        let back = decoded.to_grid().expect("BRMP must convert to grid");
+        assert_eq!(back.dims, grid.dims);
+        assert_eq!(back.voxels, grid.voxels);
+        assert_eq!(back.no_grapple, grid.no_grapple);
     }
 
     // -- replay digest --

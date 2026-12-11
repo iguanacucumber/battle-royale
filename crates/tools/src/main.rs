@@ -8,11 +8,13 @@ use std::process::ExitCode;
 
 use tools::mapbench;
 use tools::mapcheck;
-use tools::{builtin_replay_scenario, parse_vox_file, replay_digest, vox_stats};
+use tools::{
+    builtin_replay_scenario, parse_vox_file, replay_digest, vox_import_to_brmp_bytes, vox_stats,
+};
 
 const HELP: &str = "\
 battle-royale tools
-  vox <file.vox> [out.dump] import a MagicaVoxel .vox model, print stats (+ optional dump for mapcheck)
+  vox <file.vox> [out.dump|.brmp] import a MagicaVoxel .vox model, print stats (+ optional dump/BRMP output)
   mapcheck <dump> [spawns.txt] validate a voxel dump (see `mapcheck --help`)
   mapbench [active|fixed|procedural] headless map stats: dims/faces/draw-call est/BRMP size (default active, honors BR_MAP)
   replay --selftest    run the built-in replay scenario, print its digest
@@ -59,7 +61,7 @@ fn cmd_mapcheck(args: &[String]) -> ExitCode {
 
 fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
     let Some(path) = path.filter(|_| !extra) else {
-        eprintln!("usage: tools vox <file.vox> [out.dump]");
+        eprintln!("usage: tools vox <file.vox> [out.dump|.brmp]");
         return ExitCode::from(2);
     };
     match parse_vox_file(Path::new(path)) {
@@ -87,7 +89,32 @@ fn cmd_vox(path: Option<&str>, out: Option<&str>, extra: bool) -> ExitCode {
                 println!("palette counts (index:count): {}", used.join(" "));
             }
             if let Some(out) = out {
-                match mapcheck::write_dump(&import.grid, Path::new(out)) {
+                let out_path = Path::new(out);
+                let is_brmp = out_path
+                    .extension()
+                    .map(|e| e.eq_ignore_ascii_case("brmp"))
+                    .unwrap_or(false);
+                if is_brmp {
+                    // BRMP output: full palette + grid ids, readable by
+                    // `mapcheck` and loadable via BR_MAP_FILE. Map name is
+                    // the .vox file stem.
+                    let name = Path::new(path)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "vox-import".to_string());
+                    let bytes = vox_import_to_brmp_bytes(&import, &name);
+                    match std::fs::write(out_path, &bytes) {
+                        Ok(()) => {
+                            println!("wrote BRMP: {out} ({} bytes)", bytes.len());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => {
+                            eprintln!("vox: cannot write BRMP {out}: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+                match mapcheck::write_dump(&import.grid, out_path) {
                     Ok(len) => {
                         println!("wrote dump: {out} ({len} bytes)");
                         return ExitCode::SUCCESS;
