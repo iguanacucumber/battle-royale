@@ -1168,6 +1168,15 @@ mod tests {
     }
 
     #[test]
+    fn root_reexports_resolve() {
+        // The spawn-seam builder/kind are re-exported at the crate root
+        // like the other voxel builders (callers use shared::ActiveMapKind).
+        let g = crate::build_map_for_kind(crate::ActiveMapKind::Fixed);
+        assert_eq!(g.dims, build_test_map(TEST_MAP_SEED).dims);
+        assert_eq!(g.voxels, build_test_map(TEST_MAP_SEED).voxels);
+    }
+
+    #[test]
     fn fill_box_inclusive_and_clipped() {
         let mut g = VoxelGrid::empty(IVec3::new(4, 4, 4));
         // Inclusive corners: (1,1,1)..=(2,2,2) is 8 voxels.
@@ -1915,8 +1924,16 @@ mod spawn_unify_tests {
         assert_eq!(pts[0], Vec3::new(8.0, 0.25, 8.0));
         // Centre-spiral radius schedule (1.5 + 0.9 * index, cap 8.0).
         let radius_at = |i: usize| Vec3::new(pts[i].x - 8.0, 0.0, pts[i].z - 8.0).length();
-        assert!((radius_at(1) - 2.4).abs() < 1e-3, "radius1 {}", radius_at(1));
-        assert!((radius_at(24) - 8.0).abs() < 1e-3, "radius24 {}", radius_at(24));
+        assert!(
+            (radius_at(1) - 2.4).abs() < 1e-3,
+            "radius1 {}",
+            radius_at(1)
+        );
+        assert!(
+            (radius_at(24) - 8.0).abs() < 1e-3,
+            "radius24 {}",
+            radius_at(24)
+        );
         // Prefix-stable in count.
         assert_eq!(&pts[..5], &spawn_points_for_map(&grid, None, &[], 5)[..]);
     }
