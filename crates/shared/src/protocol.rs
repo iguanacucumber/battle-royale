@@ -1539,6 +1539,21 @@ mod tests {
     }
 
     #[test]
+    fn grapple_confirm_nonzero_anchor_exact_bytes() {
+        // Reliable(GrappleConfirm) anchor (1.0, 2.0, -1.0): tags +
+        // three f32 LE payloads = 15 bytes in xyz order.
+        let msg = ServerMsg::Reliable(ReliableServerEvent::GrappleConfirm {
+            anchor: Vec3::new(1.0, 2.0, -1.0),
+        });
+        let bytes = encode_server(&msg);
+        assert_eq!(
+            bytes,
+            [2, 4, 0, 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40, 0, 0, 0x80, 0xBF]
+        );
+        assert_eq!(decode_server(&bytes).unwrap(), msg);
+    }
+
+    #[test]
     fn lobby_ammo_round_trip() {
         for msg in [
             ServerMsg::Reliable(ReliableServerEvent::LobbyUpdate {
