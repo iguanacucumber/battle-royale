@@ -39,9 +39,10 @@
 //!   `chunk_<x>_<y>_<z>` names, see [`parse_chunk_name`]) by inserting
 //!   [`ChunkCoord`] + `VisibilityRange`, spawns missing desired
 //!   chunks for real via upstream `render::mesh_chunk` on the shared
-//!   `WorldGrid` with the shared `ChunkMaterial`, despawns chunks
-//!   beyond the unload radius, and updates each managed chunk's
-//!   `VisibilityRange` (Bevy 0.20.1 `VisibilityRange::abrupt`,
+//!   `WorldGrid` with the shared `ChunkMaterial` (Far/Beyond chunks
+//!   instead mesh a 2x-decimated grid — see [`decimate_chunk`]),
+//!   despawns chunks beyond the unload radius, and updates each
+//!   managed chunk's `VisibilityRange` (Bevy 0.20.1 `VisibilityRange::abrupt`,
 //!   `bevy_camera::visibility`, plugin provided by `CameraPlugin`
 //!   in DefaultPlugins — verified in the 0.20.1 crate sources).
 //!
@@ -62,19 +63,33 @@
 //! and compares). A preset switch therefore takes effect on the
 //! next throttled streaming pass (≤0.25 s).
 //!
-//! Known limits: LOD bands only cull via `VisibilityRange` — there
-//! is no downsampled-LOD mesh yet (all bands use the full-res real
-//! mesh; crossfade margins could be added by constructing
-//! `start_margin`/`end_margin` ranges).
+//! LOD meshes: Near/Mid use the full-resolution mesh; Far uses a
+//! 2x-decimated mesh (see [`decimate_chunk`]) meshed from a temporary
+//! 16^3 grid and scaled 2.0 about the chunk origin, so it covers the
+//! same 8 m chunk. Beyond shares the decimated category (it is culled
+//! by its empty `VisibilityRange` regardless) so Far<->Beyond moves
+//! never remesh; Near/Mid<->Far/Beyond category changes despawn and
+//! respawn the chunk entity in the same pass — for an adopted
+//! upstream chunk that means replacing its full mesh. Cull ranges
+//! still apply per band exactly as before. Decimation is
+//! render-only: collision/simulation always query the full-res
+//! `WorldGrid` (`WorldQuery`); the decimated grid is a throwaway
+//! meshing input, never stored or swapped in. Known limit: no
+//! skirts or cross-fade yet (plan.md's LOD rule wants those), so
+//! seams/cracks can show at Far band boundaries where the decimated
+//! silhouette diverges from the full-res neighbour.
 
 use std::collections::HashSet;
 
 use bevy::camera::visibility::VisibilityRange;
 use bevy::prelude::*;
 use glam::{IVec3, Vec3};
-use shared::voxel::{CHUNK_SIZE, VOXEL_SIZE};
+use shared::WorldQuery;
+use shared::voxel::{CHUNK_SIZE, VOXEL_SIZE, VoxelGrid};
 
-use crate::render::{ChunkMaterial, QualitySettings, RenderStats, WorldGrid, mesh_chunk};
+use crate::render::{
+    ChunkMaterial, ChunkMeshData, QualitySettings, RenderStats, WorldGrid, mesh_chunk,
+};
 
 // ---------------------------------------------------------------------------
 // Pure core (no Bevy types)
@@ -82,6 +97,18 @@ use crate::render::{ChunkMaterial, QualitySettings, RenderStats, WorldGrid, mesh
 
 /// World size of one chunk edge in metres: 32 voxels * 0.25 m = 8 m.
 pub const CHUNK_WORLD_SIZE: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE;
+
+/// Edge length (voxels) of a 2x-decimated chunk: 32 / 2 = 16.
+#[allow(dead_code)] // documented decimation size; used by tests/callers
+pub const DECIMATED_CHUNK_SIZE: i32 = CHUNK_SIZE / 2;
+
+/// Transform scale applied to a decimated chunk entity: each
+/// decimated voxel is 2 source voxels wide (0.5 m), so scaling the
+/// 16^3 local mesh by 2.0 about the chunk origin covers the full
+/// 8 m chunk exactly. Verified against `render::mesh_chunk`, whose
+/// positions are chunk-local metres (`(pos - chunk_lo) * VOXEL_SIZE`)
+/// under a `Transform` at the chunk's world minimum.
+pub const FAR_LOD_SCALE: f32 = 2.0;
 
 /// Streaming configuration. All radii/boundaries are in chunk units
 /// or metres as named; see field docs. Held as a [`Resource`] so the
@@ -175,11 +202,21 @@ pub enum LodBand {
     /// (hysteresis), but their `VisibilityRange` is the empty range
     /// `[view, view)`, so Bevy culls them until the camera comes
     /// back within view distance. They are not newly spawned from
-    /// beyond the load radius.
+    /// beyond the load radius. Mesh-wise they share Far's
+    /// decimated category (see [`LodBand::uses_decimated_mesh`]).
     Beyond,
 }
 
 impl LodBand {
+    /// Mesh category for this band: Far (and Beyond, which shares
+    /// the category so Far<->Beyond moves never remesh — it is
+    /// culled by its empty `VisibilityRange` either way) render the
+    /// 2x-decimated mesh; Near/Mid render the full-resolution mesh.
+    /// A change in this category is what forces a despawn+respawn
+    /// when a chunk crosses the Mid/Far boundary.
+    pub fn uses_decimated_mesh(self) -> bool {
+        matches!(self, LodBand::Far | LodBand::Beyond)
+    }
     /// Distance range (metres) covered by this band, given the
     /// ascending `[near, mid, far]` boundaries.
     pub fn range_m(self, lod_distances_m: [f32; 3]) -> (f32, f32) {
@@ -310,6 +347,81 @@ pub fn parse_chunk_name(name: &str) -> Option<IVec3> {
     Some(IVec3::new(x, y, z))
 }
 
+/// 2x-decimate one chunk of `grid` for the Far LOD band: builds a
+/// fresh [`VoxelGrid`] of `ceil(extent / 2)` voxels per axis, where
+/// `extent` is the chunk's [`VoxelGrid::chunk_bounds_clamped`]
+/// range — 16^3 for an interior chunk, shorter at the grid edges
+/// (e.g. an 18-voxel remainder decimate to 9), and 0 on any axis
+/// for a chunk entirely outside the grid.
+///
+/// Each output voxel covers the 2x2x2 source block aligned to the
+/// chunk origin (chunk origins are multiples of 32, hence even, so
+/// this also aligns to global even coordinates) and is **solid iff
+/// any source voxel in its block is solid**, where solid means
+/// palette `!= 0` — the same test `render::mesh_chunk` uses (note
+/// this deliberately differs from `WorldQuery::is_solid`, which
+/// excludes water: the decimated grid exists only to be meshed).
+/// Source voxels past a partial edge block are treated as
+/// empty/unflagged.
+///
+/// Palette/flag choices (documented, deterministic):
+/// - **Palette = first solid id in scan order**, scanning `dz`
+///   outermost, then `dy`, with `dx` fastest (the same x-fastest
+///   order as [`VoxelGrid::chunk_voxels`]). A mixed block therefore
+///   takes the solid nearest the block's low-x/low-y/low-z corner.
+/// - **`no_grapple` = any source flag set** in the block, OR'd over
+///   all 8 sources (including flags sitting on empty sources, and
+///   preserved even when the output voxel itself is empty).
+///
+/// Visual only: the result must never feed collision or queries —
+/// `WorldQuery` always reads the full-res source grid. The caller
+/// meshes this grid and scales the entity by [`FAR_LOD_SCALE`].
+pub fn decimate_chunk(grid: &VoxelGrid, chunk: IVec3) -> VoxelGrid {
+    let (min, max_exclusive) = grid.chunk_bounds_clamped(chunk);
+    let extent = (max_exclusive - min).max(IVec3::ZERO);
+    let out_dims = IVec3::new((extent.x + 1) / 2, (extent.y + 1) / 2, (extent.z + 1) / 2);
+    let mut out = VoxelGrid::empty(out_dims);
+    for oz in 0..out_dims.z {
+        for oy in 0..out_dims.y {
+            for ox in 0..out_dims.x {
+                let base = min + IVec3::new(ox * 2, oy * 2, oz * 2);
+                let mut palette: u8 = 0;
+                let mut no_grapple = false;
+                // Scan order: dz outer, dy, dx fastest (x-fastest,
+                // matching chunk_voxels); first solid wins palette.
+                for dz in 0..2 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let src = base + IVec3::new(dx, dy, dz);
+                            if src.x >= max_exclusive.x
+                                || src.y >= max_exclusive.y
+                                || src.z >= max_exclusive.z
+                            {
+                                continue;
+                            }
+                            let pal = grid.get(src);
+                            if palette == 0 && pal != 0 {
+                                palette = pal;
+                            }
+                            if grid.is_no_grapple(src) {
+                                no_grapple = true;
+                            }
+                        }
+                    }
+                }
+                let dst = IVec3::new(ox, oy, oz);
+                if palette != 0 {
+                    out.set(dst, palette);
+                }
+                if no_grapple {
+                    out.set_no_grapple(dst, true);
+                }
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Bevy layer
 // ---------------------------------------------------------------------------
@@ -332,16 +444,80 @@ fn visibility_range_for_band(band: LodBand, cfg: &ChunkStreamConfig) -> Visibili
     range
 }
 
+/// Mesh data for one chunk in the mesh category `band` calls for:
+/// decimated bands mesh a throwaway [`decimate_chunk`] grid over
+/// its own `[0, dims)` range (positions stay chunk-local, 0..4 m,
+/// and the entity scale of [`FAR_LOD_SCALE`] stretches them over
+/// the chunk); full bands mesh the shared grid directly. The
+/// decimated grid is never stored — collision/queries always read
+/// the full-res `WorldGrid`.
+fn chunk_mesh_data(grid: &VoxelGrid, coord: IVec3, band: LodBand) -> ChunkMeshData {
+    if band.uses_decimated_mesh() {
+        let decimated = decimate_chunk(grid, coord);
+        mesh_chunk(&decimated, IVec3::ZERO, decimated.dims)
+    } else {
+        let (min, max) = VoxelGrid::chunk_bounds(coord);
+        mesh_chunk(grid, min, max)
+    }
+}
+
+/// Spawn one managed chunk entity (managed name convention,
+/// [`ChunkCoord`], band `VisibilityRange`); decimated bands get
+/// the [`FAR_LOD_SCALE`] transform scale about the chunk origin.
+/// Updates `stats` like the inline spawn it replaces. Assumes
+/// `data` is non-empty (callers check [`ChunkMeshData::is_empty`]
+/// first and cache empties instead).
+#[allow(clippy::too_many_arguments)]
+fn spawn_managed_chunk(
+    commands: &mut Commands,
+    meshes: &mut ResMut<Assets<Mesh>>,
+    material: &Handle<StandardMaterial>,
+    coord: IVec3,
+    band: LodBand,
+    cfg: &ChunkStreamConfig,
+    data: ChunkMeshData,
+    stats: Option<&mut RenderStats>,
+) {
+    let vertices = data.positions.len() as u32;
+    let indices = data.indices.len() as u32;
+    let world_min = (coord * CHUNK_SIZE).as_vec3() * VOXEL_SIZE;
+    let mut transform = Transform::from_translation(world_min);
+    if band.uses_decimated_mesh() {
+        transform.scale = Vec3::splat(FAR_LOD_SCALE);
+    }
+    commands.spawn((
+        Mesh3d(meshes.add(data.to_mesh())),
+        MeshMaterial3d(material.clone()),
+        transform,
+        ChunkCoord { coord, lod: band },
+        visibility_range_for_band(band, cfg),
+        Name::new(format!("chunk_{},{},{}", coord.x, coord.y, coord.z)),
+    ));
+    if let Some(stats) = stats {
+        stats.chunks_spawned += 1;
+        stats.total_vertices += vertices;
+        stats.total_indices += indices;
+    }
+}
+
 #[derive(Default)]
 struct StreamState {
     /// Time since the last completed streaming pass. The first
     /// run (0.0) is treated as overdue so the first Update pass
     /// runs immediately, adopting upstream's Startup chunks.
     elapsed_s: f32,
-    /// Chunks that meshed empty (air layers of the static grid);
-    /// caching them avoids re-meshing air every tick. The world
-    /// grid is static in v1, so this never needs invalidation.
+    /// Chunks that meshed empty at full resolution (air layers of
+    /// the static grid); caching them avoids re-meshing air every
+    /// tick. The world grid is static in v1, so this never needs
+    /// invalidation. Kept separate from the decimated cache below:
+    /// a fully-buried solid chunk meshes empty at full res (all
+    /// faces culled against solid neighbours) but non-empty when
+    /// decimated (its isolated grid's border faces show), so one
+    /// band's emptiness must not suppress the other's spawn.
     empty_chunks: HashSet<IVec3>,
+    /// As `empty_chunks`, for the decimated mesh category: a chunk
+    /// decimate-meshes empty iff it has no solid source voxel.
+    empty_decimated_chunks: HashSet<IVec3>,
     /// Config the last completed pass ran with. A preset-driven
     /// config change forces every managed chunk's `VisibilityRange`
     /// to be refreshed on the next pass, even when its `LodBand`
@@ -402,8 +578,13 @@ fn stream_chunks(
     // 1) Existing managed chunks: despawn beyond unload radius,
     //    refresh VisibilityRange when the LOD band changes (or the
     //    whole config changed with the preset since the last pass).
+    //    A mesh-category change (full <-> decimated) instead
+    //    despawns and respawns the entity in the same pass, so no
+    //    duplicate ever coexists (commands are deferred and the
+    //    coord is marked loaded below, keeping step 3 out).
     for (entity, cc, range) in managed.iter() {
-        let dist_chunks = chunk_distance_xz(cc.coord, center);
+        let coord = cc.coord;
+        let dist_chunks = chunk_distance_xz(coord, center);
         if cfg.should_unload(dist_chunks) {
             commands.entity(entity).despawn();
             if let Some(stats) = stats.as_deref_mut() {
@@ -411,15 +592,45 @@ fn stream_chunks(
             }
             continue;
         }
-        loaded.insert(cc.coord);
-        let dist_m = (chunk_center_world(cc.coord) - camera_pos).length();
+        let dist_m = (chunk_center_world(coord) - camera_pos).length();
         let band = cfg.lod_for_distance(dist_m);
+        if band.uses_decimated_mesh() != cc.lod.uses_decimated_mesh() {
+            commands.entity(entity).despawn();
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.chunks_spawned = stats.chunks_spawned.saturating_sub(1);
+            }
+            let data = chunk_mesh_data(grid.get(), coord, band);
+            if data.is_empty() {
+                // Reachable leaving Far for a fully-buried chunk
+                // (decimated shell exists, full mesh has no exposed
+                // face): cache per category and spawn nothing.
+                if band.uses_decimated_mesh() {
+                    state.empty_decimated_chunks.insert(coord);
+                } else {
+                    state.empty_chunks.insert(coord);
+                }
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.chunks_empty += 1;
+                }
+                continue;
+            }
+            spawn_managed_chunk(
+                &mut commands,
+                &mut meshes,
+                &mat.0,
+                coord,
+                band,
+                &cfg,
+                data,
+                stats.as_deref_mut(),
+            );
+            loaded.insert(coord);
+            continue;
+        }
+        loaded.insert(coord);
         if band != cc.lod || range.is_none() || config_changed {
             commands.entity(entity).insert((
-                ChunkCoord {
-                    coord: cc.coord,
-                    lod: band,
-                },
+                ChunkCoord { coord, lod: band },
                 visibility_range_for_band(band, &cfg),
             ));
         }
@@ -427,7 +638,10 @@ fn stream_chunks(
 
     // 2) Adopt upstream's statically spawned chunks (named
     //    `chunk_x_y_z`, no ChunkCoord yet) so they become
-    //    streaming-managed without duplicating geometry.
+    //    streaming-managed without duplicating geometry. Upstream
+    //    entities always carry the full mesh, so adoption in place
+    //    only works for full bands (Near/Mid); a Far/Beyond chunk
+    //    replaces the adopted entity with a decimated respawn.
     for (entity, name) in unadopted.iter() {
         let Some(coord) = parse_chunk_name(name.as_str()) else {
             continue;
@@ -443,9 +657,35 @@ fn stream_chunks(
             }
             continue;
         }
-        loaded.insert(coord);
         let dist_m = (chunk_center_world(coord) - camera_pos).length();
         let band = cfg.lod_for_distance(dist_m);
+        if band.uses_decimated_mesh() {
+            commands.entity(entity).despawn();
+            if let Some(stats) = stats.as_deref_mut() {
+                stats.chunks_spawned = stats.chunks_spawned.saturating_sub(1);
+            }
+            let data = chunk_mesh_data(grid.get(), coord, band);
+            if data.is_empty() {
+                state.empty_decimated_chunks.insert(coord);
+                if let Some(stats) = stats.as_deref_mut() {
+                    stats.chunks_empty += 1;
+                }
+                continue;
+            }
+            spawn_managed_chunk(
+                &mut commands,
+                &mut meshes,
+                &mat.0,
+                coord,
+                band,
+                &cfg,
+                data,
+                stats.as_deref_mut(),
+            );
+            loaded.insert(coord);
+            continue;
+        }
+        loaded.insert(coord);
         commands.entity(entity).insert((
             ChunkCoord { coord, lod: band },
             visibility_range_for_band(band, &cfg),
@@ -453,7 +693,8 @@ fn stream_chunks(
     }
 
     // 3) Spawn missing chunks for desired columns (all Y layers in
-    //    bounds), meshing real geometry from the shared WorldGrid.
+    //    bounds), meshing real geometry from the shared WorldGrid —
+    //    decimated for Far/Beyond, full for Near/Mid.
     let dims = grid.get().dims;
     let n_chunks = IVec3::new(
         (dims.x + CHUNK_SIZE - 1) / CHUNK_SIZE,
@@ -468,37 +709,42 @@ fn stream_chunks(
                 || coord.x >= n_chunks.x
                 || coord.z >= n_chunks.z
                 || loaded.contains(&coord)
-                || state.empty_chunks.contains(&coord)
             {
                 continue;
             }
-            let min = coord * CHUNK_SIZE;
-            let max = min + IVec3::splat(CHUNK_SIZE);
-            let data = mesh_chunk(grid.get(), min, max);
+            let dist_m = (chunk_center_world(coord) - camera_pos).length();
+            let band = cfg.lod_for_distance(dist_m);
+            let empty_cache = if band.uses_decimated_mesh() {
+                &state.empty_decimated_chunks
+            } else {
+                &state.empty_chunks
+            };
+            if empty_cache.contains(&coord) {
+                continue;
+            }
+            let data = chunk_mesh_data(grid.get(), coord, band);
             if data.is_empty() {
-                state.empty_chunks.insert(coord);
+                if band.uses_decimated_mesh() {
+                    state.empty_decimated_chunks.insert(coord);
+                } else {
+                    state.empty_chunks.insert(coord);
+                }
                 if let Some(stats) = stats.as_deref_mut() {
                     stats.chunks_empty += 1;
                 }
                 continue;
             }
-            let dist_m = (chunk_center_world(coord) - camera_pos).length();
-            let band = cfg.lod_for_distance(dist_m);
-            let world_min = min.as_vec3() * VOXEL_SIZE;
-            commands.spawn((
-                Mesh3d(meshes.add(data.to_mesh())),
-                MeshMaterial3d(mat.0.clone()),
-                Transform::from_translation(world_min),
-                ChunkCoord { coord, lod: band },
-                visibility_range_for_band(band, &cfg),
-                Name::new(format!("chunk_{},{},{}", coord.x, coord.y, coord.z)),
-            ));
+            spawn_managed_chunk(
+                &mut commands,
+                &mut meshes,
+                &mat.0,
+                coord,
+                band,
+                &cfg,
+                data,
+                stats.as_deref_mut(),
+            );
             loaded.insert(coord);
-            if let Some(stats) = stats.as_deref_mut() {
-                stats.chunks_spawned += 1;
-                stats.total_vertices += data.positions.len() as u32;
-                stats.total_indices += data.indices.len() as u32;
-            }
         }
     }
     state.last_config = Some(cfg);
@@ -792,5 +1038,126 @@ mod tests {
         for coord in [IVec3::ZERO, IVec3::new(3, 1, -2), IVec3::new(-5, 0, 7)] {
             assert_eq!(chunk_coord_of(chunk_center_world(coord)), coord);
         }
+    }
+
+    #[test]
+    fn decimate_empty_chunk_is_empty_16_cube() {
+        let grid = VoxelGrid::empty(IVec3::new(64, 64, 64));
+        let out = decimate_chunk(&grid, IVec3::new(1, 1, 1));
+        assert_eq!(out.dims, IVec3::splat(DECIMATED_CHUNK_SIZE));
+        assert_eq!(out.solid_count(), 0);
+        assert_eq!(out.count_palette(0), 16 * 16 * 16);
+    }
+
+    #[test]
+    fn decimate_single_solid_lands_at_halved_coords() {
+        let mut grid = VoxelGrid::empty(IVec3::new(96, 96, 96));
+        // Chunk (1,0,2), chunk-local (5,3,7) -> global (37,3,71).
+        grid.set(IVec3::new(37, 3, 71), 7);
+        let out = decimate_chunk(&grid, IVec3::new(1, 0, 2));
+        assert_eq!(out.dims, IVec3::splat(16));
+        assert_eq!(out.solid_count(), 1);
+        // Halved (floor) chunk-local coords: (5/2, 3/2, 7/2).
+        assert_eq!(out.get(IVec3::new(2, 1, 3)), 7);
+    }
+
+    #[test]
+    fn decimate_solid_2x2x2_block_collapses_to_one_voxel() {
+        let mut grid = VoxelGrid::empty(IVec3::new(64, 64, 64));
+        // The whole 2x2x2 source block of output (0,0,0), chunk (1,0,2).
+        grid.fill_box(IVec3::new(32, 0, 64), IVec3::new(33, 1, 65), 5);
+        let out = decimate_chunk(&grid, IVec3::new(1, 0, 2));
+        assert_eq!(out.solid_count(), 1);
+        assert_eq!(out.get(IVec3::ZERO), 5);
+    }
+
+    #[test]
+    fn decimate_edge_chunk_dims_clamped_and_partial_block() {
+        // Grid 50x33x17: chunk (1,1,0) extent (18,1,17) -> (9,1,9);
+        // far corner voxel (49,32,16) is a partial 1-wide block.
+        let mut grid = VoxelGrid::empty(IVec3::new(50, 33, 17));
+        grid.set(IVec3::new(49, 32, 16), 9);
+        grid.set(IVec3::new(32, 32, 0), 4);
+        let out = decimate_chunk(&grid, IVec3::new(1, 1, 0));
+        assert_eq!(out.dims, IVec3::new(9, 1, 9));
+        assert_eq!(out.solid_count(), 2);
+        assert_eq!(out.get(IVec3::new(8, 0, 8)), 9);
+        assert_eq!(out.get(IVec3::new(0, 0, 0)), 4);
+        // Chunks entirely outside the grid decimate to a 0 axis.
+        for chunk in [IVec3::new(-1, 0, 0), IVec3::new(2, 0, 0)] {
+            let out = decimate_chunk(&grid, chunk);
+            assert_eq!(out.dims.x, 0, "chunk {chunk:?} must have no x extent");
+            assert_eq!(out.solid_count(), 0);
+        }
+    }
+
+    #[test]
+    fn decimate_palette_first_solid_scan_order_and_no_grapple_any() {
+        // One chunk exactly (dims 32^3): output cells are the
+        // aligned 2x2x2 blocks of chunk (0,0,0).
+        let mut grid = VoxelGrid::empty(IVec3::new(32, 32, 32));
+        // Block (0,0,0): first solid in x-fastest scan order is
+        // (1,0,0)=7 (before (0,1,0)=3 and (0,0,1)=11); the flag on
+        // (0,0,1) propagates.
+        grid.set(IVec3::new(1, 0, 0), 7);
+        grid.set(IVec3::new(0, 1, 0), 3);
+        grid.set(IVec3::new(0, 0, 1), 11);
+        grid.set_no_grapple(IVec3::new(0, 0, 1), true);
+        // Block (1,0,0): (2,0,0)=4 unflagged scans before flagged
+        // (3,0,0)=9: palette 4, flag = any = true.
+        grid.set(IVec3::new(2, 0, 0), 4);
+        grid.set(IVec3::new(3, 0, 0), 9);
+        grid.set_no_grapple(IVec3::new(3, 0, 0), true);
+        // Block (2,0,0): single unflagged solid: flag stays false.
+        grid.set(IVec3::new(4, 0, 0), 6);
+        // Block (3,0,0): flag on an EMPTY source only: output stays
+        // empty but the flag is preserved (documented any-choice).
+        grid.set_no_grapple(IVec3::new(7, 0, 0), true);
+
+        let out = decimate_chunk(&grid, IVec3::ZERO);
+        assert_eq!(out.get(IVec3::new(0, 0, 0)), 7);
+        assert!(out.is_no_grapple(IVec3::new(0, 0, 0)));
+        assert_eq!(out.get(IVec3::new(1, 0, 0)), 4);
+        assert!(out.is_no_grapple(IVec3::new(1, 0, 0)));
+        assert_eq!(out.get(IVec3::new(2, 0, 0)), 6);
+        assert!(!out.is_no_grapple(IVec3::new(2, 0, 0)));
+        assert_eq!(out.get(IVec3::new(3, 0, 0)), 0);
+        assert!(out.is_no_grapple(IVec3::new(3, 0, 0)));
+    }
+
+    #[test]
+    fn far_and_beyond_share_the_decimated_mesh_category() {
+        assert!(!LodBand::Near.uses_decimated_mesh());
+        assert!(!LodBand::Mid.uses_decimated_mesh());
+        assert!(LodBand::Far.uses_decimated_mesh());
+        assert!(LodBand::Beyond.uses_decimated_mesh());
+    }
+
+    #[test]
+    fn decimated_mesh_positions_fit_half_chunk_local_bounds() {
+        // The Far entity scales this mesh by FAR_LOD_SCALE about
+        // the chunk origin, so local positions must span the
+        // 16-voxel half-chunk: 0..16 * VOXEL_SIZE = 0..4 m.
+        let mut grid = VoxelGrid::empty(IVec3::new(32, 32, 32));
+        grid.set(IVec3::new(5, 3, 7), 7);
+        let decimated = decimate_chunk(&grid, IVec3::ZERO);
+        let data = mesh_chunk(&decimated, IVec3::ZERO, decimated.dims);
+        assert!(!data.is_empty(), "single solid must mesh");
+        for p in &data.positions {
+            for c in p {
+                assert!((0.0..=4.0).contains(c), "position {p:?} outside 0..4 m");
+            }
+        }
+        // And the full-res mesh of the same chunk spans 0..8 m —
+        // the factor the FAR_LOD_SCALE transform compensates.
+        let full = mesh_chunk(&grid, IVec3::ZERO, IVec3::splat(CHUNK_SIZE));
+        assert!(!full.is_empty());
+        assert!(
+            full.positions
+                .iter()
+                .flatten()
+                .all(|c| (0.0..=8.0).contains(c)),
+            "full mesh must stay within 0..8 m"
+        );
     }
 }

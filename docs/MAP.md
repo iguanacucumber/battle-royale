@@ -215,7 +215,18 @@ cargo run -p tools -- mapcheck <dumpfile> [spawnfile] # validate
    tracks runtime preset switches (adapter probe, F2, settings
    menu) via a `QualitySettings` observer in `chunk_stream`,
    taking effect on the next throttled streaming pass (≤0.25 s).
-   Remaining: downsampled far-LOD meshes (bands cull only today —
-   no downsampled-LOD meshes yet).
+   Far-band chunks now render a 2×-decimated mesh (16³ grid, each
+   output voxel solid iff any voxel of its 2×2×2 source block is,
+   palette = first solid in scan order; entity scaled 2.0 about the
+   chunk origin to cover the same 8 m); Beyond shares the decimated
+   category but stays culled by its empty `VisibilityRange`, so
+   Far↔Beyond never remeshes, while full↔decimated transitions
+   despawn+respawn (adopted upstream chunks included). Near/Mid
+   keep full meshes, and the per-band cull range still applies on
+   top of the decimation. No skirts or cross-fade yet, so seams/
+   cracks remain possible at Far band boundaries (the plan.md LOD
+   rule's skirt/cross-fade clause is still unmet). Collision and
+   simulation are untouched: gameplay always queries the full-res
+   grid — decimation is a throwaway render-time meshing input.
 5. Decide whether `build_test_map` should grow a validator-closed border
    or stay a dev arena with the border check off.
