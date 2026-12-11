@@ -1599,6 +1599,37 @@ mod tests {
     }
 
     #[test]
+    fn water_drag_and_sink_one_tick() {
+        // Submerged with no input: horizontal speed decays by the
+        // water drag factor exp(-1.1*dt) and gravity is the buoyant
+        // 0.22x sink for one tick, still ungrounded mid-water.
+        let cfg = Config::default();
+        let mut w = flat_world();
+        w.fill_box(
+            IVec3::new(0, 4, 0),
+            IVec3::new(159, 7, 159),
+            crate::voxel::WATER_PALETTE_ID,
+        );
+        let dt = cfg.tick_dt();
+        let mut s = PlayerState::spawn(Vec3::new(10.0, 1.6, 10.0), 0.0, &cfg);
+        s.vel = Vec3::new(0.0, 0.0, -5.0);
+        let out = step(&s, &PlayerInput::neutral(1), dt, &w, &cfg);
+        let want_hs = 5.0 * (-1.1 * dt).exp();
+        assert!(
+            (hs(&out) - want_hs).abs() < 1e-3,
+            "hs {} want {want_hs}",
+            hs(&out)
+        );
+        assert!(
+            (out.vel.y - (-(cfg.gravity * 0.22 * dt))).abs() < 1e-4,
+            "vel.y {} want {}",
+            out.vel.y,
+            -(cfg.gravity * 0.22 * dt)
+        );
+        assert!(!out.grounded);
+    }
+
+    #[test]
     fn downhill_slide_beats_flat_slide() {
         let cfg = Config::default();
         // Slope: plateau top 3.0 m for z >= 35 m, descending 0.2 m per
