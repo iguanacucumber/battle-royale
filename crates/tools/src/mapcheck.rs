@@ -27,9 +27,11 @@ use shared::map_format::{MAP_MAGIC, MapData, MapFormatError};
 /// validate standalone.
 pub const SPAWN_GROUND_SEARCH_VOXELS: i32 = 4;
 
-/// Border rule height: every perimeter column must be solid for all
-/// `y in [0, min(BORDER_WALL_VOXELS, dims.y))` (8 voxels = 2.0 m), i.e. a
-/// continuous wall stack from the bottom of the grid. See `docs/MAP.md`.
+/// Default border rule height: every perimeter column must be solid for
+/// all `y in [0, min(border_wall_voxels, dims.y))` (8 voxels = 2.0 m),
+/// i.e. a continuous wall stack from the bottom of the grid. This const
+/// is the documented default source for
+/// [`MapValidationConfig::border_wall_voxels`]; see `docs/MAP.md`.
 pub const BORDER_WALL_VOXELS: i32 = 8;
 
 /// Reachability floods are skipped above this many cells (offline `bool` +
@@ -93,6 +95,15 @@ pub struct MapValidationConfig {
     /// so this only fires in genuine anchor deserts (e.g. a spawn sealed
     /// in no-grapple material). 0 disables the check.
     pub min_grapple_anchors_per_spawn: usize,
+    /// Perimeter wall height required from `y=0` upward, in voxels.
+    /// Default [`BORDER_WALL_VOXELS`] (8 voxels = 2.0 m). The effective
+    /// requirement is `min(border_wall_voxels.max(0), dims.y)`, so a
+    /// value above the grid height clamps to `dims.y`, and 0 (or a
+    /// negative value, clamped to 0) effectively disables the height
+    /// requirement — every column is vacuously solid over the empty
+    /// range. `check_border: false` remains the explicit off switch
+    /// for the whole border check.
+    pub border_wall_voxels: i32,
     pub check_border: bool,
 }
 
@@ -103,6 +114,7 @@ impl Default for MapValidationConfig {
             max_no_grapple_ratio: 0.5,
             grapple_range_m: 25.0,
             min_grapple_anchors_per_spawn: 100,
+            border_wall_voxels: BORDER_WALL_VOXELS,
             check_border: true,
         }
     }
@@ -277,7 +289,8 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
 
     // -- border ------------------------------------------------------------
     if cfg.check_border {
-        let required = BORDER_WALL_VOXELS.min(dims.y);
+        let configured = cfg.border_wall_voxels.max(0);
+        let required = configured.min(dims.y);
         let mut open_count = 0usize;
         let mut total = 0usize;
         let mut first_open: Option<IVec3> = None;
@@ -304,7 +317,7 @@ pub fn validate_map(grid: &VoxelGrid, spawns: &[Vec3], cfg: &MapValidationConfig
                 message: format!(
                     "{open_count} of {total} perimeter columns are not solid for all \
                      y in [0, {required}); border rule: continuous solid wall stack from y=0 \
-                     (BORDER_WALL_VOXELS={BORDER_WALL_VOXELS} voxels)"
+                     (border_wall_voxels={configured} voxels, effective required {required} voxels)"
                 ),
             });
         }
@@ -1395,6 +1408,79 @@ mod tests {
             kinds(&issues).contains(&MapIssueKind::BorderOpen),
             "{issues:?}"
         );
+    }
+
+    #[test]
+    fn border_wall_voxels_is_configurable_on_arena() {
+        // Default is the documented const, unchanged from before.
+        assert_eq!(
+            MapValidationConfig::default().border_wall_voxels,
+            BORDER_WALL_VOXELS
+        );
+        // Arena perimeter walls are solid y=0..8 (dims.y = 16).
+        let g = arena();
+        let spawn = [spawn_at(IVec3::new(8, 1, 8))];
+
+        let lower = MapValidationConfig {
+            border_wall_voxels: 4,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &spawn, &lower);
+        assert_eq!(issues, Vec::new(), "issues: {issues:?}");
+
+        // 12 exceeds the 8-voxel walls: required height follows config.
+        let taller = MapValidationConfig {
+            border_wall_voxels: 12,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &spawn, &taller);
+        assert_eq!(kinds(&issues), vec![MapIssueKind::BorderOpen], "{issues:?}");
+        assert!(
+            issues[0].message.contains("y in [0, 12)")
+                && issues[0].message.contains("border_wall_voxels=12 voxels")
+                && issues[0].message.contains("effective required 12 voxels"),
+            "{}",
+            issues[0].message
+        );
+
+        // Above dims.y the effective requirement clamps to dims.y (16),
+        // while the message still reports the configured value.
+        let clamped = MapValidationConfig {
+            border_wall_voxels: 100,
+            ..MapValidationConfig::default()
+        };
+        let issues = validate_map(&g, &spawn, &clamped);
+        assert_eq!(kinds(&issues), vec![MapIssueKind::BorderOpen], "{issues:?}");
+        assert!(
+            issues[0].message.contains("y in [0, 16)")
+                && issues[0].message.contains("border_wall_voxels=100 voxels")
+                && issues[0].message.contains("effective required 16 voxels"),
+            "{}",
+            issues[0].message
+        );
+    }
+
+    #[test]
+    fn border_wall_voxels_retunes_test_map_border_rule() {
+        // `build_test_map`: floor solid y=0..=3, perimeter lip y=4..=6,
+        // so [0, 4) is solid and the default 8 fails only at y=7 (pinned
+        // by `upstream_test_map_fails_only_the_border_rule`). Retuning
+        // to 4 passes the border rule; 0 and negative (clamped to 0)
+        // effectively disable the height requirement.
+        let g = shared::build_test_map(shared::TEST_MAP_SEED);
+        let spawn = [Vec3::new(32.0, 1.0, 32.0)];
+        for height in [4, 0, -3] {
+            let cfg = MapValidationConfig {
+                border_wall_voxels: height,
+                ..MapValidationConfig::default()
+            };
+            let issues = validate_map(&g, &spawn, &cfg);
+            assert!(
+                !kinds(&issues).contains(&MapIssueKind::BorderOpen),
+                "border_wall_voxels={height}: {issues:?}"
+            );
+            assert_eq!(issues, Vec::new(), "border_wall_voxels={height}: {issues:?}");
+        }
     }
 
     #[test]
