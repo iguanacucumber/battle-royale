@@ -193,6 +193,8 @@ pub trait WorldQuery {
     /// cell centre vs its face). No hit within the segment counts as
     /// clear; a zero-length segment is trivially clear. Grapple-range /
     /// distance limiting is the caller's job (check `to - from` first).
+    /// A segment beginning inside a solid voxel hits at distance 0 in
+    /// the DDA and therefore reads blocked.
     /// Slack is clamped to 0 for non-positive/non-finite voxel sizes so
     /// a degenerate mock cannot turn the comparison inside-out.
     fn has_line_of_sight(&self, from: Vec3, to: Vec3) -> bool {
@@ -340,6 +342,11 @@ mod tests {
         // ...but the wall cell centre itself is reachable (face hit is
         // within one voxel of the centre distance).
         assert!(w.has_line_of_sight(origin, cell_centre(IVec3::new(24, 20, 20))));
+        // Origin inside a solid cell: the DDA hits at distance 0, so
+        // the segment reads blocked even leaving through empty space.
+        let mut inside = world();
+        inside.set(IVec3::new(20, 20, 20), 1);
+        assert!(!inside.has_line_of_sight(origin, cell_centre(IVec3::new(30, 20, 20))));
     }
 
     #[test]
