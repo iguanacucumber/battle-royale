@@ -121,6 +121,32 @@ pub struct BuiltMap {
     pub source: String,
 }
 
+/// Source label for [`MapKind::Active`] given the env selection
+/// (`BR_MAP_FILE` path, `BR_MAP=large400`, `BR_MAP=procedural`). Pure
+/// for tests; mirrors `build_active_map` precedence (BRMP first).
+pub fn active_source_label(
+    brmp_path: Option<&str>,
+    large: bool,
+    procedural: bool,
+) -> String {
+    match (brmp_path, large, procedural) {
+        (Some(p), _, _) => {
+            format!("shared::build_active_map() -> BRMP file (BR_MAP_FILE={p})")
+        }
+        (None, true, _) => {
+            "shared::build_active_map() -> large400 (BR_MAP=large400)".to_string()
+        }
+        (None, false, true) => {
+            "shared::build_active_map() -> procedural (BR_MAP=procedural)".to_string()
+        }
+        (None, false, false) => {
+            "shared::build_active_map() -> fixed test map \
+             (BR_MAP unset or not 'procedural'/'large400')"
+                .to_string()
+        }
+    }
+}
+
 /// Build the grid for `kind` via shared pub APIs only, timing the
 /// construction (see module docs for the exact calls per kind).
 pub fn build_map(kind: MapKind) -> BuiltMap {
@@ -154,15 +180,11 @@ pub fn build_map(kind: MapKind) -> BuiltMap {
         }
         MapKind::Active => {
             let g = build_active_map();
-            let source = if shared::large_map_enabled() {
-                "shared::build_active_map() -> large400 (BR_MAP=large400)"
-            } else if procedural_map_enabled() {
-                "shared::build_active_map() -> procedural (BR_MAP=procedural)"
-            } else {
-                "shared::build_active_map() -> fixed test map \
-                 (BR_MAP unset or not 'procedural'/'large400')"
-            }
-            .to_string();
+            let source = active_source_label(
+                shared::brmp_map_path().as_deref(),
+                shared::large_map_enabled(),
+                procedural_map_enabled(),
+            );
             (g, source)
         }
     };
@@ -795,6 +817,16 @@ mod tests {
         assert_eq!(MapKind::parse("large400"), Some(MapKind::Large400));
         assert_eq!(MapKind::Large400.label(), "large400");
         assert_eq!(MapKind::parse("large"), None);
+    }
+
+    #[test]
+    fn active_source_label_precedence() {
+        // BR_MAP_FILE beats both generated modes (build_active_map order).
+        assert!(active_source_label(Some("m.brmp"), true, true).contains("BRMP file (BR_MAP_FILE=m.brmp)"));
+        assert!(active_source_label(Some("m.brmp"), false, false).contains("BRMP file"));
+        assert!(active_source_label(None, true, true).contains("large400"));
+        assert!(active_source_label(None, false, true).contains("procedural"));
+        assert!(active_source_label(None, false, false).contains("fixed test map"));
     }
 
     #[test]
